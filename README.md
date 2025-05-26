@@ -55,4 +55,4 @@ Project Link: [https://github.com/trent130/Easymarket.git](https://github.com/tr
 
 ## Acknowledgements
 
-- [greyworm](REDACTED-GITHUB-PAT)
+- [greyworm](http://127.0.0.1:8000)
