@@ -133,7 +133,6 @@ class TestStudent2FA:
             )
             student = Student.objects.get(user=user)
         student.two_factor_enabled = True
-        student.two_factor_verified = True
         student.save()
         assert student.is_2fa_enabled() is True
 
@@ -619,7 +618,7 @@ class TestTwoFactorAPI:
         jwt_token = AccessToken.for_user(student.user)
         resp = client.post(
             "/api/users/auth/2fa/verify/",
-            {"token": token, "secret": secret},
+            {"token": token},
             content_type="application/json",
             HTTP_AUTHORIZATION=f"Bearer {jwt_token}"
         )
@@ -631,7 +630,7 @@ class TestTwoFactorAPI:
         jwt_token = AccessToken.for_user(student.user)
         resp = client.post(
             "/api/users/auth/2fa/verify/",
-            {"token": "123456", "secret": "JBSWY3DPEHPK3PXP"},
+            {"token": "123456"},
             content_type="application/json",
             HTTP_AUTHORIZATION=f"Bearer {jwt_token}"
         )
