@@ -73,6 +73,35 @@ def test_oversized_upload_rejected(api_client):
     assert "avatar" in response.data
 
 
+def test_huge_pixel_count_rejected_before_decode(api_client):
+    buffer = io.BytesIO()
+    Image.new("1", (6000, 6000)).save(buffer, format="PNG")  # 36 MP > cap
+
+    response = _patch_avatar(
+        api_client, "/api/users/auth/me/", _upload("huge.png", buffer.getvalue(), "image/png")
+    )
+
+    assert response.status_code == 400
+    assert "avatar" in response.data
+
+
+def test_replacing_avatar_deletes_previous_file(api_client):
+    first = _patch_avatar(
+        api_client, "/api/users/auth/me/", _upload("a.png", _image_bytes(), "image/png")
+    )
+    assert first.status_code == 200
+    first_name = UserProfile.objects.get(user=api_client.user).avatar.name
+
+    second = _patch_avatar(
+        api_client, "/api/users/auth/me/", _upload("b.png", _image_bytes(), "image/png")
+    )
+    assert second.status_code == 200
+    avatar = UserProfile.objects.get(user=api_client.user).avatar
+    assert avatar.name != first_name
+    assert not avatar.storage.exists(first_name)
+    assert avatar.storage.exists(avatar.name)
+
+
 def test_disallowed_image_format_rejected(api_client):
     response = _patch_avatar(
         api_client, "/api/users/auth/me/", _upload("pic.bmp", _image_bytes("BMP"), "image/bmp")

@@ -29,7 +29,7 @@ from .serializers import (
     StudentProfileSerializer,
     UserProfileSerializer,
     AvatarUploadSerializer,
-    process_avatar_upload,
+    save_avatar,
 )
 from django.contrib.auth import authenticate
 from django.conf import settings 
@@ -218,9 +218,8 @@ def get_current_user(request):
         if 'avatar' in request.FILES:
             avatar_serializer = AvatarUploadSerializer(data={'avatar': request.FILES['avatar']})
             avatar_serializer.is_valid(raise_exception=True)
-            avatar = process_avatar_upload(avatar_serializer.validated_data['avatar'])
             profile, _ = UserProfile.objects.get_or_create(user=request.user)
-            profile.avatar.save(avatar.name, avatar, save=True)
+            save_avatar(profile, avatar_serializer.validated_data['avatar'])
             request.user.refresh_from_db()
 
     serializer = CurrentUserSerializer(request.user, context={'request': request})
@@ -257,9 +256,8 @@ def user_settings(request):
     if 'avatar' in request.FILES:
         avatar_serializer = AvatarUploadSerializer(data={'avatar': request.FILES['avatar']})
         avatar_serializer.is_valid(raise_exception=True)
-        avatar = process_avatar_upload(avatar_serializer.validated_data['avatar'])
         profile, _ = UserProfile.objects.get_or_create(user=request.user)
-        profile.avatar.save(avatar.name, avatar, save=True)
+        save_avatar(profile, avatar_serializer.validated_data['avatar'])
         request.user.refresh_from_db()
 
     bool_fields = {'email_notifications', 'push_notifications', 'dark_mode'}
