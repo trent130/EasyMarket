@@ -24,6 +24,13 @@ class Transaction(models.Model):
         default='MPESA'
     )
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    order = models.ForeignKey(
+        'orders.Order',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='transactions',
+    )
     amount = models.DecimalField(
         max_digits=10,
         decimal_places=2,
@@ -33,9 +40,14 @@ class Transaction(models.Model):
         ]
     )
     phone_number = models.CharField(max_length=15)
-    reference = models.CharField(max_length=50, unique=True)
+    # Not unique: a failed attempt must not block retrying the same order.
+    reference = models.CharField(max_length=50)
     description = models.CharField(max_length=100)
-    checkout_request_id = models.CharField(max_length=50, unique=True)
+    # Assigned only after the provider accepts the STK push, so the row can be
+    # created (and locked) before the provider call.
+    checkout_request_id = models.CharField(
+        max_length=50, unique=True, null=True, blank=True
+    )
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
     timestamp = models.DateTimeField(auto_now_add=True)  # Renamed from created_at
     updated_at = models.DateTimeField(auto_now=True)
@@ -45,3 +57,37 @@ class Transaction(models.Model):
 
     def __str__(self):
         return f"{self.reference} - {self.amount}"
+
+
+class PaymentAuditLog(models.Model):
+    """Append-only trail for sensitive payment state changes (e.g. refunds)."""
+
+    transaction = models.ForeignKey(
+        Transaction,
+        on_delete=models.CASCADE,
+        related_name='audit_logs',
+        null=True,
+        blank=True,
+    )
+    order = models.ForeignKey(
+        'orders.Order',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='payment_audit_logs',
+    )
+    action = models.CharField(max_length=50)
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+    )
+    details = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"{self.action} - {self.transaction_id}"

@@ -126,7 +126,7 @@ class PaymentReceiptSerializer(serializers.ModelSerializer):
         ]
 
     def get_customer_name(self, obj):
-        full_name = obj.user.get_full_name()
+        full_name = obj.user.full_name
         return full_name if full_name else obj.user.email
 
     def get_payment_method_details(self, obj):
