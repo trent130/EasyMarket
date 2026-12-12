@@ -4,6 +4,7 @@ from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
+from users.permissions import TwoFactorVerified
 from .models import Order
 from .serializers import (
     OrderCreateSerializer,
@@ -16,7 +17,7 @@ from .serializers import (
 
 
 class OrderViewSet(viewsets.ModelViewSet):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, TwoFactorVerified]
 
     def get_queryset(self):
         return (
