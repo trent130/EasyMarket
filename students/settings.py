@@ -182,13 +182,22 @@ CORS_ALLOW_HEADERS = [
 # REST Framework settings
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': (
-        'rest_framework_simplejwt.authentication.JWTAuthentication',
+        'users.authentication.TokenVersionJWTAuthentication',
     ),
     'DEFAULT_PERMISSION_CLASSES': [
         'rest_framework.permissions.IsAuthenticated',
+        'users.permissions.TwoFactorVerified',
     ],
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
-    'PAGE_SIZE': 10
+    'PAGE_SIZE': 10,
+    'DEFAULT_THROTTLE_RATES': {
+        'auth_signin': '10/min',
+        'auth_token': '10/min',
+        'auth_token_refresh': '30/min',
+        'auth_2fa_challenge': '10/min',
+        'auth_2fa_manage': '10/min',
+        'auth_password_reset': '5/min',
+    }
 }
 
 # JWT Settings
@@ -220,7 +229,6 @@ MIDDLEWARE = [
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
     'whitenoise.middleware.WhiteNoiseMiddleware',
-    'users.middleware.TwoFactorMiddleware',
     'livereload.middleware.LiveReloadScript'
 ]
 

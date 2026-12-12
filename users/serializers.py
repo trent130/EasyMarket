@@ -1,6 +1,5 @@
 from rest_framework import serializers
 import string
-import pyotp
 from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -52,11 +51,11 @@ class StudentProfileSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'user_id', 'username', 'email', 'first_name', 'last_name', 'full_name',
             'user_type', 'bio', 'phone_number', 'date_of_birth', 'university', 'student_id',
-            'avatar', 'two_factor_enabled', 'two_factor_verified', 'created_at', 'updated_at'
+            'avatar', 'two_factor_enabled', 'created_at', 'updated_at'
         ]
         read_only_fields = [
             'id', 'created_at', 'updated_at',
-            'two_factor_enabled', 'two_factor_verified',
+            'two_factor_enabled',
         ]
     
     def update(self, instance, validated_data):
@@ -83,8 +82,9 @@ class TwoFactorEnableSerializer(serializers.Serializer):
 
 
 class TwoFactorVerifySerializer(serializers.Serializer):
+    """Verify a TOTP code against the secret stored server-side."""
+
     token = serializers.CharField(max_length=6, min_length=6)
-    secret = serializers.CharField()
 
     def validate_token(self, value):
         """
@@ -103,17 +103,24 @@ class TwoFactorVerifySerializer(serializers.Serializer):
             raise serializers.ValidationError("Token must contain only digits")
         return value
 
-    def validate(self, data):
-        totp = pyotp.TOTP(data['secret'])
-        if not totp.verify(data['token']):
-            raise serializers.ValidationError("Invalid token")
-        return data
+
+class TwoFactorChallengeSerializer(serializers.Serializer):
+    """Exchange a login challenge token plus TOTP/backup code for JWTs."""
+
+    challenge_token = serializers.CharField()
+    token = serializers.CharField(min_length=6, max_length=8)
+
+    def validate_token(self, value):
+        value = value.strip().upper()
+        if not value.isalnum():
+            raise serializers.ValidationError("Token must be alphanumeric")
+        return value
 
 
 class TwoFactorStatusSerializer(serializers.ModelSerializer):
     class Meta:
         model = Student
-        fields = ['two_factor_enabled', 'two_factor_verified']
+        fields = ['two_factor_enabled']
 
 
 class TwoFactorDisableSerializer(serializers.Serializer):
