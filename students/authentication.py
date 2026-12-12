@@ -1,30 +1,46 @@
+from urllib.parse import parse_qs
+
+from channels.db import database_sync_to_async
 from channels.middleware import BaseMiddleware
 from django.contrib.auth.models import AnonymousUser
-from channels.db import database_sync_to_async
-from django.contrib.auth import get_user_model
 
 
-class PersistentAuthMiddleware(BaseMiddleware):
+@database_sync_to_async
+def get_user_from_token(raw_token):
+    from django.contrib.auth import get_user_model
+    from rest_framework_simplejwt.exceptions import TokenError
+    from rest_framework_simplejwt.tokens import AccessToken
+
+    user_model = get_user_model()
+    try:
+        token = AccessToken(raw_token)
+        user = user_model.objects.get(pk=token['user_id'])
+    except (TokenError, KeyError, user_model.DoesNotExist):
+        return AnonymousUser()
+    if not user.is_active:
+        return AnonymousUser()
+    return user
+
+
+class JWTAuthMiddleware(BaseMiddleware):
+    """Authenticate WebSocket connections from the ``token`` query parameter.
+
+    The marketplace frontend connects as
+    ``ws://host/ws/marketplace/?token=<access JWT>``; the same applies to
+    ``/ws/chat/<conversation_id>/?token=<access JWT>``.
+    """
+
     async def __call__(self, scope, receive, send):
-        # Get the user from the session
-        scope['user'] = await self.get_user(scope)
+        scope = dict(scope)
+        raw_token = self.get_token(scope)
+        scope['user'] = (
+            await get_user_from_token(raw_token) if raw_token else AnonymousUser()
+        )
         return await super().__call__(scope, receive, send)
 
-    @database_sync_to_async
-    def get_user(self, scope):
-        from django.contrib.sessions.backends.db import SessionStore
-        # Retrieve session key from cookies
-        session_key = scope.get('cookies', {}).get('sessionid')
-        if not session_key:
-            return AnonymousUser()
-        # Recreate the session
-        session = SessionStore(session_key)
-        # Retrieve user ID from session
-        user_id = session.get('_auth_user_id')
-        if user_id:
-            CustomUser = get_user_model()
-            try:
-                return CustomUser.objects.get(pk=user_id)
-            except CustomUser.DoesNotExist:
-                return AnonymousUser()
-        return AnonymousUser()
+    @staticmethod
+    def get_token(scope):
+        query_string = scope.get('query_string', b'')
+        if isinstance(query_string, bytes):
+            query_string = query_string.decode('utf-8', errors='ignore')
+        return parse_qs(query_string).get('token', [None])[0]
