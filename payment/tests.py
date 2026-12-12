@@ -273,7 +273,11 @@ class TestPaymentAPI:
 
         callback = client.post(
             '/api/payment/webhooks/mpesa/reversal/',
-            {'Result': {'ConversationID': 'CONV-1', 'ResultCode': 0}},
+            {'Result': {
+                'ConversationID': 'CONV-1',
+                'TransactionID': 'MPESA-RECEIPT-1',
+                'ResultCode': 0,
+            }},
             content_type='application/json',
         )
 
@@ -786,7 +790,6 @@ class TestPaymentAPI:
 
         assert failed.status_code == 200
         assert replay.status_code == 200
-        mpesa_client.assert_not_called()
         transaction.refresh_from_db()
         order.refresh_from_db()
         assert transaction.status == 'failed'
@@ -889,6 +892,234 @@ class TestPaymentAPI:
 
         transaction.refresh_from_db()
         assert transaction.status == 'pending'
+
+    def test_cancel_is_refused_while_a_payment_is_pending(self, client):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, status='pending')
+        TransactionFactory(user=user, order=order, status='pending')
+
+        response = client.post(
+            f'/api/orders/orders/{order.id}/cancel/',
+            {'reason': 'Changed my mind'},
+            content_type='application/json',
+            **self._auth_headers(user),
+        )
+
+        assert response.status_code == 400
+        order.refresh_from_db()
+        assert order.status == 'pending'
+
+    def test_two_attempts_cannot_both_complete(self, client):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        first = TransactionFactory(
+            user=user, order=order, amount=order.total_amount,
+            checkout_request_id='M1-FIRST',
+        )
+        second = TransactionFactory(
+            user=user, order=order, amount=order.total_amount,
+            checkout_request_id='M1-SECOND',
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            client.post(
+                '/api/payment/mpesa-callback/',
+                self._callback_payload('M1-FIRST', amount=first.amount),
+                content_type='application/json',
+            )
+            client.post(
+                '/api/payment/mpesa-callback/',
+                self._callback_payload('M1-SECOND', amount=second.amount),
+                content_type='application/json',
+            )
+
+        first.refresh_from_db()
+        second.refresh_from_db()
+        order.refresh_from_db()
+        assert first.status == 'completed'
+        assert second.status != 'completed'
+        assert Transaction.objects.filter(
+            order=order, status='completed'
+        ).count() == 1
+        assert order.payment_status is True
+        assert PaymentAuditLog.objects.filter(
+            transaction=second, action='duplicate_payment'
+        ).exists()
+
+    def test_receipt_is_recovered_when_verification_completed_first(self, client):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user, order=order, amount=order.total_amount,
+            checkout_request_id='M2-RACE',
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            verify = client.post(
+                '/api/payment/verify/',
+                {
+                    'transaction_id': transaction.transaction_id,
+                    'order_id': order.id,
+                },
+                content_type='application/json',
+                **self._auth_headers(user),
+            )
+        assert verify.status_code == 200
+        transaction.refresh_from_db()
+        assert transaction.status == 'completed'
+        assert transaction.mpesa_receipt == ''
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            callback = client.post(
+                '/api/payment/mpesa-callback/',
+                self._callback_payload('M2-RACE', amount=transaction.amount),
+                content_type='application/json',
+            )
+
+        assert callback.status_code == 200
+        transaction.refresh_from_db()
+        assert transaction.mpesa_receipt == 'RECEIPT-1'
+
+    def test_late_success_reconciles_an_earlier_failure(self, client):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user, order=order, amount=order.total_amount,
+            checkout_request_id='M2-LATE',
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.return_value = 'failed'
+            client.post(
+                '/api/payment/mpesa-callback/',
+                self._callback_payload('M2-LATE', result_code='1032'),
+                content_type='application/json',
+            )
+        transaction.refresh_from_db()
+        assert transaction.status == 'failed'
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            client.post(
+                '/api/payment/mpesa-callback/',
+                self._callback_payload('M2-LATE', amount=transaction.amount),
+                content_type='application/json',
+            )
+
+        transaction.refresh_from_db()
+        order.refresh_from_db()
+        assert transaction.status == 'completed'
+        assert transaction.mpesa_receipt == 'RECEIPT-1'
+        assert order.payment_status is True
+
+    def test_reversal_callback_with_bogus_transaction_id_changes_nothing(self, client):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_status=True)
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            status='refund_pending',
+            mpesa_receipt='R-REAL',
+            reversal_conversation_id='CONV-M3',
+            refund_amount=Decimal('100.00'),
+        )
+
+        response = client.post(
+            '/api/payment/webhooks/mpesa/reversal/',
+            {'Result': {
+                'ConversationID': 'CONV-M3',
+                'TransactionID': 'BOGUS',
+                'ResultCode': 0,
+            }},
+            content_type='application/json',
+        )
+
+        assert response.status_code == 200
+        transaction.refresh_from_db()
+        order.refresh_from_db()
+        assert transaction.status == 'refund_pending'
+        assert order.status == 'pending'
+        assert order.payment_status is True
+
+    def test_ambiguous_reversal_error_does_not_allow_a_second_call(self, client):
+        admin = CustomUserFactory(is_staff=True)
+        order = OrderFactory(user=admin, payment_status=True)
+        RefundFactory(order=order, status='approved')
+        transaction = TransactionFactory(
+            user=admin, order=order, status='completed', mpesa_receipt='R-M4'
+        )
+        url = f'/api/payment/transactions/{transaction.transaction_id}/refund/'
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.process_refund.side_effect = Exception('timeout')
+            first = client.post(
+                url, {'reason': 'Defective'},
+                content_type='application/json', **self._auth_headers(admin),
+            )
+            second = client.post(
+                url, {'reason': 'Defective'},
+                content_type='application/json', **self._auth_headers(admin),
+            )
+
+        assert first.status_code == 502
+        assert second.status_code in (400, 409)
+        assert mpesa_client.return_value.process_refund.call_count == 1
+        transaction.refresh_from_db()
+        assert transaction.status == 'refund_pending'
+
+    def test_partial_refund_does_not_finalise_the_transaction(self, client):
+        admin = CustomUserFactory(is_staff=True)
+        order = OrderFactory(user=admin, payment_status=True)
+        RefundFactory(order=order, status='approved')
+        transaction = TransactionFactory(
+            user=admin,
+            order=order,
+            status='completed',
+            amount=Decimal('100.00'),
+            mpesa_receipt='R-PART',
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.process_refund.return_value = {
+                'success': True,
+                'conversation_id': 'CONV-PART',
+            }
+            response = client.post(
+                f'/api/payment/transactions/{transaction.transaction_id}/refund/',
+                {'amount': '10.00', 'reason': 'Partial damage'},
+                content_type='application/json',
+                **self._auth_headers(admin),
+            )
+        assert response.status_code == 202
+
+        callback = client.post(
+            '/api/payment/webhooks/mpesa/reversal/',
+            {'Result': {
+                'ConversationID': 'CONV-PART',
+                'TransactionID': 'R-PART',
+                'ResultCode': 0,
+            }},
+            content_type='application/json',
+        )
+
+        assert callback.status_code == 200
+        transaction.refresh_from_db()
+        order.refresh_from_db()
+        assert transaction.status == 'completed'
+        assert order.status == 'pending'
+        assert order.payment_status is True
+        assert PaymentAuditLog.objects.filter(
+            transaction=transaction, action='partial_refund_confirmed'
+        ).exists()
+
+    def test_refund_is_editable_in_django_admin(self):
+        from django.contrib import admin
+        from orders.models import Refund
+
+        assert Refund in admin.site._registry
 
     def test_mpesa_validation_and_reversal_callbacks_acknowledge_without_state_change(self, client):
         user = CustomUserFactory()

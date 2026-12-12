@@ -3,6 +3,7 @@ from django.db.models import Count
 from django.http import HttpResponse
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from .models import Order
@@ -78,6 +79,16 @@ class OrderViewSet(viewsets.ModelViewSet):
             locked = Order.objects.select_for_update().get(
                 pk=serializer.instance.pk
             )
+            if (
+                locked.status != 'canceled'
+                and serializer.validated_data.get('status') == 'canceled'
+                and locked.transactions.filter(
+                    status__in=['pending', 'refund_pending']
+                ).exists()
+            ):
+                raise ValidationError(
+                    {'error': 'Cannot cancel an order with a payment in progress.'}
+                )
             serializer.instance = locked
             order = serializer.save()
             if previous_status != 'canceled' and order.status == 'canceled':
@@ -93,6 +104,15 @@ class OrderViewSet(viewsets.ModelViewSet):
         serializer.is_valid(raise_exception=True)
         with db_transaction.atomic():
             order = Order.objects.select_for_update().get(pk=order.pk)
+            if order.transactions.filter(
+                status__in=['pending', 'refund_pending']
+            ).exists():
+                # A late STK approval would otherwise charge the customer for
+                # a canceled order with released stock.
+                return Response(
+                    {'error': 'Cannot cancel an order with a payment in progress.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
             order.status = 'canceled'
             order.cancellation_reason = serializer.validated_data['reason']
             order.save(update_fields=['status', 'cancellation_reason'])
