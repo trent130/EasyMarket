@@ -1,7 +1,13 @@
+import json
+
 import pytest
+from asgiref.sync import async_to_sync
+from channels.security.websocket import AllowedHostsOriginValidator
+from channels.testing import WebsocketCommunicator
 from rest_framework_simplejwt.tokens import AccessToken
 
 from products.models import Product
+from students.authentication import JWTAuthMiddleware
 from tests.factories import (
     CustomUserFactory,
     ProductFactory,
@@ -10,8 +16,12 @@ from tests.factories import (
 pytestmark = pytest.mark.django_db
 
 
+def _token(user):
+    return str(AccessToken.for_user(user))
+
+
 def _auth(user):
-    return {'HTTP_AUTHORIZATION': f'Bearer {AccessToken.for_user(user)}'}
+    return {'HTTP_AUTHORIZATION': f'Bearer {_token(user)}'}
 
 
 def _seller():
@@ -101,3 +111,62 @@ class TestTextbookViewSetAuthorization:
             content_type='application/json',
         )
         assert resp.status_code == 401
+
+
+class TestJWTAuthMiddleware:
+    def _resolve_user(self, query_string):
+        captured = []
+
+        async def app(scope, receive, send):
+            captured.append(scope['user'])
+
+        scope = {'type': 'websocket', 'query_string': query_string}
+        async_to_sync(JWTAuthMiddleware(app))(scope, None, None)
+        return captured[0]
+
+    def test_valid_token_authenticates(self):
+        user = CustomUserFactory()
+        resolved = self._resolve_user(f'token={_token(user)}'.encode())
+        assert resolved.pk == user.pk
+
+    def test_missing_token_is_anonymous(self):
+        resolved = self._resolve_user(b'')
+        assert resolved.is_authenticated is False
+
+    def test_invalid_token_is_anonymous(self):
+        resolved = self._resolve_user(b'token=not-a-jwt')
+        assert resolved.is_authenticated is False
+
+    def test_inactive_user_is_anonymous(self):
+        user = CustomUserFactory()
+        token = _token(user)
+        user.is_active = False
+        user.save(update_fields=['is_active'])
+        resolved = self._resolve_user(f'token={token}'.encode())
+        assert resolved.is_authenticated is False
+
+
+class TestWebsocketOriginValidator:
+    @staticmethod
+    async def _accepting_app(scope, receive, send):
+        await receive()
+        await send({'type': 'websocket.accept'})
+
+    def _connect(self, headers):
+        communicator = WebsocketCommunicator(
+            AllowedHostsOriginValidator(self._accepting_app),
+            '/ws/',
+            headers=headers,
+        )
+        return async_to_sync(communicator.connect)()
+
+    def test_allowed_origin_passes(self):
+        assert self._connect([(b'origin', b'http://localhost')]) == (True, None)
+
+    def test_foreign_origin_rejected(self):
+        connected, _ = self._connect([(b'origin', b'http://evil.example.com')])
+        assert connected is False
+
+    def test_missing_origin_rejected(self):
+        connected, _ = self._connect([])
+        assert connected is False
