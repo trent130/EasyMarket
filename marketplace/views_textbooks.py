@@ -1,18 +1,22 @@
 from rest_framework import viewsets, filters, status, permissions
 from rest_framework.decorators import action
-from rest_framework.exceptions import APIException, PermissionDenied
+from rest_framework.exceptions import APIException, PermissionDenied, ValidationError
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticatedOrReadOnly
 from django.db.models import Q
 from django.http import Http404
 from products.models import Product
 from products.serializers import ProductListSerializer
+from users.models import Student
 from users.permissions import IsStudentOrAdmin
 
 
 class TextbookConflict(APIException):
     status_code = status.HTTP_409_CONFLICT
-    default_detail = 'Multiple textbook listings share this ISBN; use the listing id.'
+    default_detail = (
+        'Multiple textbook listings share this ISBN; manage the listing via '
+        '/api/products/products/<slug>/.'
+    )
     default_code = 'multiple_textbook_listings'
 
 
@@ -44,21 +48,28 @@ class TextbookViewSet(viewsets.ModelViewSet):
     ordering = ['-created_at']
 
     def get_queryset(self):
-        """Get publicly visible textbooks (products with ISBN).
+        """Get textbooks (products with ISBN).
 
-        For write actions the owning seller can also reach their own drafts
-        and inactive listings, without exposing anyone else's.
+        Reads only see publicly visible listings. For write actions the
+        owning seller also sees their own drafts/inactive listings, and
+        admins/staff see every listing (they have no seller profile).
         """
         queryset = Product.objects.visible().filter(
             isbn__isnull=False
         ).exclude(isbn='')
 
         if self.action in ['update', 'partial_update', 'destroy']:
-            seller = getattr(self.request.user, 'student_profile', None)
-            if seller is not None:
+            user = self.request.user
+            if user.is_staff or getattr(user, 'user_type', None) == 'admin':
                 queryset = Product.objects.filter(
-                    Q(is_active=True, is_draft=False) | Q(student=seller)
-                ).filter(isbn__isnull=False).exclude(isbn='')
+                    isbn__isnull=False
+                ).exclude(isbn='')
+            else:
+                seller = getattr(user, 'student_profile', None)
+                if seller is not None:
+                    queryset = Product.objects.filter(
+                        Q(is_active=True, is_draft=False) | Q(student=seller)
+                    ).filter(isbn__isnull=False).exclude(isbn='')
 
         # Filter by parameters
         title = self.request.query_params.get('title')
@@ -91,16 +102,20 @@ class TextbookViewSet(viewsets.ModelViewSet):
 
         ISBN identifies a book, not a listing, so several sellers may list the
         same book. Write actions are scoped to the requesting seller's own
-        listing; reads return the newest publicly visible listing.
+        listing (admins, who have no seller profile, resolve across all
+        listings and get 409 when the ISBN is ambiguous); reads return the
+        newest publicly visible listing.
         """
         isbn = self.kwargs.get(self.lookup_field)
         queryset = self.filter_queryset(self.get_queryset()).filter(isbn=isbn)
 
         if self.action in ('update', 'partial_update', 'destroy'):
-            seller = getattr(self.request.user, 'student_profile', None)
-            if seller is None:
-                raise Http404
-            queryset = queryset.filter(student=seller)
+            user = self.request.user
+            if not (user.is_staff or getattr(user, 'user_type', None) == 'admin'):
+                seller = getattr(user, 'student_profile', None)
+                if seller is None:
+                    raise Http404
+                queryset = queryset.filter(student=seller)
             if queryset.count() > 1:
                 raise TextbookConflict()
             obj = queryset.first()
@@ -114,9 +129,25 @@ class TextbookViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         seller = getattr(self.request.user, 'student_profile', None)
-        if seller is None:
-            raise PermissionDenied('A seller profile is required to create textbooks.')
-        serializer.save(student=seller)
+        if seller is not None:
+            serializer.save(student=seller)
+            return
+
+        if self.request.user.is_staff or getattr(self.request.user, 'user_type', None) == 'admin':
+            # Admins have no seller profile, so they must name the seller.
+            student_id = self.request.data.get('student')
+            if not student_id:
+                raise ValidationError({
+                    'student': 'student is required when creating as an admin.'
+                })
+            try:
+                student = Student.objects.get(pk=student_id)
+            except (Student.DoesNotExist, TypeError, ValueError):
+                raise ValidationError({'student': 'Invalid student id.'})
+            serializer.save(student=student)
+            return
+
+        raise PermissionDenied('A seller profile is required to create textbooks.')
 
     @action(detail=False, methods=['get'])
     def search(self, request):

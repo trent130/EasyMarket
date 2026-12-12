@@ -1,4 +1,5 @@
 import json
+from datetime import timedelta
 
 import pytest
 from asgiref.sync import async_to_sync
@@ -7,6 +8,7 @@ from channels.routing import URLRouter
 from channels.security.websocket import AllowedHostsOriginValidator
 from channels.testing import WebsocketCommunicator
 from django.conf import settings
+from django.utils import timezone
 from rest_framework_simplejwt.tokens import AccessToken
 
 from chat.models import Conversation
@@ -288,6 +290,21 @@ class TestMarketplaceConsumer:
 
         assert async_to_sync(scenario)()['type'] == 'ERROR'
 
+    def test_binary_frame_returns_error(self):
+        user = CustomUserFactory()
+
+        async def scenario():
+            communicator = WebsocketCommunicator(_ws_app(), _marketplace_path(user))
+            try:
+                assert (await communicator.connect())[0] is True
+                await communicator.send_to(bytes_data=b'\x00\x01')
+                return json.loads(await communicator.receive_from())
+            finally:
+                await communicator.disconnect()
+
+        response = async_to_sync(scenario)()
+        assert response['type'] == 'ERROR'
+
     def test_server_side_product_update_is_pushed(self):
         user = CustomUserFactory()
 
@@ -428,6 +445,26 @@ class TestChatConsumer:
         response = async_to_sync(scenario)()
         assert response['type'] == 'CHAT_MESSAGE'
         assert response['payload']['content'] == 'enveloped'
+
+    def test_non_string_chat_message_returns_error(self):
+        member = CustomUserFactory()
+        conversation = self._conversation(member)
+
+        async def scenario():
+            communicator = WebsocketCommunicator(
+                _ws_app(), _chat_path(conversation, member)
+            )
+            try:
+                assert (await communicator.connect())[0] is True
+                await communicator.send_to(text_data=json.dumps({
+                    'type': 'CHAT_MESSAGE',
+                    'payload': {'message': 123},
+                }))
+                return json.loads(await communicator.receive_from())
+            finally:
+                await communicator.disconnect()
+
+        assert async_to_sync(scenario)()['type'] == 'ERROR'
 
 
 @pytest.mark.django_db(transaction=True)
@@ -617,6 +654,19 @@ class TestTextbookDuplicateIsbnResolution:
         assert resp.status_code == 200
         assert resp.json()['id'] in {first.id, second.id}
 
+    def test_detail_read_returns_newest_visible_listing(self, client):
+        user, seller = _seller()
+        self._listing(
+            seller,
+            title='Older',
+            created_at=timezone.now() - timedelta(days=1),
+        )
+        newest = self._listing(seller, title='Newest', created_at=timezone.now())
+
+        resp = client.get(f'/api/marketplace/textbooks/{self.ISBN}/', **_auth(user))
+        assert resp.status_code == 200
+        assert resp.json()['id'] == newest.id
+
     def test_owner_patch_targets_own_listing(self, client):
         owner_user, owner = _seller()
         _, other = _seller()
@@ -711,3 +761,77 @@ class TestRecommendationsVisibility:
         assert 'Visible recommendation' in titles
         assert 'Draft recommendation' not in titles
         assert 'Inactive recommendation' not in titles
+
+
+class TestTextbookAdminAccess:
+    ISBN = '9780000000100'
+
+    def _admin(self):
+        # Admins do not get a Student profile from the post_save signal.
+        return CustomUserFactory(user_type='admin')
+
+    def test_admin_without_seller_profile_can_patch(self, client):
+        admin = self._admin()
+        _, seller = _seller()
+        textbook = ProductFactory(student=seller, isbn=self.ISBN, title='Before')
+
+        resp = client.patch(
+            f'/api/marketplace/textbooks/{self.ISBN}/',
+            {'title': 'Admin edited'},
+            content_type='application/json',
+            **_auth(admin),
+        )
+        assert resp.status_code == 200
+        textbook.refresh_from_db()
+        assert textbook.title == 'Admin edited'
+
+    def test_admin_without_seller_profile_can_delete(self, client):
+        admin = self._admin()
+        _, seller = _seller()
+        textbook = ProductFactory(student=seller, isbn=self.ISBN)
+
+        resp = client.delete(
+            f'/api/marketplace/textbooks/{self.ISBN}/', **_auth(admin)
+        )
+        assert resp.status_code == 204
+        assert not Product.objects.filter(pk=textbook.pk).exists()
+
+    def test_admin_can_create_for_a_named_seller(self, client):
+        admin = self._admin()
+        _, seller = _seller()
+
+        resp = client.post(
+            '/api/marketplace/textbooks/',
+            {'title': 'Admin created', 'price': '12.50', 'student': seller.id},
+            content_type='application/json',
+            **_auth(admin),
+        )
+        assert resp.status_code == 201
+        created = Product.objects.get(pk=resp.json()['id'])
+        assert created.student_id == seller.id
+
+    def test_admin_create_without_seller_returns_400(self, client):
+        admin = self._admin()
+
+        resp = client.post(
+            '/api/marketplace/textbooks/',
+            {'title': 'No seller', 'price': '12.50'},
+            content_type='application/json',
+            **_auth(admin),
+        )
+        assert resp.status_code == 400
+
+    def test_admin_patch_ambiguous_isbn_returns_409(self, client):
+        admin = self._admin()
+        _, seller_a = _seller()
+        _, seller_b = _seller()
+        ProductFactory(student=seller_a, isbn=self.ISBN)
+        ProductFactory(student=seller_b, isbn=self.ISBN)
+
+        resp = client.patch(
+            f'/api/marketplace/textbooks/{self.ISBN}/',
+            {'title': 'Ambiguous'},
+            content_type='application/json',
+            **_auth(admin),
+        )
+        assert resp.status_code == 409
