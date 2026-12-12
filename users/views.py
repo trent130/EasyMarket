@@ -24,6 +24,7 @@ from rest_framework.decorators import (
 )
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.response import Response
 from rest_framework_simplejwt.serializers import (
     TokenObtainPairSerializer,
@@ -68,6 +69,7 @@ from .utils.lockout import (
 from .utils.sessions import blacklist_jti, revoke_user_tokens
 from .utils.two_factor import (
     consume_challenge_token,
+    consume_totp,
     create_challenge_token,
     generate_totp_secret,
     get_challenge_user,
@@ -375,7 +377,7 @@ def verify_2fa(request):
     if not student.get_totp_secret():
         return Response({'error': '2FA setup has not been started'}, status=status.HTTP_400_BAD_REQUEST)
 
-    if not verify_student_totp(student, serializer.validated_data['token']):
+    if not consume_totp(student, serializer.validated_data['token']):
         return Response({'error': 'Invalid token'}, status=status.HTTP_400_BAD_REQUEST)
 
     if not student.two_factor_enabled:
@@ -416,7 +418,7 @@ def disable_2fa(request):
     if not serializer.is_valid():
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
-    if not verify_student_totp(student, serializer.validated_data['token']):
+    if not consume_totp(student, serializer.validated_data['token']):
         return Response({'error': 'Invalid token'}, status=status.HTTP_400_BAD_REQUEST)
 
     student.two_factor_enabled = False
@@ -424,7 +426,15 @@ def disable_2fa(request):
     student.backup_codes = []
     student.save(update_fields=['two_factor_enabled', 'two_factor_secret', 'backup_codes'])
 
-    return Response({'message': 'Two-factor authentication has been disabled'})
+    # Old tokens can still carry a 2fa=True claim; revoke them so re-enabling
+    # 2FA later cannot resurrect them, then hand the caller a fresh pair.
+    revoke_user_tokens(request.user)
+    refresh = _issue_tokens(request.user)
+    _record_session(request, request.user, refresh)
+    return Response({
+        'message': 'Two-factor authentication has been disabled',
+        **_auth_payload(request.user, refresh),
+    })
 
 
 def rate_limit(identifier):
@@ -662,15 +672,17 @@ def change_password(request):
     except DjangoValidationError as exc:
         return Response({'error': exc.messages}, status=status.HTTP_400_BAD_REQUEST)
 
+    was_verified = bool(request.auth) and request.auth.get('2fa') is True
     user.set_password(new_password)
     user.save(update_fields=['password'])
 
-    # Keep the caller's session (identified by X-Refresh-Token) when possible;
-    # otherwise bump token_version so every outstanding access token dies too.
-    keep_jti = _current_refresh_jti(request)
-    revoke_user_tokens(user, keep_jti=keep_jti, bump_version=keep_jti is None)
+    # Revoke every session, bumping token_version so outstanding access tokens
+    # die immediately, then hand the caller a fresh pair.
+    revoke_user_tokens(user)
+    refresh = _issue_tokens(user, two_factor_verified=was_verified)
+    _record_session(request, user, refresh)
 
-    return Response({'message': 'Password changed successfully'})
+    return Response({'message': 'Password changed successfully', **_auth_payload(user, refresh)})
 
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
@@ -773,6 +785,22 @@ def regenerate_backup_codes(request):
             status=status.HTTP_400_BAD_REQUEST
         )
 
+    # Backup codes can complete a login challenge, so they may only be
+    # regenerated from a completed 2FA challenge or after a fresh proof.
+    auth = getattr(request, 'auth', None)
+    if not (auth and auth.get('2fa') is True):
+        proof = request.data.get('token') or request.data.get('code')
+        if not proof:
+            return Response(
+                {'error': 'Two-factor proof required'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if not (consume_totp(student, proof) or student.verify_backup_code(proof)):
+            return Response(
+                {'error': 'Invalid two-factor proof'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
     backup_codes = student.generate_backup_codes()
     serializer = BackupCodesSerializer(data={'codes': backup_codes})
     if serializer.is_valid():
@@ -839,9 +867,17 @@ class CustomTokenRefreshSerializer(TokenRefreshSerializer):
     def validate(self, attrs):
         old_jti = None
         try:
-            old_jti = RefreshToken(attrs['refresh'])['jti']
+            old_token = RefreshToken(attrs['refresh'])
+            old_jti = old_token['jti']
+            user_id = old_token.get('user_id')
+            claimed_version = old_token.get('token_version', 0)
         except Exception:
-            pass
+            user_id = None
+            claimed_version = None
+        if user_id is not None and claimed_version is not None:
+            user = CustomUser.objects.filter(pk=user_id).first()
+            if user is not None and claimed_version != user.token_version:
+                raise AuthenticationFailed('Token has been revoked', code='token_revoked')
         data = super().validate(attrs)
         new_refresh = data.get('refresh')
         if old_jti and new_refresh:
@@ -884,7 +920,7 @@ def two_factor_challenge(request):
         return Response({'error': 'Two-factor authentication is not enabled'}, status=status.HTTP_400_BAD_REQUEST)
 
     code = serializer.validated_data['token']
-    valid = code.isdigit() and len(code) == 6 and verify_student_totp(student, code)
+    valid = code.isdigit() and len(code) == 6 and consume_totp(student, code)
     if not valid:
         valid = student.verify_backup_code(code)
 
@@ -893,7 +929,8 @@ def two_factor_challenge(request):
         return Response({'error': 'Invalid two-factor token'}, status=status.HTTP_401_UNAUTHORIZED)
 
     clear_failures(key)
-    consume_challenge_token(jti)
+    if not consume_challenge_token(jti):
+        return Response({'error': 'Challenge already used'}, status=status.HTTP_401_UNAUTHORIZED)
     refresh = _issue_tokens(user, two_factor_verified=True)
     _record_session(request, user, refresh)
     return Response(_auth_payload(user, refresh), status=status.HTTP_200_OK)

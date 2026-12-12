@@ -28,6 +28,19 @@ def encrypt_existing_totp_secrets(apps, schema_editor):
             )
 
 
+def decrypt_totp_secrets(apps, schema_editor):
+    """Reverse: restore plaintext secrets before the field shrinks back to 32."""
+    Student = apps.get_model('users', 'Student')
+    fernet = _fernet()
+    for student in Student.objects.exclude(two_factor_secret__isnull=True).exclude(two_factor_secret=''):
+        value = student.two_factor_secret
+        try:
+            plaintext = fernet.decrypt(value.encode()).decode()
+        except Exception:
+            continue
+        Student.objects.filter(pk=student.pk).update(two_factor_secret=plaintext)
+
+
 class Migration(migrations.Migration):
 
     dependencies = [
@@ -51,6 +64,6 @@ class Migration(migrations.Migration):
         ),
         migrations.RunPython(
             encrypt_existing_totp_secrets,
-            reverse_code=migrations.RunPython.noop,
+            reverse_code=decrypt_totp_secrets,
         ),
     ]

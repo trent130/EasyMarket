@@ -88,6 +88,22 @@ def verify_student_totp(student, token):
     return verify_totp(student.get_totp_secret(), token)
 
 
+TOTP_REPLAY_PREFIX = '2fa-used-otp:'
+
+
+def consume_totp(student, token):
+    """Verify a TOTP token and atomically mark it used (replay guard).
+
+    A code stays valid for its time step (plus the accepted window), so the
+    same code must not be accepted twice for the same account.
+    """
+    if not verify_student_totp(student, token):
+        return False
+    key = f'{TOTP_REPLAY_PREFIX}{student.user_id}:{token}'
+    # cache.add is a single atomic operation (locmem lock / Redis SETNX).
+    return bool(cache.add(key, True, timeout=120))
+
+
 def is_path_protected(path):
     """Check if a path requires 2FA verification"""
     protected_paths = getattr(settings, 'TWO_FACTOR_SETTINGS', {}).get('PROTECTED_PATHS', [])
@@ -95,6 +111,9 @@ def is_path_protected(path):
 
 
 # --- Short-lived, single-use login challenge tokens -------------------------
+#
+# NOTE: single-use state lives in Django's cache. LocMemCache is per process;
+# configure a shared cache (Redis) when running multiple workers.
 
 def create_challenge_token(user):
     """Create a signed, short-lived, single-use token bound to ``user``."""
@@ -129,6 +148,17 @@ def get_challenge_user(token):
 
 
 def consume_challenge_token(jti):
-    """Invalidate a challenge token so it cannot be replayed."""
-    if jti:
-        cache.delete(f'{CHALLENGE_CACHE_PREFIX}{jti}')
+    """Atomically claim a challenge token.
+
+    Returns False when it was already consumed by a concurrent request, so a
+    challenge can never be redeemed twice even under a race.
+    """
+    if not jti:
+        return False
+    key = f'{CHALLENGE_CACHE_PREFIX}{jti}'
+    if cache.get(f'{key}:used'):
+        return False
+    claimed = bool(cache.add(f'{key}:used', True, CHALLENGE_MAX_AGE))
+    if claimed:
+        cache.delete(key)
+    return claimed

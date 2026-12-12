@@ -95,6 +95,9 @@ CRISPY_TEMPLATE_PACK = 'bootstrap4'
 REDIS_HOST = os.getenv('REDIS_HOST')
 REDIS_PORT = int(os.getenv('REDIS_PORT', '6379'))
 REDIS_DB = int(os.getenv('REDIS_DB', '0'))
+# Number of reverse proxies in front of the app. 0 means X-Forwarded-For is
+# untrusted and the client IP comes from REMOTE_ADDR.
+TRUSTED_PROXY_COUNT = int(os.getenv('TRUSTED_PROXY_COUNT', '0'))
 
 INSTALLED_APPS = [
     'django.contrib.admin',
@@ -190,6 +193,9 @@ REST_FRAMEWORK = {
     ],
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
     'PAGE_SIZE': 10,
+    # Same trust decision as users.utils.lockout.client_ip: never read
+    # X-Forwarded-For unless proxies are explicitly configured.
+    'NUM_PROXIES': TRUSTED_PROXY_COUNT,
     'DEFAULT_THROTTLE_RATES': {
         'auth_signin': '10/min',
         'auth_token': '10/min',

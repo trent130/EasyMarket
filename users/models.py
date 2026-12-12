@@ -144,16 +144,25 @@ class Student(models.Model):
         """Verify and consume a backup code (single use, constant-time compare)."""
         if not code:
             return False
-        for hashed in list(self.backup_codes):
-            try:
-                matches = check_password(code, hashed)
-            except ValueError:
-                # Legacy plaintext entry that is not a valid hash.
-                matches = False
-            if matches:
-                self.backup_codes = [h for h in self.backup_codes if h != hashed]
-                self.save(update_fields=['backup_codes'])
-                return True
+        from django.db import transaction
+
+        with transaction.atomic():
+            # Row lock makes the consume atomic: two concurrent requests with
+            # the same code cannot both succeed.
+            student = Student.objects.select_for_update().get(pk=self.pk)
+            for hashed in list(student.backup_codes):
+                try:
+                    matches = check_password(code, hashed)
+                except ValueError:
+                    # Legacy plaintext entry that is not a valid hash.
+                    matches = False
+                if matches:
+                    student.backup_codes = [
+                        h for h in student.backup_codes if h != hashed
+                    ]
+                    student.save(update_fields=['backup_codes'])
+                    self.backup_codes = student.backup_codes
+                    return True
         return False
 
     def set_totp_secret(self, secret):

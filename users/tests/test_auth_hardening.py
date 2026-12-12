@@ -18,6 +18,7 @@ from users import views as user_views
 from users.authentication import EmailOrUsernameModelBackend
 from users.models import CustomUser, Student, UserSession
 from users.utils import two_factor as tf_utils
+from users.utils.lockout import client_ip
 
 pytestmark = pytest.mark.django_db
 
@@ -475,22 +476,28 @@ class TestChangePassword:
         resp = self._change(client, student.user, payload={'confirm_password': 'Different1!'})
         assert resp.status_code == 400
 
-    def test_revokes_other_sessions_and_keeps_current(self, client):
+    def test_revokes_all_sessions_and_returns_fresh_tokens(self, client):
         student = make_student()
         current = RefreshToken.for_user(student.user)
         other = RefreshToken.for_user(student.user)
         UserSession.objects.create(user=student.user, jti=current['jti'])
         UserSession.objects.create(user=student.user, jti=other['jti'])
+        old_access = access_for(student.user)
 
         resp = self._change(client, student.user, HTTP_X_REFRESH_TOKEN=str(current))
 
         assert resp.status_code == 200
+        body = resp.json()
+        assert body['access'] and body['refresh']
+        assert BlacklistedToken.objects.filter(token__jti=current['jti']).exists()
         assert BlacklistedToken.objects.filter(token__jti=other['jti']).exists()
-        assert not BlacklistedToken.objects.filter(token__jti=current['jti']).exists()
-        assert UserSession.objects.get(jti=current['jti']).is_active is True
-        assert UserSession.objects.get(jti=other['jti']).is_active is False
         student.user.refresh_from_db()
-        assert student.user.token_version == 0  # current session stays valid
+        assert student.user.token_version == 1
+        # Old access tokens are dead immediately, the returned one works.
+        blocked = client.get('/api/users/auth/me/', HTTP_AUTHORIZATION=f'Bearer {old_access}')
+        assert blocked.status_code == 401
+        fresh = client.get('/api/users/auth/me/', HTTP_AUTHORIZATION=f"Bearer {body['access']}")
+        assert fresh.status_code == 200
 
     def test_without_refresh_header_revokes_everything(self, client):
         student = make_student()
@@ -715,3 +722,269 @@ class TestTwoFactorPermission:
         resp = client.get('/api/users/auth/2fa/status/', **auth_headers(student.user))
 
         assert resp.status_code == 200
+
+
+# --- Round 2: backup-code regeneration requires a 2FA proof ----------------
+
+class TestRegenerateBackupCodesProof:
+    def _regenerate(self, client, user, two_factor=False, payload=None):
+        return client.post(
+            '/api/users/auth/2fa/regenerate/',
+            payload or {},
+            content_type='application/json',
+            **auth_headers(user, two_factor),
+        )
+
+    def test_unverified_token_without_proof_is_rejected(self, client):
+        secret = pyotp.random_base32()
+        student = make_student(enable_2fa=True, secret=secret)
+        student.generate_backup_codes()
+        student.refresh_from_db()
+        stored_before = list(student.backup_codes)
+
+        resp = self._regenerate(client, student.user)
+
+        assert resp.status_code == 403
+        assert 'codes' not in resp.json()
+        student.refresh_from_db()
+        assert student.backup_codes == stored_before
+
+    def test_unverified_token_with_totp_proof_succeeds(self, client):
+        secret = pyotp.random_base32()
+        student = make_student(enable_2fa=True, secret=secret)
+
+        resp = self._regenerate(
+            client, student.user, payload={'token': pyotp.TOTP(secret).now()}
+        )
+
+        assert resp.status_code == 200
+        codes = resp.json()['codes']
+        assert len(codes) == 8
+        # The freshly returned codes can complete a login challenge.
+        challenge = challenge_for(client, student)
+        login = client.post(
+            '/api/users/auth/2fa/challenge/',
+            {'challenge_token': challenge, 'token': codes[0]},
+            content_type='application/json',
+        )
+        assert login.status_code == 200
+
+    def test_unverified_token_with_backup_code_proof_succeeds(self, client):
+        secret = pyotp.random_base32()
+        student = make_student(enable_2fa=True, secret=secret)
+        code = student.generate_backup_codes()[0]
+
+        resp = self._regenerate(client, student.user, payload={'code': code})
+
+        assert resp.status_code == 200
+
+    def test_unverified_token_with_wrong_proof_is_rejected(self, client):
+        secret = pyotp.random_base32()
+        student = make_student(enable_2fa=True, secret=secret)
+        student.generate_backup_codes()
+        student.refresh_from_db()
+        stored_before = list(student.backup_codes)
+
+        resp = self._regenerate(
+            client, student.user, payload={'token': wrong_totp(secret)}
+        )
+
+        assert resp.status_code == 400
+        student.refresh_from_db()
+        assert student.backup_codes == stored_before
+
+    def test_verified_token_can_regenerate_without_proof(self, client):
+        student = make_student(enable_2fa=True)
+
+        resp = self._regenerate(client, student.user, two_factor=True)
+
+        assert resp.status_code == 200
+        assert len(resp.json()['codes']) == 8
+
+
+# --- Round 2: client IP must not be spoofable via X-Forwarded-For ----------
+
+class TestClientIpTrust:
+    def test_default_ignores_forwarded_for(self, rf):
+        request = rf.get('/', REMOTE_ADDR='10.0.0.1', HTTP_X_FORWARDED_FOR='1.1.1.1')
+        assert client_ip(request) == '10.0.0.1'
+
+    def test_trusted_proxy_uses_rightmost_forwarded_hop(self, rf, settings):
+        settings.TRUSTED_PROXY_COUNT = 1
+        request = rf.get(
+            '/', REMOTE_ADDR='10.0.0.1', HTTP_X_FORWARDED_FOR='6.6.6.6, 1.1.1.1'
+        )
+        assert client_ip(request) == '1.1.1.1'
+
+    def test_lockout_not_evaded_by_rotating_forwarded_for(self, client):
+        student = make_student()
+        for i in range(5):
+            client.post(
+                '/api/users/auth/signin/',
+                {'username_or_email': student.user.email, 'password': 'wrong'},
+                content_type='application/json',
+                HTTP_X_FORWARDED_FOR=f'9.9.9.{i}',
+            )
+
+        resp = client.post(
+            '/api/users/auth/signin/',
+            {'username_or_email': student.user.email, 'password': PASSWORD},
+            content_type='application/json',
+            HTTP_X_FORWARDED_FOR='8.8.8.8',
+        )
+
+        assert resp.status_code == 429
+
+    def test_throttle_not_evaded_by_rotating_forwarded_for(self, client):
+        for i in range(10):
+            resp = client.post(
+                '/api/users/auth/signin/',
+                {'username_or_email': f'ghost{i}@example.com', 'password': 'x'},
+                content_type='application/json',
+                HTTP_X_FORWARDED_FOR=f'7.7.7.{i}',
+            )
+            assert resp.status_code == 400
+
+        resp = client.post(
+            '/api/users/auth/signin/',
+            {'username_or_email': 'ghost10@example.com', 'password': 'x'},
+            content_type='application/json',
+            HTTP_X_FORWARDED_FOR='7.7.7.99',
+        )
+        assert resp.status_code == 429
+
+
+# --- Round 2: TOTP replay guard --------------------------------------------
+
+class TestTotpReplay:
+    def test_same_code_cannot_complete_two_challenges(self, client):
+        secret = pyotp.random_base32()
+        student = make_student(enable_2fa=True, secret=secret)
+        code = pyotp.TOTP(secret).now()
+
+        first = client.post(
+            '/api/users/auth/2fa/challenge/',
+            {'challenge_token': challenge_for(client, student), 'token': code},
+            content_type='application/json',
+        )
+        second = client.post(
+            '/api/users/auth/2fa/challenge/',
+            {'challenge_token': challenge_for(client, student), 'token': code},
+            content_type='application/json',
+        )
+
+        assert first.status_code == 200
+        assert second.status_code == 401
+
+    def test_same_code_cannot_be_verified_twice(self, client):
+        secret = pyotp.random_base32()
+        student = make_student(enable_2fa=True, secret=secret)
+        code = pyotp.TOTP(secret).now()
+
+        first = client.post(
+            '/api/users/auth/2fa/verify/',
+            {'token': code},
+            content_type='application/json',
+            **auth_headers(student.user),
+        )
+        second = client.post(
+            '/api/users/auth/2fa/verify/',
+            {'token': code},
+            content_type='application/json',
+            **auth_headers(student.user),
+        )
+
+        assert first.status_code == 200
+        assert second.status_code == 400
+
+
+# --- Round 2: 2fa claim invalidation on disable / re-enable ----------------
+
+class TestTwoFactorClaimInvalidation:
+    def test_disable_revokes_previously_verified_tokens(self, client):
+        secret = pyotp.random_base32()
+        student = make_student(enable_2fa=True, secret=secret)
+        verified_access = access_for(student.user, two_factor=True)
+        assert client.get(
+            '/api/users/auth/me/',
+            HTTP_AUTHORIZATION=f'Bearer {verified_access}',
+        ).status_code == 200
+
+        resp = client.post(
+            '/api/users/auth/2fa/disable/',
+            {'token': pyotp.TOTP(secret).now()},
+            content_type='application/json',
+            HTTP_AUTHORIZATION=f'Bearer {verified_access}',
+        )
+
+        assert resp.status_code == 200
+        student.user.refresh_from_db()
+        assert student.user.token_version == 1
+        assert client.get(
+            '/api/users/auth/me/',
+            HTTP_AUTHORIZATION=f'Bearer {verified_access}',
+        ).status_code == 401
+
+    def test_re_enable_does_not_resurrect_old_verified_token(self, client):
+        secret = pyotp.random_base32()
+        student = make_student(enable_2fa=True, secret=secret)
+        old_verified = access_for(student.user, two_factor=True)
+        client.post(
+            '/api/users/auth/2fa/disable/',
+            {'token': pyotp.TOTP(secret).now()},
+            content_type='application/json',
+            HTTP_AUTHORIZATION=f'Bearer {old_verified}',
+        )
+        student.user.refresh_from_db()
+
+        new_secret = client.post(
+            '/api/users/auth/2fa/enable/', **auth_headers(student.user)
+        ).json()['secret']
+        re_enabled = client.post(
+            '/api/users/auth/2fa/verify/',
+            {'token': pyotp.TOTP(new_secret).now()},
+            content_type='application/json',
+            **auth_headers(student.user),
+        )
+        assert re_enabled.status_code == 200
+
+        assert client.get(
+            '/api/users/auth/me/',
+            HTTP_AUTHORIZATION=f'Bearer {old_verified}',
+        ).status_code == 401
+
+
+# --- Round 2: refresh honours token_version --------------------------------
+
+class TestRefreshTokenVersion:
+    def test_refresh_rejected_after_version_bump(self, client):
+        student = make_student()
+        tokens = client.post(
+            '/api/users/auth/signin/',
+            {'username_or_email': student.user.username, 'password': PASSWORD},
+            content_type='application/json',
+        ).json()
+        student.user.token_version = 1
+        student.user.save(update_fields=['token_version'])
+
+        resp = client.post(
+            '/api/users/auth/token/refresh/',
+            {'refresh': tokens['refresh']},
+            content_type='application/json',
+        )
+
+        assert resp.status_code == 401
+
+
+# --- Round 2: decrypt does not silently accept corrupt ciphertext ----------
+
+class TestSecretDecryption:
+    def test_ciphertext_with_wrong_key_is_not_treated_as_plaintext(self, settings):
+        from cryptography.fernet import InvalidToken
+        from users.utils.crypto import decrypt_secret, encrypt_secret
+
+        encrypted = encrypt_secret('ABC123')
+        settings.SECRET_KEY = 'a-different-secret'
+
+        with pytest.raises(InvalidToken):
+            decrypt_secret(encrypted)
