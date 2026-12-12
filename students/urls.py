@@ -1,12 +1,39 @@
+import posixpath
+import re
+
 from django.contrib import admin
 from django.urls import path, include, re_path
 from django.conf import settings
-from django.conf.urls.static import static
+from django.http import Http404
 from django.views.static import serve
+
+# Only the public part of MEDIA_ROOT is ever served, and only in DEBUG.
+_media_url_prefix = re.escape(settings.MEDIA_URL.lstrip('/'))
+_private_media_prefix = settings.MEDIA_PRIVATE_PREFIX.strip('/')
+
+
+def serve_media(request, path):
+    """Serve public media in DEBUG only, never the private prefix."""
+    if not settings.DEBUG:
+        raise Http404
+    # Normalize before checking: serve() normalizes too, so a raw regex
+    # check alone could be bypassed with e.g. /media/./private/secret.pdf.
+    normalized = posixpath.normpath(path).lstrip('/')
+    if normalized == _private_media_prefix or normalized.startswith(
+        f'{_private_media_prefix}/'
+    ):
+        raise Http404
+    response = serve(request, normalized, document_root=settings.MEDIA_ROOT)
+    response['X-Content-Type-Options'] = 'nosniff'
+    return response
+
 
 urlpatterns = [
     re_path(r"^static/(?P<path>.*)", serve, {'document_root': settings.STATIC_ROOT}),
-    re_path(r'^media/(?P<path>.*)', serve, {'document_root': settings.MEDIA_ROOT}),
+    re_path(
+        rf'^{_media_url_prefix}(?!{re.escape(_private_media_prefix)}/)(?P<path>.*)$',
+        serve_media,
+    ),
     path('admin/', admin.site.urls),
     path('api/', include('staticpages.urls')),
     path('api/marketplace/', include('marketplace.urls')),
@@ -17,6 +44,3 @@ urlpatterns = [
     path('api/users/', include('users.urls')),
     path('api/chat/', include('chat.urls')),
 ]
-
-if settings.DEBUG:
-    urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
