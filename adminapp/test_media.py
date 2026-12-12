@@ -1,4 +1,8 @@
+import importlib
+
 import pytest
+from django.apps import apps as django_apps
+from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
 from rest_framework.test import APIClient
 
@@ -84,6 +88,41 @@ def test_missing_file_returns_404(api_client, verification):
     response = api_client.get(_download_url(verification))
 
     assert response.status_code == 404
+
+
+def test_data_migration_moves_legacy_documents():
+    verification = VerificationRequest.objects.create(
+        user=CustomUserFactory(),
+        document_type="student_id",
+        document_file=SimpleUploadedFile("proof.pdf", b"%PDF new"),
+    )
+    storage = verification.document_file.storage
+    storage.delete(verification.document_file.name)
+    legacy_name = storage.save(
+        "verification_documents/legacy.pdf", ContentFile(b"%PDF legacy")
+    )
+    verification.document_file.name = legacy_name
+    verification.save(update_fields=["document_file"])
+
+    migration = importlib.import_module(
+        "adminapp.migrations.0003_move_verification_documents_to_private"
+    )
+    migration.move_verification_documents(django_apps, None)
+
+    verification.refresh_from_db()
+    moved_name = verification.document_file.name
+    assert moved_name.startswith("private/verification_documents/")
+    assert moved_name.endswith(".pdf")
+    assert storage.exists(moved_name)
+    assert not storage.exists(legacy_name)
+    with storage.open(moved_name, "rb") as moved:
+        assert moved.read() == b"%PDF legacy"
+
+    # Idempotent: running it again changes nothing.
+    migration.move_verification_documents(django_apps, None)
+    verification.refresh_from_db()
+    assert verification.document_file.name == moved_name
+    assert storage.exists(moved_name)
 
 
 def test_serializer_exposes_download_url_not_media_path(verification, rf):

@@ -546,7 +546,8 @@ def download_verification_document(request, request_id):
         raise Http404
     try:
         document.open('rb')
-    except FileNotFoundError:
+    except OSError:
+        # Missing file or unreadable storage: don't leak details, 404.
         raise Http404
     filename = f"verification-{verification_request.id}{Path(document.name).suffix.lower()}"
     response = FileResponse(document, as_attachment=True, filename=filename)
