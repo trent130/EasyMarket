@@ -9,6 +9,7 @@ class Transaction(models.Model):
         ('pending', 'Pending'),
         ('completed', 'Completed'),
         ('failed', 'Failed'),
+        ('refund_pending', 'Refund pending'),
         ('refunded', 'Refunded'),
     ]
     PAYMENT_METHODS = [
@@ -49,6 +50,14 @@ class Transaction(models.Model):
         max_length=50, unique=True, null=True, blank=True
     )
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
+    # M-Pesa receipt number from the successful STK callback. Required to
+    # issue a real reversal (refunds cannot use our internal UUID).
+    mpesa_receipt = models.CharField(max_length=50, blank=True, default='')
+    # Daraja ConversationID of an in-flight reversal, used to match the
+    # asynchronous reversal result callback.
+    reversal_conversation_id = models.CharField(
+        max_length=100, blank=True, default=''
+    )
     timestamp = models.DateTimeField(auto_now_add=True)  # Renamed from created_at
     updated_at = models.DateTimeField(auto_now=True)
 
