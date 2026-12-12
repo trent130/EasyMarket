@@ -10,12 +10,14 @@ from django.conf import settings
 from rest_framework_simplejwt.tokens import AccessToken
 
 from chat.models import Conversation
+from marketplace.models import Review
 from marketplace.routing import websocket_urlpatterns
 from products.models import Product
 from students.authentication import JWTAuthMiddleware
 from tests.factories import (
     CustomUserFactory,
     ProductFactory,
+    ReviewFactory,
 )
 
 pytestmark = pytest.mark.django_db
@@ -397,3 +399,62 @@ class TestAsgiWebsocketStack:
         allowed_origin = f'http://{settings.ALLOWED_HOSTS[0]}'.encode()
         connected, _ = self._connect(user, allowed_origin)
         assert connected is True
+
+
+class TestReviewViewSetAuthorization:
+    def _review(self):
+        seller_user, seller = _seller()
+        reviewer = CustomUserFactory()
+        product = ProductFactory(student=seller)
+        return ReviewFactory(product=product, reviewer=reviewer), reviewer, seller_user
+
+    def test_author_can_update(self, client):
+        review, reviewer, _ = self._review()
+        resp = client.patch(
+            f'/api/marketplace/reviews/{review.pk}/',
+            {'comment': 'Updated'},
+            content_type='application/json',
+            **_auth(reviewer),
+        )
+        assert resp.status_code == 200
+        review.refresh_from_db()
+        assert review.comment == 'Updated'
+
+    def test_author_can_delete(self, client):
+        review, reviewer, _ = self._review()
+        resp = client.delete(
+            f'/api/marketplace/reviews/{review.pk}/', **_auth(reviewer)
+        )
+        assert resp.status_code == 204
+        assert not Review.objects.filter(pk=review.pk).exists()
+
+    def test_product_seller_cannot_update_review(self, client):
+        review, _, seller_user = self._review()
+        resp = client.patch(
+            f'/api/marketplace/reviews/{review.pk}/',
+            {'comment': 'Seller edit'},
+            content_type='application/json',
+            **_auth(seller_user),
+        )
+        assert resp.status_code == 403
+        review.refresh_from_db()
+        assert review.comment != 'Seller edit'
+
+    def test_product_seller_cannot_delete_review(self, client):
+        review, _, seller_user = self._review()
+        resp = client.delete(
+            f'/api/marketplace/reviews/{review.pk}/', **_auth(seller_user)
+        )
+        assert resp.status_code == 403
+        assert Review.objects.filter(pk=review.pk).exists()
+
+    def test_unrelated_user_gets_not_found(self, client):
+        review, _, _ = self._review()
+        outsider = CustomUserFactory()
+        resp = client.patch(
+            f'/api/marketplace/reviews/{review.pk}/',
+            {'comment': 'Outsider edit'},
+            content_type='application/json',
+            **_auth(outsider),
+        )
+        assert resp.status_code == 404

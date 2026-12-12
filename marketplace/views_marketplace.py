@@ -668,9 +668,18 @@ class WishListViewSet(viewsets.ModelViewSet):
             )
 
 
+class IsReviewAuthorOrReadOnly(permissions.BasePermission):
+    """Only the review's author may modify or delete it."""
+
+    def has_object_permission(self, request, view, obj):
+        if request.method in permissions.SAFE_METHODS:
+            return True
+        return obj.reviewer_id == request.user.id
+
+
 class ReviewViewSet(viewsets.ModelViewSet):
     serializer_class = ReviewSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsReviewAuthorOrReadOnly]
 
     def get_queryset(self):
         return Review.objects.filter(
