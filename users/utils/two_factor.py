@@ -1,9 +1,20 @@
+import base64
+import io
+import secrets
+import string
+
 import pyotp
 import qrcode
-import io
-import base64
 from django.conf import settings
-from ..models import Student
+from django.core import signing
+from django.core.cache import cache
+
+from ..models import CustomUser
+
+ISSUER_NAME = getattr(settings, 'TWO_FACTOR_ISSUER_NAME', 'EasyMarket')
+CHALLENGE_SALT = 'users.two_factor.challenge'
+CHALLENGE_MAX_AGE = 5 * 60  # seconds
+CHALLENGE_CACHE_PREFIX = '2fa-challenge:'
 
 
 def generate_totp_secret():
@@ -16,10 +27,14 @@ def generate_totp(secret):
     return pyotp.TOTP(secret)
 
 
-def verify_totp(secret, token):
-    """Verify a TOTP token"""
-    totp = pyotp.TOTP(secret)
-    return totp.verify(token)
+def verify_totp(secret, token, valid_window=1):
+    """Verify a TOTP token against a secret."""
+    if not secret or not token:
+        return False
+    try:
+        return pyotp.TOTP(secret).verify(str(token), valid_window=valid_window)
+    except Exception:
+        return False
 
 
 def generate_qr_code(secret, email):
@@ -27,7 +42,7 @@ def generate_qr_code(secret, email):
     totp = pyotp.TOTP(secret)
     provisioning_uri = totp.provisioning_uri(
         email,
-        issuer_name=settings.TWO_FACTOR_SETTINGS.get('ISSUER_NAME', 'EasyMarket')
+        issuer_name=ISSUER_NAME,
     )
 
     # Generate QR code
@@ -49,64 +64,71 @@ def generate_qr_code(secret, email):
 
 
 def generate_backup_codes(count=8):
-    """Generate a list of backup codes"""
-    import random
-    import string
-    codes = []
-    for _ in range(count):
-        # Generate 8-character code with uppercase letters and numbers
-        code = ''.join(random.choices(string.ascii_uppercase + string.digits, k=8))
-        codes.append(code)
-    return codes
+    """Generate plaintext backup codes (hash them before storage)."""
+    alphabet = string.ascii_uppercase + string.digits
+    return [
+        ''.join(secrets.choice(alphabet) for _ in range(8))
+        for _ in range(count)
+    ]
+
+
+def get_student(user):
+    """Return the user's Student row, or None for non-student accounts."""
+    return getattr(user, 'student_profile', None)
+
+
+def requires_2fa(user):
+    """Whether this account has 2FA enabled and therefore must complete a challenge."""
+    student = get_student(user)
+    return bool(student and student.two_factor_enabled)
+
+
+def verify_student_totp(student, token):
+    """Verify a TOTP token against the server-stored secret only."""
+    return verify_totp(student.get_totp_secret(), token)
 
 
 def is_path_protected(path):
     """Check if a path requires 2FA verification"""
-    protected_paths = settings.TWO_FACTOR_SETTINGS.get('PROTECTED_PATHS', [])
+    protected_paths = getattr(settings, 'TWO_FACTOR_SETTINGS', {}).get('PROTECTED_PATHS', [])
     return any(path.startswith(protected) for protected in protected_paths)
 
 
-def requires_2fa(user):
-    """Check if a user requires 2FA verification"""
+# --- Short-lived, single-use login challenge tokens -------------------------
+
+def create_challenge_token(user):
+    """Create a signed, short-lived, single-use token bound to ``user``."""
+    jti = secrets.token_urlsafe(16)
+    token = signing.dumps({'uid': str(user.pk), 'jti': jti}, salt=CHALLENGE_SALT)
+    cache.set(f'{CHALLENGE_CACHE_PREFIX}{jti}', str(user.pk), CHALLENGE_MAX_AGE)
+    return token
+
+
+def get_challenge_user(token):
+    """Resolve a challenge token to ``(user, jti)`` without consuming it.
+
+    Returns ``(None, None)`` when the token is invalid, expired, already
+    consumed, or bound to a different user.
+    """
     try:
-        student = Student.objects.get(user=user)
-        return student.two_factor_enabled and not student.two_factor_verified
-    except Student.DoesNotExist:
-        return False
+        payload = signing.loads(token, salt=CHALLENGE_SALT, max_age=CHALLENGE_MAX_AGE)
+    except signing.BadSignature:
+        return None, None
+
+    jti = payload.get('jti')
+    uid = payload.get('uid')
+    if not jti or not uid:
+        return None, None
+    stored_uid = cache.get(f'{CHALLENGE_CACHE_PREFIX}{jti}')
+    if not stored_uid or stored_uid != uid:
+        return None, None
+    user = CustomUser.objects.filter(pk=uid, is_active=True).first()
+    if user is None:
+        return None, None
+    return user, jti
 
 
-def verify_backup_code(student, code):
-    """Verify and consume a backup code"""
-    if code in student.backup_codes:
-        student.backup_codes.remove(code)
-        student.save()
-        return True
-    return False
-
-
-def setup_2fa(student):
-    """Set up 2FA for a student"""
-    secret = generate_totp_secret()
-    backup_codes = generate_backup_codes(
-        count=settings.TWO_FACTOR_SETTINGS.get('BACKUP_CODES_COUNT', 8)
-    )
-    student.two_factor_secret = secret
-    student.two_factor_enabled = True
-    student.two_factor_verified = False
-    student.backup_codes = backup_codes
-    student.save()
-    qr_code = generate_qr_code(secret, student.email)
-    return {
-        'secret': secret,
-        'qr_code_url': qr_code,
-        'backup_codes': backup_codes
-    }
-
-
-def disable_2fa(student):
-    """Disable 2FA for a student"""
-    student.two_factor_enabled = False
-    student.two_factor_verified = False
-    student.two_factor_secret = None
-    student.backup_codes = []
-    student.save()
+def consume_challenge_token(jti):
+    """Invalidate a challenge token so it cannot be replayed."""
+    if jti:
+        cache.delete(f'{CHALLENGE_CACHE_PREFIX}{jti}')

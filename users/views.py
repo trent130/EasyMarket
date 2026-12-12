@@ -1,62 +1,84 @@
-from django.shortcuts import render
+import json
 import secrets
-import string
-import json
-import time
-import json
-from rest_framework.decorators import api_view, permission_classes, parser_classes
-from rest_framework import status, viewsets, permissions
-from rest_framework.parsers import JSONParser
-from rest_framework.permissions import IsAuthenticated, AllowAny
-from django.contrib.auth import authenticate, logout
-from rest_framework.response import Response
-from django.shortcuts import get_object_or_404
+
+import pyotp
+from django.conf import settings
+from django.contrib.auth import logout
+from django.contrib.auth.hashers import check_password as check_hash, make_password
+from django.contrib.auth.models import update_last_login
+from django.contrib.auth.password_validation import validate_password
+from django.core.cache import cache
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.mail import send_mail
 from django.db.models.signals import post_save
 from django.dispatch import receiver
+from django.shortcuts import get_object_or_404
+from django.template.loader import render_to_string
+from django.utils import timezone
+from rest_framework import permissions, status, viewsets
+from rest_framework.decorators import (
+    api_view,
+    parser_classes,
+    permission_classes,
+    throttle_classes,
+)
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
+from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.response import Response
+from rest_framework_simplejwt.serializers import (
+    TokenObtainPairSerializer,
+    TokenObtainSerializer,
+    TokenRefreshSerializer,
+)
+from rest_framework_simplejwt.settings import api_settings as jwt_settings
+from rest_framework_simplejwt.tokens import RefreshToken
+from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
+
 from .models import Student, CustomUser, UserProfile, UserPreferences, UserSession
+from .permissions import TwoFactorVerified
 from .serializers import (
     CustomUserSerializer,
     CurrentUserSerializer,
-    UserPreferencesSerializer,
-    TwoFactorEnableSerializer,
     TwoFactorVerifySerializer,
     TwoFactorStatusSerializer,
     TwoFactorDisableSerializer,
+    TwoFactorChallengeSerializer,
     BackupCodesSerializer,
     ValidateBackupCodeSerializer,
     SignInSerializer,
     SignUpSerializer,
     StudentProfileSerializer,
-    UserProfileSerializer
+    UserProfileSerializer,
 )
-from django.contrib.auth import authenticate
-from django.conf import settings 
-import redis
-import pyotp
-from rest_framework_simplejwt.tokens import RefreshToken
-from rest_framework_simplejwt.views import TokenObtainPairView
-from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
-from django.utils import timezone  # Import timezone
-from django.template.loader import render_to_string
-from django.core.mail import send_mail
-from rest_framework.parsers import MultiPartParser, FormParser
-from django.contrib.auth.hashers import make_password, check_password as check_hash
-from asgiref.sync import sync_to_async
+from .throttles import (
+    PasswordResetThrottle,
+    SignInThrottle,
+    TokenObtainThrottle,
+    TokenRefreshThrottle,
+    TwoFactorChallengeThrottle,
+    TwoFactorManageThrottle,
+)
+from .utils.lockout import (
+    clear_failures,
+    client_ip,
+    is_locked_out,
+    lockout_key,
+    record_failure,
+)
+from .utils.sessions import blacklist_jti, revoke_user_tokens
+from .utils.two_factor import (
+    consume_challenge_token,
+    create_challenge_token,
+    generate_totp_secret,
+    get_challenge_user,
+    get_student,
+    requires_2fa,
+    verify_student_totp,
+)
 
-RATE_LIMIT_STORE = []
 RATE_LIMIT_WINDOW = 60 * 60
 RATE_LIMIT_MAX_REQUESTS = 5
 RATE_LIMIT_PREFIX = "password_reset_rate_limit:"
-REDIS_HOST = settings.REDIS_HOST if hasattr(settings, "REDIS_HOST") else 'localhost'
-REDIS_PORT = settings.REDIS_PORT if hasattr(settings, "REDIS_PORT") else '6379'
-REDIS_DB = settings.REDIS_DB if hasattr(settings, "REDIS_DB") else 0
-redis_client = redis.Redis(
-    host=REDIS_HOST,
-    port=REDIS_PORT, 
-    db=REDIS_DB,
-   # decode_string=True
-)
-from .serializers import UserProfileSerializer
 
 
 # Create your views here.
@@ -73,7 +95,7 @@ class UserProfileViewSet(viewsets.ModelViewSet):
     """
     queryset = UserProfile.objects.all()
     serializer_class = UserProfileSerializer
-    permission_classes = [permissions.IsAuthenticated]  # Only authenticated users can access this
+    permission_classes = [permissions.IsAuthenticated, TwoFactorVerified]  # Only authenticated users can access this
     parser_classes = (MultiPartParser, FormParser)  # Allow file uploads
 
     def get_queryset(self):
@@ -97,22 +119,68 @@ class UserProfileViewSet(viewsets.ModelViewSet):
         return Response(serializer.data)
 
 
+def _request_ip(request):
+    ip = client_ip(request)
+    return None if ip == 'unknown' else ip
+
+
+def _issue_tokens(user, two_factor_verified=False):
+    """Create a refresh token carrying revocation and per-login 2FA claims."""
+    refresh = RefreshToken.for_user(user)
+    refresh['token_version'] = user.token_version
+    refresh['2fa'] = bool(two_factor_verified)
+    return refresh
+
+
+def _auth_payload(user, refresh):
+    return {
+        'refresh': str(refresh),
+        'access': str(refresh.access_token),
+        'user_id': str(user.id),
+        'email': user.email,
+        'username': user.username,
+    }
+
+
+def _record_session(request, user, refresh):
+    try:
+        UserSession.objects.create(
+            user=user,
+            jti=refresh['jti'],
+            ip_address=_request_ip(request),
+            user_agent=request.META.get('HTTP_USER_AGENT', '')[:512],
+        )
+    except Exception:
+        pass
+
+
+def _current_refresh_jti(request):
+    raw_token = request.META.get('HTTP_X_REFRESH_TOKEN')
+    if not raw_token:
+        return None
+    try:
+        return RefreshToken(raw_token)['jti']
+    except Exception:
+        return None
+
+
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
+@throttle_classes([TwoFactorManageThrottle])
 def enable_2fa(request):
-    """Enable 2FA for a user"""
+    """Start 2FA setup: return a secret/QR without enabling 2FA yet."""
     student = get_object_or_404(Student, user=request.user)
 
     if student.two_factor_enabled:
         return Response({'error': 'Two-factor authentication is already enabled'}, status=status.HTTP_400_BAD_REQUEST)
 
-    secret = pyotp.random_base32()
-    student.two_factor_secret = secret
-    student.two_factor_enabled = True
-    student.save()
+    secret = generate_totp_secret()
+    student.set_totp_secret(secret)
+    student.two_factor_enabled = False
+    student.save(update_fields=['two_factor_secret', 'two_factor_enabled'])
 
     totp = pyotp.TOTP(secret)
-    provisioning_uri = totp.provisioning_uri(student.email, issuer_name="EasyMarket")
+    provisioning_uri = totp.provisioning_uri(request.user.email, issuer_name="EasyMarket")
 
     return Response({'secret': secret, 'qr_code_url': provisioning_uri})
 
@@ -120,53 +188,42 @@ def enable_2fa(request):
 @api_view(['POST'])
 @permission_classes([AllowAny])
 @parser_classes([JSONParser])  # Add JSONParser to handle JSON data properly
+@throttle_classes([SignInThrottle])
 def signin(request):
-    """Handle user signin with proper response formatting."""
-    try:
-        # Ensure request.data is a dict
-        data = request.data
-        if isinstance(data, str):
-            data = json.loads(data)
-            
-        serializer = SignInSerializer(data=data, context={'request': request})
-        
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-
-        user = serializer.validated_data['user']
-        
-        refresh = RefreshToken.for_user(user)
-
+    """Handle user signin, gating token issuance on 2FA when enabled."""
+    data = request.data
+    if isinstance(data, str):
         try:
-            ip = request.META.get('HTTP_X_FORWARDED_FOR', request.META.get('REMOTE_ADDR', ''))
-            if ',' in ip:
-                ip = ip.split(',')[0].strip()
-            UserSession.objects.create(
-                user=user,
-                jti=refresh['jti'],
-                ip_address=ip or None,
-                user_agent=request.META.get('HTTP_USER_AGENT', '')[:512],
-            )
-        except Exception:
-            pass
-
-        response_data = {
-            'refresh': str(refresh),
-            'access': str(refresh.access_token),
-            'user_id': str(user.id),
-            'email': user.email,
-            'username': user.username
-        }
-
-        return Response(response_data, status=status.HTTP_200_OK)
-        
-    except json.JSONDecodeError:
+            data = json.loads(data)
+        except json.JSONDecodeError:
+            return Response({'error': 'Invalid JSON data'}, status=status.HTTP_400_BAD_REQUEST)
+    if not isinstance(data, dict):
         return Response({'error': 'Invalid JSON data'}, status=status.HTTP_400_BAD_REQUEST)
-    except Exception:
+
+    key = lockout_key(request, data.get('username_or_email', ''))
+    if is_locked_out(key):
         return Response(
-            {'error': 'Internal server error'}, 
-            status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            {'error': 'Too many failed attempts. Try again later.'},
+            status=status.HTTP_429_TOO_MANY_REQUESTS,
         )
+
+    serializer = SignInSerializer(data=data, context={'request': request})
+    if not serializer.is_valid():
+        record_failure(key)
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    user = serializer.validated_data['user']
+    clear_failures(key)
+
+    if requires_2fa(user):
+        return Response(
+            {'requires_2fa': True, 'challenge_token': create_challenge_token(user)},
+            status=status.HTTP_200_OK,
+        )
+
+    refresh = _issue_tokens(user)
+    _record_session(request, user, refresh)
+    return Response(_auth_payload(user, refresh), status=status.HTTP_200_OK)
 
 
 @api_view(['POST'])
@@ -200,7 +257,7 @@ def signup(request):
         return Response({'error': 'Failed to create user'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 @api_view(['GET', 'PATCH'])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, TwoFactorVerified])
 @parser_classes([MultiPartParser, FormParser, JSONParser])
 def get_current_user(request):
     """Get or partially update current user profile fields."""
@@ -224,7 +281,7 @@ def get_current_user(request):
 
 
 @api_view(['GET', 'PATCH'])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, TwoFactorVerified])
 @parser_classes([MultiPartParser, FormParser, JSONParser])
 def user_settings(request):
     """Get or update user notification preferences and avatar."""
@@ -284,7 +341,7 @@ def user_settings(request):
 
 
 @api_view(['PUT', 'PATCH'])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, TwoFactorVerified])
 def update_student_profile(request):
     """Update student profile information"""
     try:
@@ -303,22 +360,37 @@ def update_student_profile(request):
 
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
+@throttle_classes([TwoFactorManageThrottle])
 def verify_2fa(request):
-    """Verify 2FA token"""
+    """Verify a TOTP code against the server-stored secret.
+
+    Used both to finish 2FA setup (enabling only after the user proves
+    possession of the authenticator) and to re-check an enabled account.
+    """
     student = get_object_or_404(Student, user=request.user)
-    if not student.two_factor_enabled:
-        return Response({'error': '2FA is not enabled'}, status=status.HTTP_400_BAD_REQUEST)
-
     serializer = TwoFactorVerifySerializer(data=request.data)
-    if serializer.is_valid():
-        if student.two_factor_secret != serializer.validated_data['secret']:
-            return Response({'error': 'Invalid secret'}, status=status.HTTP_400_BAD_REQUEST)
+    if not serializer.is_valid():
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
-        student.two_factor_verified = True
-        student.save()
+    if not student.get_totp_secret():
+        return Response({'error': '2FA setup has not been started'}, status=status.HTTP_400_BAD_REQUEST)
 
-        return Response({'success': True})
-    return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+    if not verify_student_totp(student, serializer.validated_data['token']):
+        return Response({'error': 'Invalid token'}, status=status.HTTP_400_BAD_REQUEST)
+
+    if not student.two_factor_enabled:
+        student.two_factor_enabled = True
+        student.save(update_fields=['two_factor_enabled'])
+        backup_codes = student.generate_backup_codes()
+        refresh = _issue_tokens(request.user, two_factor_verified=True)
+        _record_session(request, request.user, refresh)
+        return Response({
+            'success': True,
+            'backup_codes': backup_codes,
+            **_auth_payload(request.user, refresh),
+        })
+
+    return Response({'success': True})
 
 
 @api_view(['GET'])
@@ -332,6 +404,7 @@ def get_2fa_status(request):
 
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
+@throttle_classes([TwoFactorManageThrottle])
 def disable_2fa(request):
     """Disable 2FA for a user"""
     student = get_object_or_404(Student, user=request.user)
@@ -343,48 +416,26 @@ def disable_2fa(request):
     if not serializer.is_valid():
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
-    try:
-        token_is_valid = bool(
-            student.two_factor_secret
-            and pyotp.TOTP(student.two_factor_secret).verify(
-                serializer.validated_data['token']
-            )
-        )
-    except Exception:
-        token_is_valid = False
-
-    if not token_is_valid:
+    if not verify_student_totp(student, serializer.validated_data['token']):
         return Response({'error': 'Invalid token'}, status=status.HTTP_400_BAD_REQUEST)
 
     student.two_factor_enabled = False
-    student.two_factor_verified = False
     student.two_factor_secret = None
     student.backup_codes = []
-    student.save()
+    student.save(update_fields=['two_factor_enabled', 'two_factor_secret', 'backup_codes'])
 
     return Response({'message': 'Two-factor authentication has been disabled'})
 
 
-def rate_limit(email):
-    '''
-    applying redis based rate limiting for requests:
-        False for not allowed and True for allowed
-    '''
-    key = f"{RATE_LIMIT_PREFIX}{email}"
-    now = int(time.time())
-
-    pipe = redis_client.pipeline()
-    pipe.zremrangebyscore(key, 0, now - RATE_LIMIT_WINDOW)
-    pipe.zcard(key)
-
-    pipe.zadd(key, {now: now})
-    pipe.expire(key, RATE_LIMIT_WINDOW)
-
-    _, count, _, _ = pipe.execute()
-
-    if count >= RATE_LIMIT_MAX_REQUESTS:
-        return False
-    return True
+def rate_limit(identifier):
+    """Cache-based fixed-window rate limit. False when the limit is exceeded."""
+    key = f"{RATE_LIMIT_PREFIX}{(identifier or '').strip().lower()}"
+    try:
+        count = cache.incr(key)
+    except ValueError:
+        cache.set(key, 1, RATE_LIMIT_WINDOW)
+        count = 1
+    return count <= RATE_LIMIT_MAX_REQUESTS
 
 
 def send_password_reset_email(email, reset_token):
@@ -417,6 +468,7 @@ def send_password_reset_email(email, reset_token):
 
 @api_view(['POST'])
 @permission_classes([AllowAny])
+@throttle_classes([PasswordResetThrottle])
 def forgot_password(request):
     """Handle forgot password"""
     email = request.data.get('email')
@@ -445,20 +497,41 @@ def forgot_password(request):
 
 @api_view(['PUT', 'POST'])
 @permission_classes([AllowAny])
+@throttle_classes([PasswordResetThrottle])
 def reset_password(request):
-    """Reset password using the reset token"""
+    """Reset password using the reset token."""
     token = request.data.get('token')
     new_password = request.data.get('new_password')
+    confirm_password = (
+        request.data.get('confirm_password')
+        or request.data.get('new_password_confirm')
+    )
 
     if not token or not new_password:
         return Response({'error': 'Token and new password are required'}, status=status.HTTP_400_BAD_REQUEST)
 
-    user = get_object_or_404(CustomUser, reset_token=token, reset_token_expiry__gt=timezone.now())
+    if not confirm_password or new_password != confirm_password:
+        return Response({'error': 'Password confirmation does not match'}, status=status.HTTP_400_BAD_REQUEST)
+
+    user = CustomUser.objects.filter(
+        reset_token=token,
+        reset_token_expiry__gt=timezone.now(),
+    ).first()
+    if user is None:
+        return Response({'error': 'Invalid or expired reset token'}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        validate_password(new_password, user=user)
+    except DjangoValidationError as exc:
+        return Response({'error': exc.messages}, status=status.HTTP_400_BAD_REQUEST)
 
     user.set_password(new_password)
     user.reset_token = ''
     user.reset_token_expiry = None
-    user.save()
+    user.save(update_fields=['password', 'reset_token', 'reset_token_expiry'])
+    # Every JWT issued before the reset is revoked: refresh tokens are
+    # blacklisted and token_version invalidates outstanding access tokens.
+    revoke_user_tokens(user)
 
     return Response({'message': 'Password has been reset successfully'})
 
@@ -557,13 +630,23 @@ def verify_security_questions(request):
 @api_view(['PATCH', 'POST'])
 @permission_classes([IsAuthenticated])
 def change_password(request):
-    """Change password for an authenticated user"""
+    """Change password for an authenticated user and revoke other sessions."""
     current_password = request.data.get('current_password')
     new_password = request.data.get('new_password')
+    confirm_password = (
+        request.data.get('confirm_password')
+        or request.data.get('new_password_confirm')
+    )
 
     if not current_password or not new_password:
         return Response(
             {'error': 'current_password and new_password are required'},
+            status=status.HTTP_400_BAD_REQUEST
+        )
+
+    if not confirm_password or new_password != confirm_password:
+        return Response(
+            {'error': 'Password confirmation does not match'},
             status=status.HTTP_400_BAD_REQUEST
         )
 
@@ -574,14 +657,19 @@ def change_password(request):
             status=status.HTTP_400_BAD_REQUEST
         )
 
-    if len(new_password) < 8:
-        return Response(
-            {'error': 'New password must be at least 8 characters'},
-            status=status.HTTP_400_BAD_REQUEST
-        )
+    try:
+        validate_password(new_password, user=user)
+    except DjangoValidationError as exc:
+        return Response({'error': exc.messages}, status=status.HTTP_400_BAD_REQUEST)
 
     user.set_password(new_password)
-    user.save()
+    user.save(update_fields=['password'])
+
+    # Keep the caller's session (identified by X-Refresh-Token) when possible;
+    # otherwise bump token_version so every outstanding access token dies too.
+    keep_jti = _current_refresh_jti(request)
+    revoke_user_tokens(user, keep_jti=keep_jti, bump_version=keep_jti is None)
+
     return Response({'message': 'Password changed successfully'})
 
 @api_view(['POST'])
@@ -603,7 +691,7 @@ def validate_backup_code(request):
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def signout(request):
-    """Logout a user and blacklist the refresh token"""
+    """Logout a user and blacklist the refresh token (also after rotation)."""
     refresh_token = (
         request.data.get('refresh')
         or request.META.get('HTTP_X_REFRESH_TOKEN')
@@ -611,28 +699,22 @@ def signout(request):
     if refresh_token:
         try:
             token = RefreshToken(refresh_token)
-            jti = token.get('jti')
+            jti = token['jti']
             token.blacklist()
-            if jti:
-                UserSession.objects.filter(jti=jti).update(is_active=False)
+            UserSession.objects.filter(jti=jti).update(is_active=False)
         except Exception:
             pass
     logout(request)
     return Response({'message': 'Logout successful'}, status=status.HTTP_200_OK)
 
+
 @api_view(['GET', 'DELETE'])
 @permission_classes([IsAuthenticated])
 def list_sessions(request):
     """List active sessions (GET) or terminate all other sessions (DELETE)."""
-    if request.method == 'GET':
-        current_jti = None
-        raw_token = request.META.get('HTTP_X_REFRESH_TOKEN')
-        if raw_token:
-            try:
-                current_jti = RefreshToken(raw_token)['jti']
-            except Exception:
-                pass
+    current_jti = _current_refresh_jti(request)
 
+    if request.method == 'GET':
         sessions = UserSession.objects.filter(user=request.user, is_active=True)
         data = [
             {
@@ -641,30 +723,23 @@ def list_sessions(request):
                 'device': s.user_agent or 'Unknown device',
                 'last_active': s.last_active.isoformat(),
                 'created_at': s.created_at.isoformat(),
-                'is_current': s.jti == current_jti,
+                'is_current': current_jti is not None and s.jti == current_jti,
             }
             for s in sessions
         ]
         return Response(data)
 
-    # DELETE — terminate all other active sessions
-    current_jti = None
-    raw_token = request.META.get('HTTP_X_REFRESH_TOKEN')
-    if raw_token:
-        try:
-            current_jti = RefreshToken(raw_token)['jti']
-        except Exception:
-            pass
+    # DELETE - terminate all other active sessions. Without the header we
+    # cannot tell which session is the caller's, so never blacklist blindly.
+    if not current_jti:
+        return Response(
+            {'error': 'X-Refresh-Token header is required to identify the current session'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
 
     others = UserSession.objects.filter(user=request.user, is_active=True).exclude(jti=current_jti)
     for session in others:
-        try:
-            from rest_framework_simplejwt.token_blacklist.models import OutstandingToken, BlacklistedToken
-            outstanding = OutstandingToken.objects.filter(jti=session.jti).first()
-            if outstanding:
-                BlacklistedToken.objects.get_or_create(token=outstanding)
-        except Exception:
-            pass
+        blacklist_jti(session.jti)
     others.update(is_active=False)
     return Response({'message': 'All other sessions terminated'})
 
@@ -674,20 +749,21 @@ def list_sessions(request):
 def terminate_session(request, session_id):
     """Terminate a specific session by ID."""
     session = get_object_or_404(UserSession, id=session_id, user=request.user)
-    try:
-        from rest_framework_simplejwt.token_blacklist.models import OutstandingToken, BlacklistedToken
-        outstanding = OutstandingToken.objects.filter(jti=session.jti).first()
-        if outstanding:
-            BlacklistedToken.objects.get_or_create(token=outstanding)
-    except Exception:
-        pass
+    current_jti = _current_refresh_jti(request)
+    if current_jti and session.jti == current_jti:
+        return Response(
+            {'error': 'Cannot terminate the current session; use logout'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    blacklist_jti(session.jti)
     session.is_active = False
-    session.save()
+    session.save(update_fields=['is_active'])
     return Response({'message': 'Session terminated'})
 
 
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
+@throttle_classes([TwoFactorManageThrottle])
 def regenerate_backup_codes(request):
     """Regenerate backup codes for 2FA"""
     student = get_object_or_404(Student, user=request.user)
@@ -705,35 +781,122 @@ def regenerate_backup_codes(request):
 
 
 class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
+    def get_token(self, user):
+        token = super().get_token(user)
+        token['token_version'] = user.token_version
+        token['2fa'] = False
+        return token
+
     def validate(self, attrs):
-        data = super().validate(attrs)
-        # Add additional user information
-        data['user_id'] = self.user.id
+        # Authenticate first, mint tokens only when 2FA is satisfied.
+        data = TokenObtainSerializer.validate(self, attrs)
+        if requires_2fa(self.user):
+            return {
+                'requires_2fa': True,
+                'challenge_token': create_challenge_token(self.user),
+            }
+        refresh = self.get_token(self.user)
+        data['refresh'] = str(refresh)
+        data['access'] = str(refresh.access_token)
+        if jwt_settings.UPDATE_LAST_LOGIN:
+            update_last_login(None, self.user)
+        data['user_id'] = str(self.user.id)
         data['email'] = self.user.email
+        data['username'] = self.user.username
         return data
 
 
 class CustomTokenObtainPairView(TokenObtainPairView):
     serializer_class = CustomTokenObtainPairSerializer
+    throttle_classes = [TokenObtainThrottle]
 
     def post(self, request, *args, **kwargs):
-        try:
-            serializer = self.get_serializer(data=request.data)
-            # Validate and handle errors explicitly
-            try:
-                serializer.is_valid(raise_exception=True)
-            except Exception:
-                return Response(
-                    {'error': 'Invalid credentials'},
-                    status=status.HTTP_401_UNAUTHORIZED,
-                )
-
-            return Response(serializer.validated_data)
-        except Exception:
+        key = lockout_key(
+            request,
+            request.data.get('username', '') or request.data.get('email', ''),
+        )
+        if is_locked_out(key):
             return Response(
-                {'error': 'Authentication failed'},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                {'error': 'Too many failed attempts. Try again later.'},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
             )
+        serializer = self.get_serializer(data=request.data)
+        try:
+            serializer.is_valid(raise_exception=True)
+        except Exception:
+            record_failure(key)
+            return Response(
+                {'error': 'Invalid credentials'},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+        clear_failures(key)
+        return Response(serializer.validated_data)
+
+
+class CustomTokenRefreshSerializer(TokenRefreshSerializer):
+    """Keep the tracked UserSession row in sync when refresh tokens rotate."""
+
+    def validate(self, attrs):
+        old_jti = None
+        try:
+            old_jti = RefreshToken(attrs['refresh'])['jti']
+        except Exception:
+            pass
+        data = super().validate(attrs)
+        new_refresh = data.get('refresh')
+        if old_jti and new_refresh:
+            try:
+                new_jti = RefreshToken(new_refresh)['jti']
+            except Exception:
+                new_jti = None
+            if new_jti:
+                UserSession.objects.filter(jti=old_jti).update(jti=new_jti)
+        return data
+
+
+class CustomTokenRefreshView(TokenRefreshView):
+    serializer_class = CustomTokenRefreshSerializer
+    throttle_classes = [TokenRefreshThrottle]
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+@throttle_classes([TwoFactorChallengeThrottle])
+def two_factor_challenge(request):
+    """Exchange a 2FA login challenge for JWTs using TOTP or a backup code."""
+    serializer = TwoFactorChallengeSerializer(data=request.data)
+    if not serializer.is_valid():
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    user, jti = get_challenge_user(serializer.validated_data['challenge_token'])
+    if user is None:
+        return Response({'error': 'Invalid or expired challenge'}, status=status.HTTP_401_UNAUTHORIZED)
+
+    key = lockout_key(request, str(user.pk))
+    if is_locked_out(key):
+        return Response(
+            {'error': 'Too many failed attempts. Try again later.'},
+            status=status.HTTP_429_TOO_MANY_REQUESTS,
+        )
+
+    student = get_student(user)
+    if student is None or not student.two_factor_enabled:
+        return Response({'error': 'Two-factor authentication is not enabled'}, status=status.HTTP_400_BAD_REQUEST)
+
+    code = serializer.validated_data['token']
+    valid = code.isdigit() and len(code) == 6 and verify_student_totp(student, code)
+    if not valid:
+        valid = student.verify_backup_code(code)
+
+    if not valid:
+        record_failure(key)
+        return Response({'error': 'Invalid two-factor token'}, status=status.HTTP_401_UNAUTHORIZED)
+
+    clear_failures(key)
+    consume_challenge_token(jti)
+    refresh = _issue_tokens(user, two_factor_verified=True)
+    _record_session(request, user, refresh)
+    return Response(_auth_payload(user, refresh), status=status.HTTP_200_OK)
 
 # TODO: 1: implement the change password functionality, look at the user types and start aggregating them per 
 # account type and permissions also
