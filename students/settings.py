@@ -242,6 +242,10 @@ MEDIA_ROOT = BASE_DIR / "media"
 # - In production Django does not serve media at all; a fronting web
 #   server (or object storage) serves the public part of MEDIA_ROOT.
 #   WhiteNoise only serves STATIC_ROOT.
+# - Ops: `manage.py migrate` runs adminapp migration 0003, which moves
+#   legacy verification documents from the public
+#   verification_documents/ directory into the private prefix and
+#   updates their rows. It is idempotent and safe to re-run on deploy.
 MEDIA_PRIVATE_PREFIX = 'private'
 
 STATICFILES_STORAGE = (
