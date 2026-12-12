@@ -1,12 +1,19 @@
 from rest_framework import viewsets, filters, status, permissions
 from rest_framework.decorators import action
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import APIException, PermissionDenied
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticatedOrReadOnly
 from django.db.models import Q
+from django.http import Http404
 from products.models import Product
 from products.serializers import ProductListSerializer
 from users.permissions import IsStudentOrAdmin
+
+
+class TextbookConflict(APIException):
+    status_code = status.HTTP_409_CONFLICT
+    default_detail = 'Multiple textbook listings share this ISBN; use the listing id.'
+    default_code = 'multiple_textbook_listings'
 
 
 class TextbookSerializer(ProductListSerializer):
@@ -79,6 +86,32 @@ class TextbookViewSet(viewsets.ModelViewSet):
             return [IsStudentOrAdmin(), IsTextbookOwnerOrAdmin()]
         return super().get_permissions()
 
+    def get_object(self):
+        """Resolve a textbook by ISBN without assuming ISBN is unique.
+
+        ISBN identifies a book, not a listing, so several sellers may list the
+        same book. Write actions are scoped to the requesting seller's own
+        listing; reads return the newest publicly visible listing.
+        """
+        isbn = self.kwargs.get(self.lookup_field)
+        queryset = self.filter_queryset(self.get_queryset()).filter(isbn=isbn)
+
+        if self.action in ('update', 'partial_update', 'destroy'):
+            seller = getattr(self.request.user, 'student_profile', None)
+            if seller is None:
+                raise Http404
+            queryset = queryset.filter(student=seller)
+            if queryset.count() > 1:
+                raise TextbookConflict()
+            obj = queryset.first()
+        else:
+            obj = queryset.order_by('-created_at', 'id').first()
+
+        if obj is None:
+            raise Http404
+        self.check_object_permissions(self.request, obj)
+        return obj
+
     def perform_create(self, serializer):
         seller = getattr(self.request.user, 'student_profile', None)
         if seller is None:
@@ -114,14 +147,15 @@ class TextbookViewSet(viewsets.ModelViewSet):
         return Response(list(codes))
 
     @action(detail=True, methods=['get'])
-    def lookup(self, request, pk=None):
-        """Lookup textbook by ISBN"""
-        try:
-            textbook = Product.objects.visible().get(isbn=pk)
-            serializer = self.get_serializer(textbook)
-            return Response(serializer.data)
-        except Product.DoesNotExist:
+    def lookup(self, request, isbn=None):
+        """Lookup textbook by ISBN (newest visible listing)."""
+        textbook = Product.objects.visible().filter(
+            isbn=isbn
+        ).order_by('-created_at', 'id').first()
+        if textbook is None:
             return Response(
                 {'error': 'Textbook not found'},
                 status=status.HTTP_404_NOT_FOUND
             )
+        serializer = self.get_serializer(textbook)
+        return Response(serializer.data)
