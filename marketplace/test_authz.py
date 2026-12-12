@@ -373,6 +373,62 @@ class TestChatConsumer:
         assert response['payload']['content'] == 'hello'
         assert response['payload']['sender_id'] == str(member.id)
 
+    def test_heartbeat_acknowledged(self):
+        member = CustomUserFactory()
+        conversation = self._conversation(member)
+
+        async def scenario():
+            communicator = WebsocketCommunicator(
+                _ws_app(), _chat_path(conversation, member)
+            )
+            try:
+                assert (await communicator.connect())[0] is True
+                await communicator.send_to(text_data=json.dumps({'type': 'HEARTBEAT'}))
+                return json.loads(await communicator.receive_from())
+            finally:
+                await communicator.disconnect()
+
+        assert async_to_sync(scenario)() == {'type': 'HEARTBEAT_ACK'}
+
+    def test_unknown_message_type_returns_error(self):
+        member = CustomUserFactory()
+        conversation = self._conversation(member)
+
+        async def scenario():
+            communicator = WebsocketCommunicator(
+                _ws_app(), _chat_path(conversation, member)
+            )
+            try:
+                assert (await communicator.connect())[0] is True
+                await communicator.send_to(text_data=json.dumps({'type': 'NOPE'}))
+                return json.loads(await communicator.receive_from())
+            finally:
+                await communicator.disconnect()
+
+        assert async_to_sync(scenario)()['type'] == 'ERROR'
+
+    def test_payload_envelope_message_is_broadcast(self):
+        member = CustomUserFactory()
+        conversation = self._conversation(member)
+
+        async def scenario():
+            communicator = WebsocketCommunicator(
+                _ws_app(), _chat_path(conversation, member)
+            )
+            try:
+                assert (await communicator.connect())[0] is True
+                await communicator.send_to(text_data=json.dumps({
+                    'type': 'CHAT_MESSAGE',
+                    'payload': {'message': 'enveloped'},
+                }))
+                return json.loads(await communicator.receive_from())
+            finally:
+                await communicator.disconnect()
+
+        response = async_to_sync(scenario)()
+        assert response['type'] == 'CHAT_MESSAGE'
+        assert response['payload']['content'] == 'enveloped'
+
 
 @pytest.mark.django_db(transaction=True)
 class TestAsgiWebsocketStack:
