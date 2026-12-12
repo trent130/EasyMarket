@@ -617,3 +617,21 @@ class TestTextbookDuplicateIsbnResolution:
             **_auth(owner_user),
         )
         assert resp.status_code == 409
+
+
+class TestSearchNonFinitePrices:
+    @pytest.mark.parametrize('value', ['NaN', 'Infinity', '-Infinity'])
+    def test_min_price_must_be_finite(self, client, value):
+        user = CustomUserFactory()
+        resp = client.get(
+            '/api/marketplace/search/', {'min_price': value}, **_auth(user)
+        )
+        assert resp.status_code == 400
+
+    @pytest.mark.parametrize('value', ['NaN', 'Infinity', '-Infinity'])
+    def test_max_price_must_be_finite(self, client, value):
+        user = CustomUserFactory()
+        resp = client.get(
+            '/api/marketplace/search/', {'max_price': value}, **_auth(user)
+        )
+        assert resp.status_code == 400
