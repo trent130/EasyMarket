@@ -89,16 +89,23 @@ class OrderCreateSerializer(serializers.ModelSerializer):
                 total_amount=Decimal('0.00'),
             )
 
+            # Lock every product once, in a deterministic order, so two
+            # concurrent orders with overlapping items cannot deadlock.
+            product_ids = sorted({item['product_id'] for item in items_data})
+            locked_products = {
+                product.id: product
+                for product in Product.objects.select_for_update()
+                .filter(id__in=product_ids)
+                .order_by('id')
+            }
+
             total = Decimal('0.00')
             for item_data in items_data:
-                try:
-                    product = Product.objects.select_for_update().get(
-                        id=item_data['product_id']
-                    )
-                except Product.DoesNotExist as exc:
+                product = locked_products.get(item_data['product_id'])
+                if product is None:
                     raise serializers.ValidationError({
                         'items': 'Product not found.'
-                    }) from exc
+                    })
                 if not product.is_active or product.is_draft:
                     raise serializers.ValidationError({
                         'items': f'Product {product.id} is not available.'
@@ -121,7 +128,8 @@ class OrderCreateSerializer(serializers.ModelSerializer):
                 )
 
             order.total_amount = total
-            order.save(update_fields=['total_amount'])
+            order.stock_reserved = True
+            order.save(update_fields=['total_amount', 'stock_reserved'])
         return order
 
 
