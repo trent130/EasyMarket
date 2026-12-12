@@ -1,5 +1,6 @@
 import uuid
 from decimal import Decimal
+from django.core.exceptions import ValidationError
 from django.db import models
 from django.conf import settings
 from django.core.validators import MinValueValidator, MaxValueValidator
@@ -86,6 +87,21 @@ class Order(models.Model):
 
     def create_refund_request(self, reason):
         return Refund.objects.create(order=self, reason=reason)
+
+    def release_reserved_stock(self):
+        """Release the stock reserved for this order's items.
+
+        Safe to call more than once: items whose reservation was already
+        released are skipped.
+        """
+        released = 0
+        for item in self.items.select_related('product'):
+            try:
+                if item.product.release_stock(item.quantity):
+                    released += 1
+            except ValidationError:
+                continue
+        return released
 
 
 class OrderItem(models.Model):
