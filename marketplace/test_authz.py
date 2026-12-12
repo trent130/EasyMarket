@@ -2,10 +2,15 @@ import json
 
 import pytest
 from asgiref.sync import async_to_sync
+from channels.layers import get_channel_layer
+from channels.routing import URLRouter
 from channels.security.websocket import AllowedHostsOriginValidator
 from channels.testing import WebsocketCommunicator
+from django.conf import settings
 from rest_framework_simplejwt.tokens import AccessToken
 
+from chat.models import Conversation
+from marketplace.routing import websocket_urlpatterns
 from products.models import Product
 from students.authentication import JWTAuthMiddleware
 from tests.factories import (
@@ -22,6 +27,20 @@ def _token(user):
 
 def _auth(user):
     return {'HTTP_AUTHORIZATION': f'Bearer {_token(user)}'}
+
+
+def _ws_app():
+    return JWTAuthMiddleware(URLRouter(websocket_urlpatterns))
+
+
+def _marketplace_path(user=None):
+    query = f'?token={_token(user)}' if user else ''
+    return f'/ws/marketplace/{query}'
+
+
+def _chat_path(conversation, user=None):
+    query = f'?token={_token(user)}' if user else ''
+    return f'/ws/chat/{conversation.id}/{query}'
 
 
 def _seller():
@@ -170,3 +189,211 @@ class TestWebsocketOriginValidator:
     def test_missing_origin_rejected(self):
         connected, _ = self._connect([])
         assert connected is False
+
+
+@pytest.mark.django_db(transaction=True)
+class TestMarketplaceConsumer:
+    def test_anonymous_connection_rejected(self):
+        async def scenario():
+            communicator = WebsocketCommunicator(_ws_app(), _marketplace_path())
+            try:
+                return await communicator.connect()
+            finally:
+                await communicator.disconnect()
+
+        connected, code = async_to_sync(scenario)()
+        assert connected is False
+        assert code == 4403
+
+    def test_authenticated_connection_accepted(self):
+        user = CustomUserFactory()
+
+        async def scenario():
+            communicator = WebsocketCommunicator(_ws_app(), _marketplace_path(user))
+            try:
+                return await communicator.connect()
+            finally:
+                await communicator.disconnect()
+
+        connected, _ = async_to_sync(scenario)()
+        assert connected is True
+
+    def test_heartbeat_acknowledged(self):
+        user = CustomUserFactory()
+
+        async def scenario():
+            communicator = WebsocketCommunicator(_ws_app(), _marketplace_path(user))
+            try:
+                assert (await communicator.connect())[0] is True
+                await communicator.send_to(text_data=json.dumps({'type': 'HEARTBEAT'}))
+                return json.loads(await communicator.receive_from())
+            finally:
+                await communicator.disconnect()
+
+        assert async_to_sync(scenario)() == {'type': 'HEARTBEAT_ACK'}
+
+    def test_client_product_update_is_not_rebroadcast(self):
+        user = CustomUserFactory()
+
+        async def scenario():
+            communicator = WebsocketCommunicator(_ws_app(), _marketplace_path(user))
+            try:
+                assert (await communicator.connect())[0] is True
+                await communicator.send_to(text_data=json.dumps({
+                    'type': 'product_update',
+                    'product_id': 1,
+                    'action': 'delete',
+                    'data': {'title': 'spoofed'},
+                }))
+                return json.loads(await communicator.receive_from())
+            finally:
+                await communicator.disconnect()
+
+        response = async_to_sync(scenario)()
+        assert response['type'] == 'ERROR'
+
+    def test_batch_payload_must_be_a_list(self):
+        user = CustomUserFactory()
+
+        async def scenario():
+            communicator = WebsocketCommunicator(_ws_app(), _marketplace_path(user))
+            try:
+                assert (await communicator.connect())[0] is True
+                await communicator.send_to(text_data=json.dumps({
+                    'type': 'BATCH',
+                    'payload': {'not': 'a list'},
+                }))
+                return json.loads(await communicator.receive_from())
+            finally:
+                await communicator.disconnect()
+
+        assert async_to_sync(scenario)()['type'] == 'ERROR'
+
+    def test_invalid_json_is_rejected(self):
+        user = CustomUserFactory()
+
+        async def scenario():
+            communicator = WebsocketCommunicator(_ws_app(), _marketplace_path(user))
+            try:
+                assert (await communicator.connect())[0] is True
+                await communicator.send_to(text_data='not json')
+                return json.loads(await communicator.receive_from())
+            finally:
+                await communicator.disconnect()
+
+        assert async_to_sync(scenario)()['type'] == 'ERROR'
+
+    def test_server_side_product_update_is_pushed(self):
+        user = CustomUserFactory()
+
+        async def scenario():
+            communicator = WebsocketCommunicator(_ws_app(), _marketplace_path(user))
+            try:
+                assert (await communicator.connect())[0] is True
+                await get_channel_layer().group_send(
+                    'marketplace_updates',
+                    {
+                        'type': 'product_update',
+                        'payload': {'products': [{'id': 42, 'title': 'Pushed'}]},
+                    },
+                )
+                return json.loads(await communicator.receive_from())
+            finally:
+                await communicator.disconnect()
+
+        assert async_to_sync(scenario)() == {
+            'type': 'PRODUCT_UPDATE',
+            'payload': {'products': [{'id': 42, 'title': 'Pushed'}]},
+        }
+
+
+@pytest.mark.django_db(transaction=True)
+class TestChatConsumer:
+    def _conversation(self, *participants):
+        conversation = Conversation.objects.create()
+        conversation.participants.add(*participants)
+        return conversation
+
+    def test_anonymous_connection_rejected(self):
+        member = CustomUserFactory()
+        conversation = self._conversation(member)
+
+        async def scenario():
+            communicator = WebsocketCommunicator(_ws_app(), _chat_path(conversation))
+            try:
+                return await communicator.connect()
+            finally:
+                await communicator.disconnect()
+
+        connected, code = async_to_sync(scenario)()
+        assert connected is False
+        assert code == 4403
+
+    def test_non_member_connection_rejected(self):
+        member = CustomUserFactory()
+        outsider = CustomUserFactory()
+        conversation = self._conversation(member)
+
+        async def scenario():
+            communicator = WebsocketCommunicator(
+                _ws_app(), _chat_path(conversation, outsider)
+            )
+            try:
+                return await communicator.connect()
+            finally:
+                await communicator.disconnect()
+
+        connected, code = async_to_sync(scenario)()
+        assert connected is False
+        assert code == 4403
+
+    def test_member_connection_accepted_and_message_broadcast(self):
+        member = CustomUserFactory()
+        other = CustomUserFactory()
+        conversation = self._conversation(member, other)
+
+        async def scenario():
+            communicator = WebsocketCommunicator(
+                _ws_app(), _chat_path(conversation, member)
+            )
+            try:
+                assert (await communicator.connect())[0] is True
+                await communicator.send_to(text_data=json.dumps({'message': 'hello'}))
+                return json.loads(await communicator.receive_from())
+            finally:
+                await communicator.disconnect()
+
+        response = async_to_sync(scenario)()
+        assert response['type'] == 'CHAT_MESSAGE'
+        assert response['payload']['content'] == 'hello'
+        assert response['payload']['sender_id'] == str(member.id)
+
+
+@pytest.mark.django_db(transaction=True)
+class TestAsgiWebsocketStack:
+    def _connect(self, user, origin):
+        from students.asgi import application
+
+        headers = [(b'origin', origin)] if origin else []
+        communicator = WebsocketCommunicator(
+            application, _marketplace_path(user), headers=headers
+        )
+
+        async def scenario():
+            try:
+                return await communicator.connect()
+            finally:
+                await communicator.disconnect()
+
+        return async_to_sync(scenario)()
+
+    def test_foreign_origin_rejected(self):
+        user = CustomUserFactory()
+        connected, _ = self._connect(user, b'http://evil.example.com')
+        assert connected is False
+
+    def test_allowed_origin_with_token_accepted(self):
+        user = CustomUserFactory()
+        allowed_origin = f'http://{settings.ALLOWED_HOSTS[0]}'.encode()
+        connected, _ = self._connect(user, allowed_origin)
+        assert connected is True

@@ -1,78 +1,102 @@
 import json
-from channels.generic.websocket import AsyncWebsocketConsumer, WebsocketConsumer
+
 from channels.db import database_sync_to_async
+from channels.generic.websocket import AsyncWebsocketConsumer
 from django.contrib.auth.models import AnonymousUser
+
+CLOSE_UNAUTHORIZED = 4403
+
 
 class BaseConsumer(AsyncWebsocketConsumer):
     """Base consumer with common functionality"""
-    
+
     async def connect(self):
         self.user = self.scope.get('user', AnonymousUser())
+        if not self.user.is_authenticated:
+            await self.close(code=CLOSE_UNAUTHORIZED)
+            return False
         await self.accept()
-    
+        return True
+
     async def disconnect(self, close_code):
         # Clean up logic here
         pass
-    
+
     async def receive(self, text_data):
         try:
             data = json.loads(text_data)
-            await self.process_message(data)
-        except json.JSONDecodeError:
-            await self.send(text_data=json.dumps({
-                'error': 'Invalid JSON format'
-            }))
-    
+        except (json.JSONDecodeError, TypeError):
+            await self.send_json({
+                'type': 'ERROR',
+                'payload': {'detail': 'Invalid JSON format'},
+            })
+            return
+        if not isinstance(data, dict):
+            await self.send_json({
+                'type': 'ERROR',
+                'payload': {'detail': 'Message must be a JSON object'},
+            })
+            return
+        await self.process_message(data)
+
     async def process_message(self, data):
         """Override this method in child classes"""
         pass
-    
+
     async def send_json(self, data):
         await self.send(text_data=json.dumps(data))
 
 
 class MarketplaceConsumer(BaseConsumer):
     """Consumer for marketplace real-time updates"""
-    
+
+    room_group_name = 'marketplace_updates'
+
     async def connect(self):
-        await super().connect()
-        self.room_group_name = 'marketplace_updates'
-        
-        # Join room group
+        connected = await super().connect()
+        if not connected:
+            return
+        self._group_joined = True
         await self.channel_layer.group_add(
             self.room_group_name,
             self.channel_name
         )
-    
+
     async def disconnect(self, close_code):
-        # Leave room group
-        await self.channel_layer.group_discard(
-            self.room_group_name,
-            self.channel_name
-        )
-    
+        if getattr(self, '_group_joined', False):
+            await self.channel_layer.group_discard(
+                self.room_group_name,
+                self.channel_name
+            )
+
     async def process_message(self, data):
         message_type = data.get('type')
-        
-        if message_type == 'product_update':
-            # Handle product update
-            await self.channel_layer.group_send(
-                self.room_group_name,
-                {
-                    'type': 'product_update',
-                    'product_id': data.get('product_id'),
-                    'action': data.get('action'),
-                    'data': data.get('data')
-                }
-            )
-    
+
+        if message_type == 'HEARTBEAT':
+            await self.send_json({'type': 'HEARTBEAT_ACK'})
+        elif message_type == 'BATCH':
+            payload = data.get('payload')
+            if not isinstance(payload, list):
+                await self.send_json({
+                    'type': 'ERROR',
+                    'payload': {'detail': 'BATCH payload must be a list'},
+                })
+                return
+            await self.send_json({
+                'type': 'BATCH_ACK',
+                'payload': {'count': len(payload)},
+            })
+        else:
+            await self.send_json({
+                'type': 'ERROR',
+                'payload': {'detail': 'Unsupported message type'},
+            })
+
     async def product_update(self, event):
-        """Send product update to WebSocket"""
+        """Send a server-side product update to WebSocket clients."""
         await self.send_json({
-            'type': 'product_update',
-            'product_id': event['product_id'],
-            'action': event['action'],
-            'data': event['data']
+            'type': 'PRODUCT_UPDATE',
+            'payload': event.get('payload', {}),
         })
 
 
@@ -80,26 +104,43 @@ class ChatConsumer(BaseConsumer):
     """Consumer for per-conversation real-time chat."""
 
     async def connect(self):
-        await super().connect()
+        self.user = self.scope.get('user', AnonymousUser())
         # room_name is expected to be the conversation ID
         self.conversation_id = self.scope['url_route']['kwargs']['room_name']
         self.room_group_name = f'chat_{self.conversation_id}'
 
         if not self.user.is_authenticated:
-            await self.close()
+            await self.close(code=CLOSE_UNAUTHORIZED)
+            return
+        if not await self.is_participant():
+            await self.close(code=CLOSE_UNAUTHORIZED)
             return
 
+        await self.accept()
         await self.channel_layer.group_add(self.room_group_name, self.channel_name)
+        self._group_joined = True
 
     async def disconnect(self, close_code):
-        await self.channel_layer.group_discard(self.room_group_name, self.channel_name)
+        if getattr(self, '_group_joined', False):
+            await self.channel_layer.group_discard(self.room_group_name, self.channel_name)
+
+    @database_sync_to_async
+    def is_participant(self):
+        from chat.models import Conversation
+        try:
+            return Conversation.objects.filter(
+                id=self.conversation_id,
+                participants=self.user,
+            ).exists()
+        except (TypeError, ValueError):
+            return False
 
     async def process_message(self, data):
-        content = data.get('message', '').strip()
-        if not content or not self.user.is_authenticated:
+        content = data.get('message', '')
+        if not isinstance(content, str) or not content.strip():
             return
 
-        message = await self.save_message(content)
+        message = await self.save_message(content.strip())
         if not message:
             return
 
@@ -117,12 +158,14 @@ class ChatConsumer(BaseConsumer):
 
     async def chat_message(self, event):
         await self.send_json({
-            'type': 'chat_message',
-            'id': event['message_id'],
-            'content': event['content'],
-            'sender_id': event['sender_id'],
-            'username': event['username'],
-            'created_at': event['created_at'],
+            'type': 'CHAT_MESSAGE',
+            'payload': {
+                'id': event['message_id'],
+                'content': event['content'],
+                'sender_id': event['sender_id'],
+                'username': event['username'],
+                'created_at': event['created_at'],
+            },
         })
 
     @database_sync_to_async
@@ -142,9 +185,8 @@ class ChatConsumer(BaseConsumer):
             return {
                 'id': msg.id,
                 'content': msg.content,
-                'sender_id': self.user.id,
+                'sender_id': str(self.user.id),
                 'created_at': msg.created_at.isoformat(),
             }
         except Conversation.DoesNotExist:
             return None
-
