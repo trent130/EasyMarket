@@ -58,10 +58,30 @@ class OrderViewSet(viewsets.ModelViewSet):
             )
         with db_transaction.atomic():
             order = Order.objects.select_for_update().get(pk=order.pk)
+            if order.transactions.filter(
+                status__in=['pending', 'refund_pending']
+            ).exists():
+                # Deleting would orphan an in-flight payment (the FK is
+                # SET_NULL) and its callback could no longer be reconciled.
+                return Response(
+                    {'error': 'Cannot delete an order with a payment in progress.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
             if order.status != 'canceled':
                 order.release_reserved_stock()
             order.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+    def perform_update(self, serializer):
+        previous_status = serializer.instance.status
+        with db_transaction.atomic():
+            locked = Order.objects.select_for_update().get(
+                pk=serializer.instance.pk
+            )
+            serializer.instance = locked
+            order = serializer.save()
+            if previous_status != 'canceled' and order.status == 'canceled':
+                order.release_reserved_stock()
 
     @action(detail=True, methods=['post'])
     def cancel(self, request, pk=None):
