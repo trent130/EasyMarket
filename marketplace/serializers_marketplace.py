@@ -1,5 +1,6 @@
 from rest_framework import serializers
 from django.contrib.auth import get_user_model
+from django.core.exceptions import ObjectDoesNotExist
 from django.db.models import Avg
 from .models import Cart, CartItem, WishList, Review
 from products.models import Product, Category
@@ -17,14 +18,17 @@ class ReviewerSerializer(serializers.ModelSerializer):
         fields = ['id', 'username', 'avatar']
 
     def get_avatar(self, obj):
+        request = self.context.get('request')
         try:
-            request = self.context.get('request')
             avatar = obj.userprofile.avatar
-            if avatar and request:
-                return request.build_absolute_uri(avatar.url)
-        except Exception:
-            pass
-        return None
+        except ObjectDoesNotExist:
+            return None
+        if not avatar or not request:
+            return None
+        try:
+            return request.build_absolute_uri(avatar.url)
+        except ValueError:
+            return None
 
 
 class ReviewSerializer(serializers.ModelSerializer):
