@@ -66,7 +66,8 @@ class MpesaClient:
                 "Password": password,
                 "Timestamp": timestamp,
                 "TransactionType": "CustomerPayBillOnline",
-                "Amount": int(amount),
+                # Daraja expects a decimal string; int() would truncate cents.
+                "Amount": str(amount),
                 "PartyA": phone_number,
                 "PartyB": self.business_shortcode,
                 "PhoneNumber": phone_number,
