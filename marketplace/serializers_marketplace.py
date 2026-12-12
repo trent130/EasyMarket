@@ -1,12 +1,34 @@
 from rest_framework import serializers
+from django.contrib.auth import get_user_model
 from django.db.models import Avg
 from .models import Cart, CartItem, WishList, Review
 from products.models import Product, Category
-from users.serializers import StudentProfileSerializer
 from products.serializers import ProductSerializer
 
+CustomUser = get_user_model()
+
+
+class ReviewerSerializer(serializers.ModelSerializer):
+    """Minimal public reviewer representation (no PII)."""
+    avatar = serializers.SerializerMethodField()
+
+    class Meta:
+        model = CustomUser
+        fields = ['id', 'username', 'avatar']
+
+    def get_avatar(self, obj):
+        try:
+            request = self.context.get('request')
+            avatar = obj.userprofile.avatar
+            if avatar and request:
+                return request.build_absolute_uri(avatar.url)
+        except Exception:
+            pass
+        return None
+
+
 class ReviewSerializer(serializers.ModelSerializer):
-    reviewer = StudentProfileSerializer(read_only=True)
+    reviewer = ReviewerSerializer(read_only=True)
 
     class Meta:
         model = Review
@@ -91,7 +113,6 @@ class WishListItemSerializer(serializers.ModelSerializer):
         return {
             'id': student.id,
             'username': student.user.username,
-            'email': student.user.email,
             'first_name': student.user.first_name,
             'last_name': student.user.last_name,
             'date_joined': student.user.date_joined,
