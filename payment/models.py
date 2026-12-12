@@ -58,6 +58,11 @@ class Transaction(models.Model):
     reversal_conversation_id = models.CharField(
         max_length=100, blank=True, default=''
     )
+    # Amount of the in-flight reversal; a partial refund must not mark the
+    # whole transaction refunded.
+    refund_amount = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True
+    )
     timestamp = models.DateTimeField(auto_now_add=True)  # Renamed from created_at
     updated_at = models.DateTimeField(auto_now=True)
 

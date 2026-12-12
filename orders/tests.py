@@ -1,7 +1,7 @@
 import pytest
 from decimal import Decimal
 from orders.models import Order, Refund
-from tests.factories import OrderFactory, OrderItemFactory, ShippingAddressFactory, CustomUserFactory, ProductFactory
+from tests.factories import OrderFactory, OrderItemFactory, ShippingAddressFactory, CustomUserFactory, ProductFactory, TransactionFactory
 
 
 pytestmark = pytest.mark.django_db
@@ -259,6 +259,24 @@ class TestOrderAPI:
         product.refresh_from_db()
         assert product.reserved_stock == 0
         assert not Order.objects.filter(id=order_id).exists()
+
+    def test_admin_cannot_cancel_order_with_pending_payment(self, client):
+        admin = CustomUserFactory(is_staff=True)
+        order = OrderFactory(user=admin, status="pending")
+        TransactionFactory(user=admin, order=order, status="pending")
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(admin)
+
+        response = client.patch(
+            f"/api/orders/orders/{order.id}/",
+            {"status": "canceled"},
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+
+        assert response.status_code == 400
+        order.refresh_from_db()
+        assert order.status == "pending"
 
     def test_admin_status_update_to_canceled_releases_stock(self, client):
         admin = CustomUserFactory(is_staff=True)

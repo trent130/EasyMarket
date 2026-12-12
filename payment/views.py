@@ -41,12 +41,18 @@ def _normalise_payment_status(value):
     return 'pending'
 
 
-def _mark_payment_completed(transaction, order, user, mpesa_receipt=None):
+def _mark_payment_completed(
+    transaction, order, user, mpesa_receipt=None, reconcile=False
+):
     """Persist payment and order completion as one database transaction.
 
     Returns True when this call completed the payment and False when the
     transaction was already completed (idempotent replay), is no longer
-    pending, or its order is closed (e.g. canceled).
+    pending, its order is closed (e.g. canceled), or the order was already
+    paid by another attempt.
+
+    ``reconcile`` allows a previously failed attempt to be completed when the
+    provider later confirms the money was actually taken.
     """
     completed_at = timezone.now()
     with db_transaction.atomic():
@@ -54,7 +60,8 @@ def _mark_payment_completed(transaction, order, user, mpesa_receipt=None):
             id=transaction.id,
             user=user,
         )
-        if locked_transaction.status != 'pending':
+        allowed_statuses = {'pending', 'failed'} if reconcile else {'pending'}
+        if locked_transaction.status not in allowed_statuses:
             return False
         locked_order = Order.objects.select_for_update().get(
             id=order.id,
@@ -66,6 +73,27 @@ def _mark_payment_completed(transaction, order, user, mpesa_receipt=None):
                 locked_transaction.transaction_id,
                 locked_order.id,
                 locked_order.status,
+            )
+            return False
+        if locked_order.payment_status:
+            # A second attempt was paid for an already-paid order. Never
+            # complete it silently: keep it as evidence for a refund.
+            locked_transaction.status = 'failed'
+            duplicate_fields = ['status', 'updated_at']
+            if mpesa_receipt and not locked_transaction.mpesa_receipt:
+                locked_transaction.mpesa_receipt = mpesa_receipt
+                duplicate_fields.append('mpesa_receipt')
+            locked_transaction.save(update_fields=duplicate_fields)
+            PaymentAuditLog.objects.create(
+                transaction=locked_transaction,
+                order=locked_order,
+                action='duplicate_payment',
+                details={'mpesa_receipt': mpesa_receipt or ''},
+            )
+            logger.error(
+                'Duplicate payment %s for already paid order %s',
+                locked_transaction.transaction_id,
+                locked_order.id,
             )
             return False
 
@@ -196,6 +224,27 @@ def _callback_receipt(callback_data):
         if isinstance(item, dict) and item.get('Name') == 'MpesaReceiptNumber':
             return item.get('Value')
     return None
+
+
+def _store_verified_receipt(transaction, callback_data):
+    """Store a receipt from a replayed success callback after verification.
+
+    A receipt is never trusted from the body alone: the amount must match and
+    Daraja must confirm the payment succeeded.
+    """
+    receipt = _callback_receipt(callback_data)
+    if not receipt or transaction.mpesa_receipt:
+        return False
+    if not _amount_matches(transaction.amount, _callback_amount(callback_data)):
+        return False
+    if _query_provider_status(transaction) != 'completed':
+        return False
+    updated = Transaction.objects.filter(
+        pk=transaction.pk, mpesa_receipt=''
+    ).update(mpesa_receipt=receipt)
+    if updated:
+        transaction.mpesa_receipt = receipt
+    return bool(updated)
 
 
 class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
@@ -438,7 +487,8 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
                     'error': 'Only completed transactions can be refunded'
                 }, status=status.HTTP_400_BAD_REQUEST)
             locked.status = 'refund_pending'
-            locked.save(update_fields=['status', 'updated_at'])
+            locked.refund_amount = amount
+            locked.save(update_fields=['status', 'refund_amount', 'updated_at'])
             PaymentAuditLog.objects.create(
                 transaction=locked,
                 order=order,
@@ -463,7 +513,23 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
             logger.exception('Refund processing error')
             refund_response = None
 
-        if refund_response is None or not refund_response.get('success'):
+        if refund_response is None:
+            # The request may or may not have reached Daraja. Keep the claim
+            # so a retry cannot issue a second reversal; reconcile manually.
+            logger.error(
+                'Ambiguous reversal result for transaction %s; keeping it '
+                'locked as refund_pending',
+                transaction.transaction_id,
+            )
+            return Response({
+                'error': (
+                    'Refund status is unknown; the transaction is locked as '
+                    'refund_pending for reconciliation'
+                )
+            }, status=status.HTTP_502_BAD_GATEWAY)
+
+        if not refund_response.get('success'):
+            # Daraja explicitly rejected the reversal: the payment is intact.
             with db_transaction.atomic():
                 locked = Transaction.objects.select_for_update().get(
                     pk=transaction.pk
@@ -477,13 +543,9 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
                         action='refund_failed',
                         actor=request.user,
                         details={
-                            'message': (refund_response or {}).get('message'),
+                            'message': refund_response.get('message'),
                         },
                     )
-            if refund_response is None:
-                return Response({
-                    'error': 'Refund processing failed'
-                }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
             return Response({
                 'error': 'Refund failed',
                 'details': refund_response.get('message')
@@ -561,27 +623,50 @@ def mpesa_callback(request):
             checkout_request_id,
         )
         return Response(status=status.HTTP_200_OK)
-    if transaction.status != 'pending':
-        # Replay or late callback: acknowledge without touching state.
+    result_code = str(callback_data.get('ResultCode'))
+    callback_amount = _callback_amount(callback_data)
+
+    if transaction.status == 'completed':
+        # A verified replay can still fill in a receipt lost in a race
+        # (e.g. verify completed the payment before this callback arrived).
+        if result_code == '0':
+            _store_verified_receipt(transaction, callback_data)
+        return Response(status=status.HTTP_200_OK)
+    if transaction.status in ('refund_pending', 'refunded'):
         logger.info(
             'Ignoring M-Pesa callback for transaction %s in status %s',
             transaction.transaction_id,
             transaction.status,
         )
         return Response(status=status.HTTP_200_OK)
+    if transaction.status == 'failed':
+        # A late genuine success may reconcile a failure recorded earlier
+        # from an ambiguous or forged failure callback.
+        if result_code == '0' and _amount_matches(
+            transaction.amount, callback_amount
+        ):
+            provider_status = _query_provider_status(transaction)
+            if provider_status == 'completed':
+                order = _order_for_transaction(transaction)
+                if order is not None:
+                    _mark_payment_completed(
+                        transaction,
+                        order,
+                        transaction.user,
+                        mpesa_receipt=_callback_receipt(callback_data),
+                        reconcile=True,
+                    )
+        return Response(status=status.HTTP_200_OK)
 
-    result_code = callback_data.get('ResultCode')
-    if str(result_code) != '0':
+    # From here the attempt is pending.
+    if result_code != '0':
         # Never trust a failure body alone: a forged failure would block a
         # later genuine success. Confirm with the provider first.
         provider_status = _query_provider_status(transaction)
         if provider_status == 'completed':
             order = _order_for_transaction(transaction)
             if order is not None:
-                _mark_payment_completed(
-                    transaction, order, transaction.user,
-                    mpesa_receipt=_callback_receipt(callback_data),
-                )
+                _mark_payment_completed(transaction, order, transaction.user)
         elif provider_status == 'failed':
             _fail_pending_transaction(transaction)
         else:
@@ -591,7 +676,6 @@ def mpesa_callback(request):
             )
         return Response(status=status.HTTP_200_OK)
 
-    callback_amount = _callback_amount(callback_data)
     if not _amount_matches(transaction.amount, callback_amount):
         logger.error(
             'M-Pesa callback amount %r does not match transaction %s amount %s',
@@ -659,8 +743,10 @@ def mpesa_reversal_callback(request):
     """Handle an M-Pesa reversal (refund) result callback.
 
     The result does not carry a CheckoutRequestID, so it must not be routed
-    through the STK handler. It is acknowledged and logged; the refund state
-    is updated by the authenticated refund action.
+    through the STK handler. Because the callback is unauthenticated it is
+    only applied when its ConversationID and TransactionID match the
+    in-flight reversal and stored M-Pesa receipt of a ``refund_pending``
+    transaction.
     """
     if not _callback_ip_allowed(request):
         logger.warning(
@@ -694,31 +780,65 @@ def mpesa_reversal_callback(request):
         )
         return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
 
+    result_transaction_id = str(result.get('TransactionID') or '')
     with db_transaction.atomic():
         locked = Transaction.objects.select_for_update().get(pk=transaction.pk)
         if locked.status != 'refund_pending':
             return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
+        # The callback is unauthenticated: only accept it when it refers to
+        # the M-Pesa receipt stored for this transaction.
+        if (
+            not locked.mpesa_receipt
+            or result_transaction_id != locked.mpesa_receipt
+        ):
+            logger.warning(
+                'Reversal callback TransactionID %r does not match the stored '
+                'receipt for transaction %s',
+                result_transaction_id,
+                locked.transaction_id,
+            )
+            return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
         order = locked.order or _order_for_transaction(locked)
         if result_code == '0':
-            locked.status = 'refunded'
-            locked.save(update_fields=['status', 'updated_at'])
-            if order is not None:
-                locked_order = Order.objects.select_for_update().get(pk=order.pk)
-                locked_order.status = 'refunded'
-                locked_order.payment_status = False
-                locked_order.save(update_fields=[
-                    'status', 'payment_status', 'updated_at',
-                ])
-                _release_order_stock(locked_order)
-            PaymentAuditLog.objects.create(
-                transaction=locked,
-                order=order,
-                action='refund_confirmed',
-                details={
-                    'conversation_id': conversation_id,
-                    'result_code': result_code,
-                },
+            is_full_refund = (
+                locked.refund_amount is None
+                or locked.refund_amount >= locked.amount
             )
+            if is_full_refund:
+                locked.status = 'refunded'
+                locked.save(update_fields=['status', 'updated_at'])
+                if order is not None:
+                    locked_order = Order.objects.select_for_update().get(pk=order.pk)
+                    locked_order.status = 'refunded'
+                    locked_order.payment_status = False
+                    locked_order.save(update_fields=[
+                        'status', 'payment_status', 'updated_at',
+                    ])
+                    _release_order_stock(locked_order)
+                PaymentAuditLog.objects.create(
+                    transaction=locked,
+                    order=order,
+                    action='refund_confirmed',
+                    details={
+                        'conversation_id': conversation_id,
+                        'result_code': result_code,
+                        'amount': str(locked.refund_amount or locked.amount),
+                    },
+                )
+            else:
+                # Partial refund: the payment is still (partly) valid.
+                locked.status = 'completed'
+                locked.save(update_fields=['status', 'updated_at'])
+                PaymentAuditLog.objects.create(
+                    transaction=locked,
+                    order=order,
+                    action='partial_refund_confirmed',
+                    details={
+                        'conversation_id': conversation_id,
+                        'amount': str(locked.refund_amount),
+                        'transaction_amount': str(locked.amount),
+                    },
+                )
         else:
             # Reversal rejected: the payment remains valid.
             locked.status = 'completed'
