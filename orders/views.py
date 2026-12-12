@@ -1,3 +1,4 @@
+from django.db import transaction as db_transaction
 from django.db.models import Count
 from django.http import HttpResponse
 from rest_framework import viewsets, status
@@ -55,7 +56,12 @@ class OrderViewSet(viewsets.ModelViewSet):
                 {'error': 'Only pending or canceled orders can be deleted.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        return super().destroy(request, *args, **kwargs)
+        with db_transaction.atomic():
+            order = Order.objects.select_for_update().get(pk=order.pk)
+            if order.status != 'canceled':
+                order.release_reserved_stock()
+            order.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
     @action(detail=True, methods=['post'])
     def cancel(self, request, pk=None):
@@ -65,9 +71,12 @@ class OrderViewSet(viewsets.ModelViewSet):
             context={'order': order},
         )
         serializer.is_valid(raise_exception=True)
-        order.status = 'canceled'
-        order.cancellation_reason = serializer.validated_data['reason']
-        order.save(update_fields=['status', 'cancellation_reason'])
+        with db_transaction.atomic():
+            order = Order.objects.select_for_update().get(pk=order.pk)
+            order.status = 'canceled'
+            order.cancellation_reason = serializer.validated_data['reason']
+            order.save(update_fields=['status', 'cancellation_reason'])
+            order.release_reserved_stock()
         order.send_cancellation_notification()
         return Response(OrderDetailSerializer(order, context={'request': request}).data)
 
