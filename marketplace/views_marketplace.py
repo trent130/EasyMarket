@@ -728,6 +728,11 @@ class SearchView(APIView):
                     {'error': 'min_price must be a number'},
                     status=status.HTTP_400_BAD_REQUEST
                 )
+            if not min_price_value.is_finite():
+                return Response(
+                    {'error': 'min_price must be a finite number'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
             products = products.filter(price__gte=min_price_value)
 
         if max_price:
@@ -736,6 +741,11 @@ class SearchView(APIView):
             except (InvalidOperation, TypeError, ValueError):
                 return Response(
                     {'error': 'max_price must be a number'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            if not max_price_value.is_finite():
+                return Response(
+                    {'error': 'max_price must be a finite number'},
                     status=status.HTTP_400_BAD_REQUEST
                 )
             products = products.filter(price__lte=max_price_value)
