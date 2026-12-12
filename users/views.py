@@ -27,7 +27,9 @@ from .serializers import (
     SignInSerializer,
     SignUpSerializer,
     StudentProfileSerializer,
-    UserProfileSerializer
+    UserProfileSerializer,
+    AvatarUploadSerializer,
+    process_avatar_upload,
 )
 from django.contrib.auth import authenticate
 from django.conf import settings 
@@ -211,13 +213,15 @@ def get_current_user(request):
             if field in request.data:
                 setattr(request.user, field, request.data[field])
                 changed = True
-        if 'avatar' in request.FILES:
-            profile, _ = UserProfile.objects.get_or_create(user=request.user)
-            profile.avatar = request.FILES['avatar']
-            profile.save()
-            changed = True
         if changed:
             request.user.save()
+        if 'avatar' in request.FILES:
+            avatar_serializer = AvatarUploadSerializer(data={'avatar': request.FILES['avatar']})
+            avatar_serializer.is_valid(raise_exception=True)
+            avatar = process_avatar_upload(avatar_serializer.validated_data['avatar'])
+            profile, _ = UserProfile.objects.get_or_create(user=request.user)
+            profile.avatar.save(avatar.name, avatar, save=True)
+            request.user.refresh_from_db()
 
     serializer = CurrentUserSerializer(request.user, context={'request': request})
     return Response(serializer.data, status=status.HTTP_200_OK)
@@ -251,9 +255,12 @@ def user_settings(request):
 
     # PATCH
     if 'avatar' in request.FILES:
+        avatar_serializer = AvatarUploadSerializer(data={'avatar': request.FILES['avatar']})
+        avatar_serializer.is_valid(raise_exception=True)
+        avatar = process_avatar_upload(avatar_serializer.validated_data['avatar'])
         profile, _ = UserProfile.objects.get_or_create(user=request.user)
-        profile.avatar = request.FILES['avatar']
-        profile.save()
+        profile.avatar.save(avatar.name, avatar, save=True)
+        request.user.refresh_from_db()
 
     bool_fields = {'email_notifications', 'push_notifications', 'dark_mode'}
     for field in ['email_notifications', 'push_notifications', 'dark_mode', 'language', 'currency', 'timezone']:
