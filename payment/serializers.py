@@ -35,6 +35,8 @@ class MpesaPaymentSerializer(serializers.Serializer):
             id=value,
             user=user,
             payment_status=False,
+        ).exclude(
+            status__in=['canceled', 'refunded', 'returned']
         ).first()
         if order is None:
             raise serializers.ValidationError("Order not found or already paid")
