@@ -63,6 +63,28 @@ class TestOrderModel:
         assert isinstance(invoice, bytes)
 
 
+class TestStockReservation:
+    def test_release_is_idempotent_and_cannot_steal_another_orders_stock(self):
+        product = ProductFactory(stock=10)
+        user = CustomUserFactory()
+        order_a = OrderFactory(user=user, stock_reserved=True)
+        order_b = OrderFactory(user=user, stock_reserved=True)
+        OrderItemFactory(order=order_a, product=product, quantity=5)
+        OrderItemFactory(order=order_b, product=product, quantity=5)
+        product.reserve_stock(5)
+        product.reserve_stock(5)
+
+        order_a.release_reserved_stock()
+        order_a.release_reserved_stock()
+
+        product.refresh_from_db()
+        order_a.refresh_from_db()
+        order_b.refresh_from_db()
+        assert product.reserved_stock == 5
+        assert order_a.stock_reserved is False
+        assert order_b.stock_reserved is True
+
+
 class TestShippingAddress:
     def test_default_shipping_address(self):
         addr = ShippingAddressFactory(is_default=True)
@@ -237,6 +259,26 @@ class TestOrderAPI:
         product.refresh_from_db()
         assert product.reserved_stock == 0
         assert not Order.objects.filter(id=order_id).exists()
+
+    def test_admin_status_update_to_canceled_releases_stock(self, client):
+        admin = CustomUserFactory(is_staff=True)
+        product = ProductFactory(stock=5)
+        created = self._create_order(client, admin, product, quantity=2)
+        assert created.status_code == 201
+        order_id = created.json()['id']
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(admin)
+
+        response = client.patch(
+            f"/api/orders/orders/{order_id}/",
+            {"status": "canceled"},
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+
+        assert response.status_code == 200
+        product.refresh_from_db()
+        assert product.reserved_stock == 0
 
     def test_cancel_order(self, client):
         user = CustomUserFactory()
