@@ -87,7 +87,7 @@ class TestTextbookViewSetAuthorization:
             content_type='application/json',
             **_auth(other_user),
         )
-        assert resp.status_code == 403
+        assert resp.status_code == 404
         textbook.refresh_from_db()
         assert textbook.title != 'Hijacked'
 
@@ -98,7 +98,7 @@ class TestTextbookViewSetAuthorization:
         resp = client.delete(
             f'/api/marketplace/textbooks/{textbook.isbn}/', **_auth(other_user)
         )
-        assert resp.status_code == 403
+        assert resp.status_code == 404
         assert Product.objects.filter(pk=textbook.pk).exists()
 
     def test_owner_can_delete(self, client):
@@ -524,3 +524,96 @@ class TestRelatedProductsVisibility:
         assert 'Visible related' in titles
         assert 'Draft related' not in titles
         assert 'Inactive related' not in titles
+
+
+class TestTextbookDuplicateIsbnResolution:
+    ISBN = '9780000000099'
+
+    def _listing(self, seller, **kwargs):
+        return ProductFactory(student=seller, isbn=self.ISBN, **kwargs)
+
+    def test_lookup_action_resolves_without_500(self, client):
+        user, seller = _seller()
+        self._listing(seller, title='First')
+        self._listing(seller, title='Second')
+
+        resp = client.get(
+            f'/api/marketplace/textbooks/{self.ISBN}/lookup/', **_auth(user)
+        )
+        assert resp.status_code == 200
+
+    def test_lookup_action_unknown_isbn_returns_404(self, client):
+        user, _ = _seller()
+        resp = client.get(
+            '/api/marketplace/textbooks/9780000000000/lookup/', **_auth(user)
+        )
+        assert resp.status_code == 404
+
+    def test_detail_read_with_duplicate_isbn_returns_a_visible_listing(self, client):
+        user, seller = _seller()
+        first = self._listing(seller, title='Visible one')
+        second = self._listing(seller, title='Visible two')
+        self._listing(seller, title='Draft one', is_draft=True)
+
+        resp = client.get(f'/api/marketplace/textbooks/{self.ISBN}/', **_auth(user))
+        assert resp.status_code == 200
+        assert resp.json()['id'] in {first.id, second.id}
+
+    def test_owner_patch_targets_own_listing(self, client):
+        owner_user, owner = _seller()
+        _, other = _seller()
+        own = self._listing(owner, title='Mine')
+        other_listing = self._listing(other, title='Theirs')
+
+        resp = client.patch(
+            f'/api/marketplace/textbooks/{self.ISBN}/',
+            {'title': 'Mine updated'},
+            content_type='application/json',
+            **_auth(owner_user),
+        )
+        assert resp.status_code == 200
+        own.refresh_from_db()
+        other_listing.refresh_from_db()
+        assert own.title == 'Mine updated'
+        assert other_listing.title == 'Theirs'
+
+    def test_owner_delete_targets_own_listing(self, client):
+        owner_user, owner = _seller()
+        _, other = _seller()
+        own = self._listing(owner)
+        other_listing = self._listing(other)
+
+        resp = client.delete(
+            f'/api/marketplace/textbooks/{self.ISBN}/', **_auth(owner_user)
+        )
+        assert resp.status_code == 204
+        assert not Product.objects.filter(pk=own.pk).exists()
+        assert Product.objects.filter(pk=other_listing.pk).exists()
+
+    def test_seller_without_listing_gets_404(self, client):
+        _, seller = _seller()
+        outsider_user, _ = _seller()
+        listing = self._listing(seller, title='Not theirs')
+
+        resp = client.patch(
+            f'/api/marketplace/textbooks/{self.ISBN}/',
+            {'title': 'Hijacked'},
+            content_type='application/json',
+            **_auth(outsider_user),
+        )
+        assert resp.status_code == 404
+        listing.refresh_from_db()
+        assert listing.title == 'Not theirs'
+
+    def test_owner_with_two_listings_same_isbn_gets_409(self, client):
+        owner_user, owner = _seller()
+        self._listing(owner, title='One')
+        self._listing(owner, title='Two')
+
+        resp = client.patch(
+            f'/api/marketplace/textbooks/{self.ISBN}/',
+            {'title': 'Ambiguous'},
+            content_type='application/json',
+            **_auth(owner_user),
+        )
+        assert resp.status_code == 409
