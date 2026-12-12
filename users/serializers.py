@@ -1,12 +1,75 @@
 from rest_framework import serializers
+import io
 import string
+import uuid
 import pyotp
 from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.files.base import ContentFile
 from .models import UserProfile, Student, UserPreferences
 from django.contrib.auth import authenticate
 CustomUser = get_user_model()
+
+MAX_AVATAR_SIZE = 5 * 1024 * 1024  # 5 MB
+ALLOWED_AVATAR_FORMATS = {'JPEG', 'PNG', 'WEBP', 'GIF'}
+AVATAR_MAX_DIMENSION = 1024
+_AVATAR_EXTENSIONS = {'JPEG': '.jpg', 'PNG': '.png', 'WEBP': '.webp', 'GIF': '.gif'}
+
+
+class AvatarImageField(serializers.ImageField):
+    """Image field with a size cap and an allow-list of image formats."""
+    default_error_messages = {
+        'too_large': 'Avatar must be 5 MB or smaller.',
+        'unsupported_format': 'Avatar must be a JPEG, PNG, WEBP or GIF image.',
+    }
+
+    def to_internal_value(self, data):
+        if getattr(data, 'size', 0) > MAX_AVATAR_SIZE:
+            self.fail('too_large')
+        image = super().to_internal_value(data)
+        image_format = getattr(getattr(image, 'image', None), 'format', None)
+        if image_format and image_format.upper() not in ALLOWED_AVATAR_FORMATS:
+            self.fail('unsupported_format')
+        return image
+
+
+class AvatarUploadSerializer(serializers.Serializer):
+    avatar = AvatarImageField()
+
+
+def process_avatar_upload(upload):
+    """Re-encode an avatar with Pillow and give it a random, safe filename.
+
+    Returns a ``ContentFile`` named ``<uuid>.jpg`` (or, if Pillow is not
+    installed, ``<uuid>.<safe extension>`` without re-encoding).
+    """
+    upload.seek(0)
+    try:
+        from PIL import Image, UnidentifiedImageError
+    except ImportError:  # pragma: no cover - Pillow is a project dependency
+        image_format = (getattr(getattr(upload, 'image', None), 'format', '') or '').upper()
+        extension = _AVATAR_EXTENSIONS.get(image_format, '.bin')
+        return ContentFile(upload.read(), name=f"{uuid.uuid4().hex}{extension}")
+
+    try:
+        image = Image.open(upload)
+        image.load()
+    except (UnidentifiedImageError, OSError):
+        raise serializers.ValidationError({'avatar': ['Upload a valid image file.']})
+
+    image_format = (image.format or '').upper()
+    if image_format not in ALLOWED_AVATAR_FORMATS:
+        raise serializers.ValidationError(
+            {'avatar': ['Avatar must be a JPEG, PNG, WEBP or GIF image.']}
+        )
+
+    if image.mode != 'RGB':
+        image = image.convert('RGB')
+    image.thumbnail((AVATAR_MAX_DIMENSION, AVATAR_MAX_DIMENSION))
+    buffer = io.BytesIO()
+    image.save(buffer, format='JPEG', quality=85)
+    return ContentFile(buffer.getvalue(), name=f"{uuid.uuid4().hex}.jpg")
 
 
 class CustomUserSerializer(serializers.ModelSerializer):
@@ -242,14 +305,15 @@ class SignUpSerializer(serializers.ModelSerializer):
 
 class UserProfileSerializer(serializers.ModelSerializer):
     user_info = serializers.SerializerMethodField()
-    
+    avatar = AvatarImageField(required=False)
+
     class Meta:
         model = UserProfile
         fields = ['id', 'user', 'avatar', 'user_info']
         extra_kwargs = {
             'user': {'read_only': True}
         }
-    
+
     def get_user_info(self, obj):
         """Return user information"""
         return {
@@ -258,9 +322,11 @@ class UserProfileSerializer(serializers.ModelSerializer):
             'full_name': obj.user.full_name,
             'user_type': obj.user.user_type
         }
-    
+
     def update(self, instance, validated_data):
-        # Handle avatar updates
+        avatar = validated_data.get('avatar')
+        if avatar:
+            validated_data['avatar'] = process_avatar_upload(avatar)
         return super().update(instance, validated_data)
 
 
