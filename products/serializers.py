@@ -182,9 +182,8 @@ class ProductDetailSerializer(serializers.ModelSerializer):
         return None
 
     def get_related_products(self, obj):
-        related = Product.objects.filter(
-            category=obj.category,
-            is_active=True
+        related = Product.objects.visible().filter(
+            category=obj.category
         ).exclude(
             id=obj.id
         ).annotate(
