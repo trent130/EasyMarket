@@ -1,6 +1,7 @@
 from rest_framework import serializers
 from django.contrib.auth import get_user_model
 from django.db.models import Count, Sum, Avg
+from django.urls import reverse
 from django.utils import timezone
 from datetime import timedelta
 
@@ -148,7 +149,8 @@ class VerificationRequestSerializer(serializers.ModelSerializer):
     """Serializer for verification requests"""
     user_name = serializers.CharField(source='user.username', read_only=True)
     reviewed_by_name = serializers.CharField(source='reviewed_by.username', read_only=True)
-    
+    document_file = serializers.SerializerMethodField()
+
     class Meta:
         model = VerificationRequest
         fields = [
@@ -156,6 +158,14 @@ class VerificationRequestSerializer(serializers.ModelSerializer):
             'additional_info', 'status', 'admin_notes', 'reviewed_by',
             'reviewed_by_name', 'submitted_at', 'reviewed_at'
         ]
+
+    def get_document_file(self, obj):
+        """Return the staff-only download URL, never the raw media path."""
+        if not obj.document_file:
+            return None
+        url = reverse('admin_verification_document', args=[obj.id])
+        request = self.context.get('request')
+        return request.build_absolute_uri(url) if request else url
 
 
 class AnalyticsSerializer(serializers.Serializer):
