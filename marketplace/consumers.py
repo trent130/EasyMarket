@@ -136,7 +136,23 @@ class ChatConsumer(BaseConsumer):
             return False
 
     async def process_message(self, data):
-        content = data.get('message', '')
+        message_type = data.get('type')
+        if message_type == 'HEARTBEAT':
+            await self.send_json({'type': 'HEARTBEAT_ACK'})
+            return
+        if message_type not in (None, 'CHAT_MESSAGE'):
+            await self.send_json({
+                'type': 'ERROR',
+                'payload': {'detail': 'Unsupported message type'},
+            })
+            return
+
+        payload = data.get('payload')
+        if isinstance(payload, dict):
+            content = payload.get('message', '')
+        else:
+            # Backwards compatibility with the legacy {"message": ...} shape.
+            content = data.get('message', '')
         if not isinstance(content, str) or not content.strip():
             return
 
