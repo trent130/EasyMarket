@@ -12,8 +12,10 @@ from django.contrib.auth import authenticate
 CustomUser = get_user_model()
 
 MAX_AVATAR_SIZE = 5 * 1024 * 1024  # 5 MB
+MAX_AVATAR_PIXELS = 25_000_000  # decompression-bomb guard before full decode
 ALLOWED_AVATAR_FORMATS = {'JPEG', 'PNG', 'WEBP', 'GIF'}
 AVATAR_MAX_DIMENSION = 1024
+DEFAULT_AVATAR_NAME = 'avatars/default.jpg'
 _AVATAR_EXTENSIONS = {'JPEG': '.jpg', 'PNG': '.png', 'WEBP': '.webp', 'GIF': '.gif'}
 
 
@@ -54,6 +56,10 @@ def process_avatar_upload(upload):
 
     try:
         image = Image.open(upload)
+        if image.width * image.height > MAX_AVATAR_PIXELS:
+            raise serializers.ValidationError(
+                {'avatar': ['Avatar dimensions are too large.']}
+            )
         image.load()
     except (UnidentifiedImageError, OSError):
         raise serializers.ValidationError({'avatar': ['Upload a valid image file.']})
@@ -70,6 +76,16 @@ def process_avatar_upload(upload):
     buffer = io.BytesIO()
     image.save(buffer, format='JPEG', quality=85)
     return ContentFile(buffer.getvalue(), name=f"{uuid.uuid4().hex}.jpg")
+
+
+def save_avatar(profile, upload):
+    """Store a re-encoded avatar and delete the file it replaces."""
+    old_name = profile.avatar.name if profile.avatar else None
+    avatar = process_avatar_upload(upload)
+    profile.avatar.save(avatar.name, avatar, save=True)
+    if old_name and old_name != DEFAULT_AVATAR_NAME and old_name != profile.avatar.name:
+        profile.avatar.storage.delete(old_name)
+    return profile
 
 
 class CustomUserSerializer(serializers.ModelSerializer):
@@ -324,9 +340,9 @@ class UserProfileSerializer(serializers.ModelSerializer):
         }
 
     def update(self, instance, validated_data):
-        avatar = validated_data.get('avatar')
+        avatar = validated_data.pop('avatar', None)
         if avatar:
-            validated_data['avatar'] = process_avatar_upload(avatar)
+            save_avatar(instance, avatar)
         return super().update(instance, validated_data)
 
 
