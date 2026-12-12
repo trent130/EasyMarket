@@ -1,3 +1,17 @@
+"""WebSocket consumers for the marketplace.
+
+Wire contract (server -> client):
+    {"type": "PRODUCT_UPDATE", "payload": {"products": [...]}}
+    {"type": "CHAT_MESSAGE", "payload": {...}}
+    {"type": "HEARTBEAT_ACK"}
+
+Client -> server:
+    {"type": "HEARTBEAT"}
+    {"type": "BATCH", "payload": [...]}
+    {"type": "CHAT_MESSAGE", "payload": {"message": "..."}}
+    Legacy chat clients may still send {"message": "..."}.
+"""
+
 import json
 
 from channels.db import database_sync_to_async
@@ -22,7 +36,13 @@ class BaseConsumer(AsyncWebsocketConsumer):
         # Clean up logic here
         pass
 
-    async def receive(self, text_data):
+    async def receive(self, text_data=None, bytes_data=None):
+        if bytes_data is not None:
+            await self.send_json({
+                'type': 'ERROR',
+                'payload': {'detail': 'Binary frames are not supported'},
+            })
+            return
         try:
             data = json.loads(text_data)
         except (json.JSONDecodeError, TypeError):
@@ -153,7 +173,13 @@ class ChatConsumer(BaseConsumer):
         else:
             # Backwards compatibility with the legacy {"message": ...} shape.
             content = data.get('message', '')
-        if not isinstance(content, str) or not content.strip():
+        if not isinstance(content, str):
+            await self.send_json({
+                'type': 'ERROR',
+                'payload': {'detail': 'Message content must be a string'},
+            })
+            return
+        if not content.strip():
             return
 
         message = await self.save_message(content.strip())
