@@ -15,6 +15,8 @@ from marketplace.routing import websocket_urlpatterns
 from products.models import Product
 from students.authentication import JWTAuthMiddleware
 from tests.factories import (
+    CartFactory,
+    CartItemFactory,
     CategoryFactory,
     CustomUserFactory,
     ProductFactory,
@@ -635,3 +637,21 @@ class TestSearchNonFinitePrices:
             '/api/marketplace/search/', {'max_price': value}, **_auth(user)
         )
         assert resp.status_code == 400
+
+
+class TestRecommendationsVisibility:
+    def test_recommendations_hide_inactive_and_draft(self, client):
+        user = CustomUserFactory()
+        category = CategoryFactory()
+        purchased = ProductFactory(category=category)
+        CartItemFactory(cart=CartFactory(user=user), product=purchased)
+        ProductFactory(category=category, title='Visible recommendation')
+        ProductFactory(category=category, title='Draft recommendation', is_draft=True)
+        ProductFactory(category=category, title='Inactive recommendation', is_active=False)
+
+        resp = client.get('/api/marketplace/recommendations/', **_auth(user))
+        assert resp.status_code == 200
+        titles = [p['title'] for p in resp.json()]
+        assert 'Visible recommendation' in titles
+        assert 'Draft recommendation' not in titles
+        assert 'Inactive recommendation' not in titles

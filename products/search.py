@@ -13,7 +13,7 @@ class ProductSearch:
     def get_base_queryset(self):
         return Product.objects.select_related(
             'category', 'student', 'student__user'
-        ).prefetch_related('reviews').filter(is_active=True)
+        ).prefetch_related('reviews').visible()
 
     def apply_search(self, queryset):
         if not self.query:

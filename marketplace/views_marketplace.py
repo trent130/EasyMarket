@@ -799,7 +799,7 @@ def get_recommendations(request):
     )
 
     # Get recommended products
-    recommended = Product.objects.filter(
+    recommended = Product.objects.visible().filter(
         category__in=user_categories
     ).exclude(
         cartitem__cart__user=request.user
