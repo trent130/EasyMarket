@@ -36,8 +36,11 @@ class IsOwnerOrAdmin(permissions.BasePermission):
         # Check if object has user or student field
         if hasattr(obj, 'user'):
             return obj.user == request.user
-        if hasattr(obj, 'student') and hasattr(request.user, 'student'):
-            return obj.student == request.user.student
+        if hasattr(obj, 'student'):
+            # The reverse accessor is student_profile, not student.
+            student = getattr(request.user, 'student_profile', None)
+            if student is not None:
+                return obj.student_id == student.id
         return False
 
 
