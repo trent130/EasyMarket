@@ -1333,3 +1333,188 @@ class TestPaymentAPI:
         attempt = Transaction.objects.get(order=order)
         assert attempt.status == 'failed'
         assert attempt.checkout_request_id is None
+
+
+class TestStrandedPayments:
+    """A charge the provider took for an order that can no longer be paid."""
+
+    @staticmethod
+    def _success_payload(checkout_request_id, amount, receipt):
+        return {'Body': {'stkCallback': {
+            'CheckoutRequestID': checkout_request_id,
+            'ResultCode': '0',
+            'CallbackMetadata': {'Item': [
+                {'Name': 'Amount', 'Value': amount},
+                {'Name': 'MpesaReceiptNumber', 'Value': receipt},
+            ]},
+        }}}
+
+    @staticmethod
+    def _reversal_payload(conversation_id, receipt):
+        return {'Result': {
+            'ConversationID': conversation_id,
+            'TransactionID': receipt,
+            'ResultCode': 0,
+        }}
+
+    def test_late_success_after_cancel_is_refundable(self, client, auth_client):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA', status='pending')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='R1-LATE',
+            status='failed',
+        )
+        canceled = auth_client(user).post(
+            f'/api/orders/orders/{order.id}/cancel/',
+            {'reason': 'Changed my mind'},
+            content_type='application/json',
+        )
+        assert canceled.status_code == 200
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            response = client.post(
+                '/api/payment/mpesa-callback/',
+                self._success_payload('R1-LATE', transaction.amount, 'R-LATE'),
+                content_type='application/json',
+            )
+        assert response.status_code == 200
+        transaction.refresh_from_db()
+        order.refresh_from_db()
+        assert transaction.mpesa_receipt == 'R-LATE'
+        assert transaction.refund_required is True
+        assert PaymentAuditLog.objects.filter(
+            transaction=transaction, action='refund_required'
+        ).exists()
+        assert order.status == 'canceled'
+        assert order.payment_status is False
+
+        admin = CustomUserFactory(is_staff=True)
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.process_refund.return_value = {
+                'success': True,
+                'conversation_id': 'CONV-R1',
+            }
+            refund = auth_client(admin).post(
+                f'/api/payment/transactions/{transaction.transaction_id}/refund/',
+                {'reason': 'Late payment after cancellation'},
+                content_type='application/json',
+            )
+        assert refund.status_code == 202
+        assert mpesa_client.return_value.process_refund.call_args.kwargs[
+            'transaction_id'
+        ] == 'R-LATE'
+
+        callback = client.post(
+            '/api/payment/webhooks/mpesa/reversal/',
+            self._reversal_payload('CONV-R1', 'R-LATE'),
+            content_type='application/json',
+        )
+        assert callback.status_code == 200
+        transaction.refresh_from_db()
+        order.refresh_from_db()
+        assert transaction.status == 'refunded'
+        # The order was already closed and unpaid: reversing the late charge
+        # must not mark it as paid or refunded.
+        assert order.status == 'canceled'
+        assert order.payment_status is False
+
+    def test_late_success_after_order_delete_is_refundable(self, client, auth_client):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='R1-DELETED',
+            status='failed',
+        )
+        order.delete()
+        transaction.refresh_from_db()
+        assert transaction.order_id is None
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            response = client.post(
+                '/api/payment/mpesa-callback/',
+                self._success_payload('R1-DELETED', transaction.amount, 'R-DEL'),
+                content_type='application/json',
+            )
+        assert response.status_code == 200
+        transaction.refresh_from_db()
+        assert transaction.mpesa_receipt == 'R-DEL'
+        assert transaction.refund_required is True
+
+        admin = CustomUserFactory(is_staff=True)
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.process_refund.return_value = {
+                'success': True,
+                'conversation_id': 'CONV-DEL',
+            }
+            refund = auth_client(admin).post(
+                f'/api/payment/transactions/{transaction.transaction_id}/refund/',
+                {'reason': 'Payment for a deleted order'},
+                content_type='application/json',
+            )
+        assert refund.status_code == 202
+
+    def test_duplicate_payment_is_marked_refundable(self, client, auth_client):
+        user = CustomUserFactory()
+        order = OrderFactory(
+            user=user, payment_method='MPESA', payment_status=True
+        )
+        TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            status='completed',
+            mpesa_receipt='R-FIRST',
+        )
+        duplicate = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='R5-DUP',
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            response = client.post(
+                '/api/payment/mpesa-callback/',
+                self._success_payload('R5-DUP', duplicate.amount, 'R-DUP'),
+                content_type='application/json',
+            )
+        assert response.status_code == 200
+        duplicate.refresh_from_db()
+        order.refresh_from_db()
+        assert duplicate.status == 'failed'
+        assert duplicate.refund_required is True
+        assert duplicate.mpesa_receipt == 'R-DUP'
+
+        admin = CustomUserFactory(is_staff=True)
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.process_refund.return_value = {
+                'success': True,
+                'conversation_id': 'CONV-DUP',
+            }
+            refund = auth_client(admin).post(
+                f'/api/payment/transactions/{duplicate.transaction_id}/refund/',
+                {'reason': 'Duplicate charge'},
+                content_type='application/json',
+            )
+        assert refund.status_code == 202
+
+        client.post(
+            '/api/payment/webhooks/mpesa/reversal/',
+            self._reversal_payload('CONV-DUP', 'R-DUP'),
+            content_type='application/json',
+        )
+        duplicate.refresh_from_db()
+        order.refresh_from_db()
+        assert duplicate.status == 'refunded'
+        # The first charge still pays the order.
+        assert order.payment_status is True
+        assert order.status == 'pending'
