@@ -1,16 +1,19 @@
 import logging
+import uuid
 from decimal import Decimal, InvalidOperation
 
 from django.db.models import Avg, Count, Prefetch, Q
 from django.shortcuts import get_object_or_404
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action, api_view
+from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from products.models import Category, Product
 from products.serializers import ProductSerializer
+from users.pagination import CamelCasePagination
 
 from .models import Cart, CartItem, Review, WishList
 from .serializers_marketplace import (
@@ -681,25 +684,73 @@ class IsReviewAuthorOrReadOnly(permissions.BasePermission):
 class ReviewViewSet(viewsets.ModelViewSet):
     serializer_class = ReviewSerializer
     permission_classes = [IsAuthenticated, IsReviewAuthorOrReadOnly]
+    pagination_class = CamelCasePagination
+
+    @staticmethod
+    def _int_param(params, name):
+        value = params.get(name)
+        if value in (None, ''):
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            raise ValidationError({name: 'Must be an integer.'})
+
+    @staticmethod
+    def _uuid_param(params, name):
+        value = params.get(name)
+        if value in (None, ''):
+            return None
+        try:
+            return uuid.UUID(str(value))
+        except (TypeError, ValueError):
+            raise ValidationError({name: 'Must be a UUID.'})
 
     def get_permissions(self):
         # The per-product review feed is public; everything else, and every
         # mutation, stays behind authentication.
-        if self.action == 'list' and self.kwargs.get('product_id') is not None:
+        if self.action == 'list' and (
+            self.kwargs.get('product_id') is not None
+            or self.request.query_params.get('productId')
+        ):
             return [permissions.AllowAny()]
         return [permission() for permission in self.permission_classes]
 
     def get_queryset(self):
+        params = self.request.query_params
         product_id = self.kwargs.get('product_id')
+        if product_id is None:
+            product_id = self._int_param(params, 'productId')
+        else:
+            product_id = int(product_id)
+
         if self.action == 'list' and product_id is not None:
-            return Review.objects.filter(
+            queryset = Review.objects.filter(
                 product_id=product_id,
                 product__is_active=True,
-            ).select_related('reviewer').order_by('-timestamp')
-        return Review.objects.filter(
-            Q(reviewer=self.request.user) |
-            Q(product__student__user=self.request.user)
-        )
+            ).select_related('reviewer')
+        else:
+            queryset = Review.objects.filter(
+                Q(reviewer=self.request.user) |
+                Q(product__student__user=self.request.user)
+            )
+
+        if self.action != 'list':
+            return queryset
+
+        user_id = self._uuid_param(params, 'userId')
+        if user_id is not None:
+            queryset = queryset.filter(reviewer_id=user_id)
+
+        min_rating = self._int_param(params, 'minRating')
+        if min_rating is not None:
+            queryset = queryset.filter(rating__gte=min_rating)
+
+        max_rating = self._int_param(params, 'maxRating')
+        if max_rating is not None:
+            queryset = queryset.filter(rating__lte=max_rating)
+
+        return queryset.order_by('-timestamp')
 
     def perform_create(self, serializer):
         serializer.save(reviewer=self.request.user)
