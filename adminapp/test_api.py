@@ -777,6 +777,17 @@ class TestAnalyticsAPI:
         # It is not a multiple of AOV (30), as the old fabricated value was.
         assert metrics['customer_lifetime_value'] != metrics['average_order_value'] * 3
 
+    def test_analytics_dashboard_does_not_fabricate_profit(self, admin_client):
+        order = OrderFactory(payment_status=True, total_amount=100)
+        OrderItemFactory(order=order, product=ProductFactory())
+
+        body = admin_client.get(f'{ADMIN}/analytics/dashboard/').json()
+
+        assert body['sales_data']
+        # No cost data is recorded, so profit is unknown (null), not a
+        # revenue-times-margin invention.
+        assert all(entry['profit'] is None for entry in body['sales_data'])
+
     def test_analytics_dashboard_empty_metrics_are_honest(self, admin_client):
         metrics = admin_client.get(f'{ADMIN}/analytics/dashboard/').json()['metrics']
 
