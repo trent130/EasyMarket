@@ -1,38 +1,41 @@
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import psutil
+from django.contrib.admin.models import LogEntry
+from django.contrib.auth import get_user_model
 from django.contrib.auth.decorators import user_passes_test
 from django.contrib.auth.mixins import LoginRequiredMixin, UserPassesTestMixin
 from django.contrib.auth.models import Group, Permission
-from django.contrib.admin.models import LogEntry
-from django.shortcuts import get_object_or_404, render, redirect
-from django.views.generic import ListView, DetailView, DeleteView
-from django.urls import reverse_lazy
-from django.contrib.auth import get_user_model
-from django.db.models import Count, Sum, Avg, Q
-from django.utils import timezone
-from datetime import timedelta, datetime
 from django.core.paginator import Paginator
-from django.http import FileResponse, Http404, JsonResponse
-from pathlib import Path
-import json
-import psutil
-import os
-
-from rest_framework import viewsets, status, permissions
-from rest_framework.decorators import action, api_view, permission_classes
-from rest_framework.response import Response
+from django.db.models import Count, Q, Sum
+from django.http import FileResponse, Http404
+from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse_lazy
+from django.utils import timezone
+from django.views.generic import DeleteView, DetailView, ListView
+from rest_framework import status
+from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAdminUser
+from rest_framework.response import Response
+
+from orders.models import Order, OrderItem
+from products.models import Product
 
 from .forms import UserRoleForm
-from .models import SystemSettings, AuditLog, Report, VerificationRequest
+from .models import AuditLog, Report, SystemSettings, VerificationRequest
 from .serializers import (
-    AdminDashboardSerializer, AdminUserSerializer, AdminProductSerializer,
-    AdminOrderSerializer, SystemSettingsSerializer, AuditLogSerializer,
-    ReportSerializer, VerificationRequestSerializer, AnalyticsSerializer,
-    SystemHealthSerializer
+    AdminDashboardSerializer,
+    AdminOrderSerializer,
+    AdminProductSerializer,
+    AdminUserSerializer,
+    AnalyticsSerializer,
+    AuditLogSerializer,
+    ReportSerializer,
+    SystemHealthSerializer,
+    SystemSettingsSerializer,
+    VerificationRequestSerializer,
 )
-from users.models import Student
-from products.models import Product
-from orders.models import Order, OrderItem
-from marketplace.models import Review
 
 CustomUser = get_user_model()
 
@@ -135,7 +138,6 @@ def dashboard_data(request):
     try:
         # Calculate date ranges
         today = timezone.now().date()
-        last_30_days = today - timedelta(days=30)
         last_7_days = today - timedelta(days=7)
 
         # Basic statistics
@@ -766,7 +768,6 @@ def analytics_data(request):
         metric = request.GET.get('metric', 'users')
         period = request.GET.get('period', 'month')
         start_date = request.GET.get('start_date')
-        end_date = request.GET.get('end_date')
 
         # Calculate date range
         today = timezone.now().date()
@@ -881,7 +882,7 @@ def system_health(request):
         try:
             CustomUser.objects.count()
             database_status = "healthy"
-        except:
+        except Exception:
             database_status = "error"
 
         # Cache status (simplified)
@@ -896,7 +897,7 @@ def system_health(request):
                 'free': disk_usage.free,
                 'percentage': (disk_usage.used / disk_usage.total) * 100
             }
-        except:
+        except Exception:
             storage_usage = {'error': 'Unable to get disk usage'}
 
         # Memory usage
@@ -908,7 +909,7 @@ def system_health(request):
                 'free': memory.available,
                 'percentage': memory.percent
             }
-        except:
+        except Exception:
             memory_usage = {'error': 'Unable to get memory usage'}
 
         # Active users (last 24 hours)
@@ -918,14 +919,14 @@ def system_health(request):
         # System load
         try:
             system_load = psutil.getloadavg()[0] if hasattr(psutil, 'getloadavg') else 0.0
-        except:
+        except Exception:
             system_load = 0.0
 
         # Uptime (simplified)
         try:
             uptime_seconds = psutil.boot_time()
             uptime = str(timezone.now() - timezone.datetime.fromtimestamp(uptime_seconds))
-        except:
+        except Exception:
             uptime = "Unknown"
 
         health_data = {

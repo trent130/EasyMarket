@@ -1,11 +1,11 @@
-from django.core.management.base import BaseCommand
 from django.contrib.auth import get_user_model
-from users.models import UserProfile, Student
-from products.models import Category, Product, Image
+from django.core.management.base import BaseCommand
+
 from marketplace.models import Cart, CartItem, WishList, WishListItem
 from orders.models import Order, OrderItem
-from staticpages.models import Address, ContactInfo, FooterLinks, Footer
-from django.utils import timezone
+from products.models import Category, Image, Product
+from staticpages.models import Address, ContactInfo, Footer, FooterLinks
+from users.models import Student, UserProfile
 
 CustomUser = get_user_model()
 
@@ -44,30 +44,30 @@ class Command(BaseCommand):
         )
         
         # Create profiles
-        admin_profile = UserProfile.objects.create(
+        UserProfile.objects.create(
             user=admin_user,
             avatar='avatars/default.jpg'
         )
         
-        student1_profile = UserProfile.objects.create(
+        UserProfile.objects.create(
             user=student1,
             avatar='avatars/default.jpg'
         )
         
-        student2_profile = UserProfile.objects.create(
+        UserProfile.objects.create(
             user=student2,
             avatar='avatars/default.jpg'
         )
         
         # Create student models
-        student1_model = Student.objects.create(
+        Student.objects.create(
             user=student1,
             first_name='John',
             last_name='Doe',
             email='student1@example.com'
         )
         
-        student2_model = Student.objects.create(
+        Student.objects.create(
             user=student2,
             first_name='Jane',
             last_name='Smith',
@@ -125,25 +125,25 @@ class Command(BaseCommand):
         )
         
         # Create images
-        image1 = Image.objects.create(
+        Image.objects.create(
             product=product1,
             image='products/textbook1.jpg',
             description='Front cover of CS textbook'
         )
         
-        image2 = Image.objects.create(
+        Image.objects.create(
             product=product2,
             image='products/macbook.jpg',
             description='MacBook Pro front view'
         )
         
-        image3 = Image.objects.create(
+        Image.objects.create(
             product=product3,
             image='products/lamp.jpg',
             description='Desk lamp'
         )
         
-        image4 = Image.objects.create(
+        Image.objects.create(
             product=product4,
             image='products/hoodie.jpg',
             description='University hoodie front view'
@@ -154,13 +154,13 @@ class Command(BaseCommand):
             user=student1
         )
         
-        cart_item1 = CartItem.objects.create(
+        CartItem.objects.create(
             cart=cart1,
             product=product3,
             quantity=1
         )
         
-        cart_item2 = CartItem.objects.create(
+        CartItem.objects.create(
             cart=cart1,
             product=product4,
             quantity=2
@@ -171,12 +171,12 @@ class Command(BaseCommand):
             user=student1
         )
         
-        wishlist_item1 = WishListItem.objects.create(
+        WishListItem.objects.create(
             wishlist=wishlist1,
             product=product1
         )
         
-        wishlist_item2 = WishListItem.objects.create(
+        WishListItem.objects.create(
             wishlist=wishlist1,
             product=product2
         )
@@ -188,14 +188,14 @@ class Command(BaseCommand):
             status='completed'
         )
         
-        order_item1 = OrderItem.objects.create(
+        OrderItem.objects.create(
             order=order1,
             product=product3,
             quantity=1,
             price=24.50
         )
         
-        order_item2 = OrderItem.objects.create(
+        OrderItem.objects.create(
             order=order1,
             product=product4,
             quantity=2,
@@ -222,7 +222,7 @@ class Command(BaseCommand):
             url='#'
         )
         
-        footer = Footer.objects.create(
+        Footer.objects.create(
             quickLinks=footer_links,
             contactInfo=contact_info
         )

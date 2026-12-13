@@ -3,7 +3,6 @@ import uuid
 from decimal import Decimal, InvalidOperation
 
 from django.conf import settings
-from users.permissions import TwoFactorVerified
 from django.db import transaction as db_transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -13,17 +12,18 @@ from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
 from rest_framework.response import Response
 
 from orders.models import Order, Refund
+from users.permissions import TwoFactorVerified
 
 from .models import PaymentAuditLog, Transaction
 from .mpesa import MpesaClient
 from .serializers import (
     MpesaPaymentSerializer,
-    # CardPaymentSerializer,
-    TransactionSerializer,
+    PaymentHistorySerializer,
+    PaymentReceiptSerializer,
     PaymentVerificationSerializer,
     RefundSerializer,
-    PaymentReceiptSerializer,
-    PaymentHistorySerializer
+    # CardPaymentSerializer,
+    TransactionSerializer,
 )
 
 logger = logging.getLogger(__name__)
