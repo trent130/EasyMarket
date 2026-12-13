@@ -4,6 +4,7 @@ import pytest
 from django.db import IntegrityError
 
 from marketplace.models import WishList
+from marketplace.serializers_marketplace import WishListItemSerializer
 from tests.factories import (
     CartFactory,
     CartItemFactory,
@@ -232,6 +233,11 @@ class TestCartAPI:
 
 
 class TestWishListAPI:
+    def test_wishlist_item_exposes_seller_user_id(self):
+        product = ProductFactory()
+        data = WishListItemSerializer(product).data
+        assert data['seller_user_id'] == str(product.student.user_id)
+
     def test_wishlist_list_creates_on_first_access(self, client):
         user = CustomUserFactory()
         from rest_framework_simplejwt.tokens import AccessToken
