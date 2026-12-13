@@ -107,6 +107,8 @@ docker run --env-file .env -p 8000:8000 easymarket
 
 With `DEBUG=False` the settings refuse to start unless the production configuration is complete: `SECRET_KEY`, `ALLOWED_HOSTS`, `FRONTEND_URL`, `CORS_ALLOWED_ORIGINS`, `DB_NAME` (PostgreSQL) and `REDIS_HOST` must be set. `ALLOW_SQLITE=1` / `ALLOW_IN_MEMORY_CHANNEL_LAYER=1` are explicit opt-ins for the local-dev fallbacks and should not be used in production. Set `TRUSTED_PROXY_COUNT` when running behind a reverse proxy so `X-Forwarded-Proto` is trusted.
 
+The container exposes an unauthenticated `GET /healthz` endpoint that checks the database and the cache; the image declares a `HEALTHCHECK` against it, so `docker ps` shows the container as `healthy` once both dependencies answer.
+
 ## Media storage and backups
 
 Uploads live under `MEDIA_ROOT` (default `./media`, overridable with the

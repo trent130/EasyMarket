@@ -7,6 +7,8 @@ from django.http import Http404
 from django.urls import include, path, re_path
 from django.views.static import serve
 
+from .views import healthz
+
 # Only the public part of MEDIA_ROOT is ever served, and only in DEBUG.
 _media_url_prefix = re.escape(settings.MEDIA_URL.lstrip('/'))
 _private_media_prefix = settings.MEDIA_PRIVATE_PREFIX.strip('/')
@@ -29,6 +31,7 @@ def serve_media(request, path):
 
 
 urlpatterns = [
+    re_path(r'^healthz/?$', healthz),
     re_path(
         rf'^{_media_url_prefix}(?!{re.escape(_private_media_prefix)}/)(?P<path>.*)$',
         serve_media,
