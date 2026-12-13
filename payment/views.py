@@ -75,12 +75,22 @@ def _mark_payment_completed(
                 locked_order.id,
                 locked_order.status,
             )
+            if reconcile:
+                # The money was really taken: keep the evidence and make the
+                # charge refundable even though the order stays closed.
+                _record_refund_required(
+                    locked_transaction,
+                    locked_order,
+                    mpesa_receipt,
+                    f'late payment for {locked_order.status} order',
+                )
             return False
         if locked_order.payment_status:
             # A second attempt was paid for an already-paid order. Never
             # complete it silently: keep it as evidence for a refund.
             locked_transaction.status = 'failed'
-            duplicate_fields = ['status', 'updated_at']
+            locked_transaction.refund_required = True
+            duplicate_fields = ['status', 'refund_required', 'updated_at']
             if mpesa_receipt and not locked_transaction.mpesa_receipt:
                 locked_transaction.mpesa_receipt = mpesa_receipt
                 duplicate_fields.append('mpesa_receipt')
@@ -199,6 +209,38 @@ def _fail_pending_transaction(transaction):
         locked.status = 'failed'
         locked.save(update_fields=['status', 'updated_at'])
         return True
+
+
+def _record_refund_required(transaction, order, mpesa_receipt, reason):
+    """Persist a charge that can no longer be applied to its order.
+
+    The provider confirmed that the money was taken, but the order is closed
+    or gone. Store the receipt (when known) and flag the transaction so the
+    refund endpoint can reverse the charge without marking the order paid.
+    """
+    with db_transaction.atomic():
+        locked = Transaction.objects.select_for_update().get(pk=transaction.pk)
+        if locked.refund_required:
+            return False
+        update_fields = ['refund_required', 'updated_at']
+        locked.refund_required = True
+        if mpesa_receipt and not locked.mpesa_receipt:
+            locked.mpesa_receipt = mpesa_receipt
+            update_fields.append('mpesa_receipt')
+        locked.save(update_fields=update_fields)
+        PaymentAuditLog.objects.create(
+            transaction=locked,
+            order=order,
+            action='refund_required',
+            details={
+                'reason': reason,
+                'mpesa_receipt': mpesa_receipt or '',
+            },
+        )
+    logger.error(
+        'Payment %s requires a refund (%s)', transaction.transaction_id, reason
+    )
+    return True
 
 
 def _query_provider_status(transaction):
@@ -456,7 +498,10 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
                 .order_by('-created_at')
                 .first()
             )
-        if refund_request is None:
+        # A charge flagged refund_required (late payment after cancel/delete,
+        # duplicate payment) is already proven to be owed back; it does not
+        # need a customer-initiated Refund request first.
+        if refund_request is None and not transaction.refund_required:
             return Response({
                 'error': 'No approved refund request exists for this order'
             }, status=status.HTTP_400_BAD_REQUEST)
@@ -483,7 +528,7 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
                 }, status=status.HTTP_409_CONFLICT)
             if locked.status == 'refunded':
                 return Response({'message': 'Refund already processed'})
-            if locked.status != 'completed':
+            if locked.status != 'completed' and not locked.refund_required:
                 return Response({
                     'error': 'Only completed transactions can be refunded'
                 }, status=status.HTTP_400_BAD_REQUEST)
@@ -498,7 +543,9 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
                 details={
                     'amount': str(amount),
                     'reason': reason,
-                    'refund_request': refund_request.id,
+                    'refund_request': (
+                        refund_request.id if refund_request else None
+                    ),
                 },
             )
 
@@ -648,14 +695,21 @@ def mpesa_callback(request):
         ):
             provider_status = _query_provider_status(transaction)
             if provider_status == 'completed':
+                receipt = _callback_receipt(callback_data)
                 order = _order_for_transaction(transaction)
                 if order is not None:
                     _mark_payment_completed(
                         transaction,
                         order,
                         transaction.user,
-                        mpesa_receipt=_callback_receipt(callback_data),
+                        mpesa_receipt=receipt,
                         reconcile=True,
+                    )
+                else:
+                    # The order was deleted after the attempt failed: the
+                    # charge is real, so keep it refundable.
+                    _record_refund_required(
+                        transaction, None, receipt, 'order_missing'
                     )
         return Response(status=status.HTTP_200_OK)
 
@@ -808,7 +862,10 @@ def mpesa_reversal_callback(request):
             if is_full_refund:
                 locked.status = 'refunded'
                 locked.save(update_fields=['status', 'updated_at'])
-                if order is not None:
+                # A refund_required charge never paid its order (duplicate or
+                # late payment after cancel/delete): reversing it must not
+                # change the order's state.
+                if order is not None and not locked.refund_required:
                     locked_order = Order.objects.select_for_update().get(pk=order.pk)
                     locked_order.status = 'refunded'
                     locked_order.payment_status = False
@@ -828,7 +885,7 @@ def mpesa_reversal_callback(request):
                 )
             else:
                 # Partial refund: the payment is still (partly) valid.
-                locked.status = 'completed'
+                locked.status = 'failed' if locked.refund_required else 'completed'
                 locked.save(update_fields=['status', 'updated_at'])
                 PaymentAuditLog.objects.create(
                     transaction=locked,
@@ -842,7 +899,7 @@ def mpesa_reversal_callback(request):
                 )
         else:
             # Reversal rejected: the payment remains valid.
-            locked.status = 'completed'
+            locked.status = 'failed' if locked.refund_required else 'completed'
             locked.save(update_fields=['status', 'updated_at'])
             PaymentAuditLog.objects.create(
                 transaction=locked,
