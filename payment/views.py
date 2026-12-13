@@ -328,6 +328,23 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
         # provider identifiers on the same row. The HTTP call stays outside
         # the atomic block so no database lock is held during network I/O.
         with db_transaction.atomic():
+            # Re-read under the row lock: a cancel between the lookup above
+            # and this create would otherwise let the STK push run for a
+            # canceled order (its callback would then be refused).
+            order = (
+                Order.objects.select_for_update()
+                .filter(
+                    id=order_id,
+                    user=request.user,
+                    payment_status=False,
+                )
+                .exclude(status__in=CLOSED_ORDER_STATUSES)
+                .first()
+            )
+            if order is None:
+                return Response({
+                    'error': 'Order is no longer payable'
+                }, status=status.HTTP_400_BAD_REQUEST)
             payment = Transaction.objects.create(
                 user=request.user,
                 order=order,
