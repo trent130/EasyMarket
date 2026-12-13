@@ -280,6 +280,10 @@ if not DEBUG:
     SECURE_HSTS_PRELOAD = True
     SESSION_COOKIE_SAMESITE = 'Strict'
 
+# The container healthcheck talks plain HTTP on the internal network, so
+# /healthz must not be redirected to HTTPS.
+SECURE_REDIRECT_EXEMPT = [r'^healthz/?$']
+
 ASGI_APPLICATION = 'students.asgi.application'
 
 MIDDLEWARE = [
@@ -297,12 +301,17 @@ MIDDLEWARE = [
 if DEBUG:
     MIDDLEWARE.append('livereload.middleware.LiveReloadScript')
 
-STATICFILES_DIRS = [BASE_DIR / "static"]
 STATIC_URL = "/static/"
 STATIC_ROOT = BASE_DIR / 'staticfiles'
 
-MEDIA_URL = '/media/'
-MEDIA_ROOT = BASE_DIR / "media"
+# Under daphne (used in development via watcher.py) nothing else serves
+# static files, so in DEBUG let WhiteNoise use the staticfiles finders.
+WHITENOISE_USE_FINDERS = DEBUG
+
+# Media locations are deployment configuration: MEDIA_ROOT points at a
+# mounted volume (or any persistent path) so uploads survive redeploys.
+MEDIA_URL = os.getenv('MEDIA_URL') or '/media/'
+MEDIA_ROOT = Path(os.getenv('MEDIA_ROOT') or BASE_DIR / 'media')
 
 # Media layout:
 # - MEDIA_ROOT holds public uploads (product images, avatars, ...).
@@ -321,18 +330,29 @@ MEDIA_ROOT = BASE_DIR / "media"
 #   updates their rows. It is idempotent and safe to re-run on deploy.
 MEDIA_PRIVATE_PREFIX = 'private'
 
-STATICFILES_STORAGE = (
-    'django.contrib.staticfiles.storage.StaticFilesStorage'
-    if DEBUG
-    else 'whitenoise.storage.CompressedManifestStaticFilesStorage'
-)
+# Django 6 removed the STATICFILES_STORAGE setting in favour of STORAGES.
+# Production serves compressed, manifest-hashed static files through
+# WhiteNoise; DEBUG keeps plain storage so local development does not need a
+# collectstatic run.
+STORAGES = {
+    'default': {
+        'BACKEND': 'django.core.files.storage.FileSystemStorage',
+    },
+    'staticfiles': {
+        'BACKEND': (
+            'django.contrib.staticfiles.storage.StaticFilesStorage'
+            if DEBUG
+            else 'whitenoise.storage.CompressedManifestStaticFilesStorage'
+        ),
+    },
+}
 
 ROOT_URLCONF = 'students.urls'
 
 TEMPLATES = [
     {
         'BACKEND': 'django.template.backends.django.DjangoTemplates',
-        'DIRS': [BASE_DIR / 'templates'],
+        'DIRS': [],
         'APP_DIRS': True,
         'OPTIONS': {
             'context_processors': [
@@ -388,6 +408,18 @@ else:
 DEFAULT_FROM_EMAIL = os.getenv(
     'DEFAULT_FROM_EMAIL', EMAIL_HOST_USER or 'no-reply@easymarket.local'
 )
+
+# Public site settings exposed by GET /api/settings/ and used for contact
+# notifications. They are plain settings (not the adminapp.SystemSettings row)
+# so a missing database row can never break the public endpoint.
+SITE_NAME = os.getenv('SITE_NAME', 'EasyMarket')
+SITE_DESCRIPTION = os.getenv(
+    'SITE_DESCRIPTION', 'Student marketplace for buying and selling'
+)
+CONTACT_EMAIL = os.getenv('CONTACT_EMAIL') or DEFAULT_FROM_EMAIL
+CONTACT_PHONE = os.getenv('CONTACT_PHONE', '')
+SOCIAL_LINKS = {}
+MAINTENANCE_MODE = _env_flag('MAINTENANCE_MODE')
 
 AUTH_PASSWORD_VALIDATORS = [
     {
