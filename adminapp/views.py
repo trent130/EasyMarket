@@ -244,9 +244,9 @@ def dashboard_data(request):
 def admin_users_list(request):
     """List users (GET) or create one (POST).
 
-    POST body: ``{username, email, password, first_name?, last_name?,
-    user_type?}``. ``user_type`` is limited to customer/student/admin and
-    defaults to student. Responds 201 with the compact user payload.
+    POST body: ``{username, email, password, user_type, first_name?,
+    last_name?}``. ``user_type`` is required and limited to
+    customer/student/admin. Responds 201 with the compact user payload.
     """
     if request.method == 'POST':
         serializer = AdminUserCreateSerializer(data=request.data)
