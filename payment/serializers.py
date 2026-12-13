@@ -132,6 +132,8 @@ class PaymentReceiptSerializer(serializers.ModelSerializer):
         ]
 
     def get_customer_name(self, obj):
+        if obj.user is None:
+            return 'Deleted customer'
         full_name = obj.user.full_name
         return full_name if full_name else obj.user.email
 
