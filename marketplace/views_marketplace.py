@@ -1,7 +1,8 @@
 import logging
 from decimal import Decimal, InvalidOperation
 
-from django.db.models import Avg, Count, Prefetch, Q
+from django.db import transaction as db_transaction
+from django.db.models import Avg, Count, F, Prefetch, Q
 from django.shortcuts import get_object_or_404
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action, api_view
@@ -190,9 +191,6 @@ class CartViewSet(viewsets.ModelViewSet):
     def add(self, request):
         """Add item to user's cart - updates quantity if item already exists"""
         try:
-            # Get or create user's cart
-            cart, created = Cart.objects.get_or_create(user=request.user)
-
             product_id = request.data.get('product_id')
             quantity = request.data.get('quantity', 1)
 
@@ -216,42 +214,56 @@ class CartViewSet(viewsets.ModelViewSet):
                     status=status.HTTP_400_BAD_REQUEST
                 )
 
-            # Get the product
-            try:
-                product = Product.objects.get(id=product_id, is_active=True)
-            except Product.DoesNotExist:
-                return Response(
-                    {'error': 'Product not found'},
-                    status=status.HTTP_404_NOT_FOUND
-                )
+            with db_transaction.atomic():
+                # Get or create user's cart
+                cart, created = Cart.objects.get_or_create(user=request.user)
 
-            # Check if item already exists in cart
-            existing_item = cart.cartitem_set.filter(product=product).first()
-
-            if existing_item:
-                # Update existing item quantity
-                new_quantity = existing_item.quantity + quantity
-
-                # Check stock availability
-                if new_quantity > _available_stock(product):
-                    return _insufficient_stock_response(
-                        product, existing_item.quantity, quantity
+                # Lock the product so concurrent adds for it serialise: the
+                # get-or-create below is then race-free, and the unique
+                # constraint on (cart, product) is the final backstop.
+                try:
+                    product = Product.objects.select_for_update().get(
+                        id=product_id, is_active=True
+                    )
+                except Product.DoesNotExist:
+                    return Response(
+                        {'error': 'Product not found'},
+                        status=status.HTTP_404_NOT_FOUND
                     )
 
-                existing_item.quantity = new_quantity
-                existing_item.save()
-                serializer = CartItemSerializer(existing_item)
+                existing_item = (
+                    CartItem.objects.select_for_update()
+                    .filter(cart=cart, product=product)
+                    .first()
+                )
 
-                logger.info(f"Updated cart item quantity for user {request.user.username}: Product {product.id}, New quantity: {new_quantity}")
+                if existing_item:
+                    previous_quantity = existing_item.quantity
+                    new_quantity = previous_quantity + quantity
 
-                return Response({
-                    'message': 'Item quantity updated successfully',
-                    'item': serializer.data,
-                    'action': 'updated',
-                    'previous_quantity': existing_item.quantity - quantity,
-                    'new_quantity': new_quantity
-                })
-            else:
+                    # Check stock availability
+                    if new_quantity > _available_stock(product):
+                        return _insufficient_stock_response(
+                            product, previous_quantity, quantity
+                        )
+
+                    # Atomic increment: no read-modify-write on the quantity.
+                    CartItem.objects.filter(pk=existing_item.pk).update(
+                        quantity=F('quantity') + quantity
+                    )
+                    existing_item.refresh_from_db()
+                    serializer = CartItemSerializer(existing_item)
+
+                    logger.info(f"Updated cart item quantity for user {request.user.username}: Product {product.id}, New quantity: {new_quantity}")
+
+                    return Response({
+                        'message': 'Item quantity updated successfully',
+                        'item': serializer.data,
+                        'action': 'updated',
+                        'previous_quantity': previous_quantity,
+                        'new_quantity': existing_item.quantity
+                    })
+
                 # Create new cart item
                 # Check stock availability
                 if quantity > _available_stock(product):
@@ -284,15 +296,6 @@ class CartViewSet(viewsets.ModelViewSet):
     def update_quantity(self, request):
         """Update the quantity of an item in the cart"""
         try:
-            # Get user's cart
-            try:
-                cart = Cart.objects.get(user=request.user)
-            except Cart.DoesNotExist:
-                return Response(
-                    {'error': 'Cart not found'},
-                    status=status.HTTP_404_NOT_FOUND
-                )
-
             product_id = request.data.get('product_id')
             new_quantity = request.data.get('quantity')
 
@@ -322,55 +325,71 @@ class CartViewSet(viewsets.ModelViewSet):
                     status=status.HTTP_400_BAD_REQUEST
                 )
 
-            # Get the product
-            try:
-                product = Product.objects.get(id=product_id, is_active=True)
-            except Product.DoesNotExist:
-                return Response(
-                    {'error': 'Product not found'},
-                    status=status.HTTP_404_NOT_FOUND
-                )
+            with db_transaction.atomic():
+                # Get user's cart
+                try:
+                    cart = Cart.objects.get(user=request.user)
+                except Cart.DoesNotExist:
+                    return Response(
+                        {'error': 'Cart not found'},
+                        status=status.HTTP_404_NOT_FOUND
+                    )
 
-            # Find the cart item
-            try:
-                cart_item = cart.cartitem_set.get(product=product)
-            except CartItem.DoesNotExist:
-                return Response(
-                    {'error': 'Item not found in cart'},
-                    status=status.HTTP_404_NOT_FOUND
-                )
+                # Lock product then cart line: the locked rows make the
+                # stock check and the quantity write one consistent step.
+                try:
+                    product = Product.objects.select_for_update().get(
+                        id=product_id, is_active=True
+                    )
+                except Product.DoesNotExist:
+                    return Response(
+                        {'error': 'Product not found'},
+                        status=status.HTTP_404_NOT_FOUND
+                    )
 
-            # If quantity is 0, remove the item
-            if new_quantity == 0:
-                cart_item.delete()
+                try:
+                    cart_item = CartItem.objects.select_for_update().get(
+                        cart=cart, product=product
+                    )
+                except CartItem.DoesNotExist:
+                    return Response(
+                        {'error': 'Item not found in cart'},
+                        status=status.HTTP_404_NOT_FOUND
+                    )
+
+                # If quantity is 0, remove the item
+                if new_quantity == 0:
+                    cart_item.delete()
+                    return Response({
+                        'message': 'Item removed from cart',
+                        'action': 'removed',
+                        'product_id': product_id
+                    })
+
+                # Check stock availability
+                if new_quantity > _available_stock(product):
+                    return _insufficient_stock_response(
+                        product, cart_item.quantity, new_quantity
+                    )
+
+                # Update quantity atomically from the locked value.
+                old_quantity = cart_item.quantity
+                CartItem.objects.filter(pk=cart_item.pk).update(
+                    quantity=F('quantity') + (new_quantity - old_quantity)
+                )
+                cart_item.refresh_from_db()
+
+                serializer = CartItemSerializer(cart_item)
+
+                logger.info(f"Updated cart item quantity for user {request.user.username}: Product {product.id}, Old: {old_quantity}, New: {new_quantity}")
+
                 return Response({
-                    'message': 'Item removed from cart',
-                    'action': 'removed',
-                    'product_id': product_id
+                    'message': 'Item quantity updated successfully',
+                    'item': serializer.data,
+                    'action': 'updated',
+                    'previous_quantity': old_quantity,
+                    'new_quantity': cart_item.quantity
                 })
-
-            # Check stock availability
-            if new_quantity > _available_stock(product):
-                return _insufficient_stock_response(
-                    product, cart_item.quantity, new_quantity
-                )
-
-            # Update quantity
-            old_quantity = cart_item.quantity
-            cart_item.quantity = new_quantity
-            cart_item.save()
-
-            serializer = CartItemSerializer(cart_item)
-
-            logger.info(f"Updated cart item quantity for user {request.user.username}: Product {product.id}, Old: {old_quantity}, New: {new_quantity}")
-
-            return Response({
-                'message': 'Item quantity updated successfully',
-                'item': serializer.data,
-                'action': 'updated',
-                'previous_quantity': old_quantity,
-                'new_quantity': new_quantity
-            })
 
         except Exception as e:
             logger.error(f"Error updating cart item quantity: {str(e)}")

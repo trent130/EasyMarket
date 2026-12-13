@@ -1,10 +1,10 @@
 from decimal import Decimal
 
 import pytest
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
 from django.urls import reverse
 
-from marketplace.models import WishList
+from marketplace.models import CartItem, WishList
 from marketplace.serializers_marketplace import WishListItemSerializer
 from tests.factories import (
     CartFactory,
@@ -296,6 +296,59 @@ class TestCartAPI:
         assert body['available_stock'] == 1
         assert body['current_quantity'] == 1
         assert body['requested_quantity'] == 2
+
+
+class TestCartIntegrity:
+    def _token(self, user):
+        from rest_framework_simplejwt.tokens import AccessToken
+        return f"Bearer {AccessToken.for_user(user)}"
+
+    def test_adding_same_product_twice_keeps_one_line(self, client):
+        user = CustomUserFactory()
+        product = ProductFactory(stock=5)
+        auth = self._token(user)
+
+        first = client.post(
+            "/api/marketplace/cart/add/",
+            {"product_id": product.id, "quantity": 2},
+            HTTP_AUTHORIZATION=auth,
+        )
+        second = client.post(
+            "/api/marketplace/cart/add/",
+            {"product_id": product.id, "quantity": 1},
+            HTTP_AUTHORIZATION=auth,
+        )
+
+        assert first.status_code == 201
+        assert second.status_code == 200
+        assert second.json()['action'] == 'updated'
+        items = CartItem.objects.filter(cart__user=user, product=product)
+        assert items.count() == 1
+        assert items.get().quantity == 3
+
+    def test_duplicate_cart_line_is_rejected_by_constraint(self):
+        cart = CartFactory()
+        product = ProductFactory()
+        CartItemFactory(cart=cart, product=product)
+
+        with pytest.raises(IntegrityError), transaction.atomic():
+            CartItemFactory(cart=cart, product=product)
+
+    def test_update_quantity_persists_new_value(self, client):
+        user = CustomUserFactory()
+        product = ProductFactory(stock=5)
+        cart = CartFactory(user=user)
+        item = CartItemFactory(cart=cart, product=product, quantity=1)
+
+        resp = client.post(
+            "/api/marketplace/cart/update-quantity/",
+            {"product_id": product.id, "quantity": 3},
+            HTTP_AUTHORIZATION=self._token(user),
+        )
+
+        assert resp.status_code == 200
+        item.refresh_from_db()
+        assert item.quantity == 3
 
 
 class TestWishListAPI:
