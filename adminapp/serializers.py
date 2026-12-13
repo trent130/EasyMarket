@@ -1,5 +1,7 @@
 
 from django.contrib.auth import get_user_model
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db.models import Sum
 from django.urls import reverse
 from rest_framework import serializers
@@ -11,6 +13,10 @@ from .models import AuditLog, Report, SystemSettings, VerificationRequest
 
 CustomUser = get_user_model()
 
+# Roles an administrator may assign through the user management API. The
+# public signup flow is separate and still refuses to mint admins.
+ADMIN_MANAGED_USER_TYPES = ('customer', 'student', 'admin')
+
 
 class AdminDashboardSerializer(serializers.Serializer):
     """Serializer for admin dashboard data"""
@@ -20,6 +26,8 @@ class AdminDashboardSerializer(serializers.Serializer):
     total_revenue = serializers.DecimalField(max_digits=12, decimal_places=2)
     pending_verifications = serializers.IntegerField()
     pending_reports = serializers.IntegerField()
+    pending_orders = serializers.IntegerField()
+    active_users = serializers.IntegerField()
     recent_users = serializers.ListField()
     recent_orders = serializers.ListField()
     revenue_chart = serializers.ListField()
@@ -63,6 +71,110 @@ class AdminUserSerializer(serializers.ModelSerializer):
         if obj.last_login:
             return obj.last_login.strftime('%Y-%m-%d %H:%M')
         return 'Never'
+
+
+class AdminUserSummarySerializer(serializers.ModelSerializer):
+    """Compact user payload returned by the admin user create/detail API."""
+
+    class Meta:
+        model = CustomUser
+        fields = [
+            'id', 'username', 'email', 'first_name', 'last_name',
+            'user_type', 'is_active', 'date_joined',
+        ]
+
+
+class AdminUserCreateSerializer(serializers.Serializer):
+    """Validate and create a user from the admin dashboard.
+
+    ``user_type`` is the role source of truth: an account created as an
+    admin also gets ``is_staff`` so it can actually use the admin API.
+    ``is_superuser`` is never granted here.
+    """
+
+    username = serializers.CharField(max_length=50)
+    email = serializers.EmailField(max_length=254)
+    password = serializers.CharField(write_only=True)
+    first_name = serializers.CharField(max_length=50, required=False, allow_blank=True, default='')
+    last_name = serializers.CharField(max_length=50, required=False, allow_blank=True, default='')
+    user_type = serializers.ChoiceField(
+        choices=ADMIN_MANAGED_USER_TYPES, required=False, default='student'
+    )
+
+    def validate_username(self, value):
+        if CustomUser.objects.filter(username__iexact=value).exists():
+            raise serializers.ValidationError('A user with this username already exists.')
+        return value
+
+    def validate_email(self, value):
+        if CustomUser.objects.filter(email__iexact=value).exists():
+            raise serializers.ValidationError('A user with this email already exists.')
+        return value
+
+    def validate(self, attrs):
+        candidate = CustomUser(
+            username=attrs['username'],
+            email=attrs['email'],
+            first_name=attrs.get('first_name', ''),
+            last_name=attrs.get('last_name', ''),
+        )
+        try:
+            validate_password(attrs['password'], user=candidate)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError({'password': list(exc.messages)})
+        return attrs
+
+    def create(self, validated_data):
+        if validated_data.get('user_type') == 'admin':
+            validated_data['is_staff'] = True
+        return CustomUser.objects.create_user(**validated_data)
+
+
+class AdminUserUpdateSerializer(serializers.Serializer):
+    """Fields an administrator may change on an existing account."""
+
+    user_type = serializers.ChoiceField(choices=ADMIN_MANAGED_USER_TYPES, required=False)
+    is_active = serializers.BooleanField(required=False)
+    first_name = serializers.CharField(max_length=50, required=False, allow_blank=True)
+    last_name = serializers.CharField(max_length=50, required=False, allow_blank=True)
+
+    def to_internal_value(self, data):
+        if not isinstance(data, dict):
+            raise serializers.ValidationError(
+                {'non_field_errors': ['Expected a JSON object.']}
+            )
+        unknown = sorted(set(data) - set(self.fields))
+        if unknown:
+            raise serializers.ValidationError(
+                {field: ['Unknown field.'] for field in unknown}
+            )
+        return super().to_internal_value(data)
+
+
+class AdminRecentOrderUserSerializer(serializers.ModelSerializer):
+    """Minimal user representation embedded in recent dashboard orders."""
+
+    class Meta:
+        model = CustomUser
+        fields = ['id', 'username', 'email']
+
+
+class AdminRecentOrderSerializer(serializers.ModelSerializer):
+    """Recent order for the dashboard, with the user expanded to an object."""
+
+    user = AdminRecentOrderUserSerializer(read_only=True)
+    items_count = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Order
+        fields = [
+            'id', 'reference', 'user', 'total_amount', 'status',
+            'payment_method', 'payment_status', 'created_at', 'updated_at',
+            'items_count',
+        ]
+
+    def get_items_count(self, obj):
+        return obj.items.count()
 
 
 class AdminProductSerializer(serializers.ModelSerializer):
