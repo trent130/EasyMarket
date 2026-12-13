@@ -242,7 +242,16 @@ class TestMpesaClient:
 
     @pytest.mark.parametrize(
         'result_code,expected',
-        [('0', 'completed'), ('1037', 'timeout'), ('1032', 'cancelled'), ('1', 'failed'), (None, 'failed')],
+        [
+            ('0', 'completed'),
+            ('1037', 'failed'),
+            ('1032', 'failed'),
+            ('1', 'failed'),
+            # A code we do not know, or no code at all, is not a failure:
+            # the payment may still have gone through.
+            (None, 'unknown'),
+            ('500.001.1001', 'unknown'),
+        ],
     )
     def test_check_payment_status_maps_result_codes(self, result_code, expected):
         client = self._client()
@@ -665,6 +674,34 @@ class TestPaymentAPI:
 
         with patch('payment.views.MpesaClient') as mpesa_client:
             mpesa_client.return_value.check_payment_status.return_value = 'PENDING'
+            response = jwt_client_factory(user).post(
+                '/api/payment/verify/',
+                {
+                    'transaction_id': transaction.transaction_id,
+                    'order_id': order.id,
+                },
+                content_type='application/json',
+            )
+
+        assert response.status_code == 200
+        assert response.data['status'] == 'pending'
+        transaction.refresh_from_db()
+        order.refresh_from_db()
+        assert transaction.status == 'pending'
+        assert order.payment_status is False
+
+    def test_unknown_provider_code_does_not_fail_the_payment(self, client, jwt_client_factory):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='UNKNOWN-CODE',
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.return_value = 'unknown'
             response = jwt_client_factory(user).post(
                 '/api/payment/verify/',
                 {
@@ -2045,6 +2082,26 @@ class TestExpireStalePayments:
         assert transaction.status == 'completed'
         assert order.payment_status is True
         assert order.status == 'pending'
+
+    def test_unknown_provider_code_is_not_expired(self):
+        from django.core.management import call_command
+
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='CR-UNKNOWN-CODE',
+        )
+        _make_stale(transaction)
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.return_value = 'unknown'
+            call_command('expire_stale_payments')
+
+        transaction.refresh_from_db()
+        assert transaction.status == 'pending'
 
     def test_fresh_attempt_is_left_alone(self):
         from django.core.management import call_command

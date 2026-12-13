@@ -39,6 +39,8 @@ def _normalise_payment_status(value):
         return 'completed'
     if normalised in {'failed', 'timeout', 'timed_out', 'cancelled', 'canceled'}:
         return 'failed'
+    # Unknown provider codes mean "not decided yet", never "failed": the
+    # money may still have moved.
     return 'pending'
 
 
