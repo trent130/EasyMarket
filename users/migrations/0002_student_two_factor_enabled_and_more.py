@@ -20,4 +20,11 @@ class Migration(migrations.Migration):
             name='two_factor_verified',
             field=models.BooleanField(blank=True, default=False, null=True),
         ),
+        # The index on two_factor_enabled belongs with the column it covers;
+        # it used to live in 0001_initial, which cannot create it because the
+        # column is added here.
+        migrations.AddIndex(
+            model_name='student',
+            index=models.Index(fields=['two_factor_enabled'], name='student_pro_two_fac_eb19d5_idx'),
+        ),
     ]
