@@ -7,7 +7,7 @@ The backend test suite runs on pytest + pytest-django.
 SECRET_KEY=test DEBUG=True python -m pytest
 
 # With coverage (threshold enforced in CI)
-SECRET_KEY=test DEBUG=True python -m pytest --cov --cov-fail-under=76
+SECRET_KEY=test DEBUG=True python -m pytest --cov --cov-fail-under=80
 
 # Lint (ruff, configured in ruff.toml)
 ruff check .
