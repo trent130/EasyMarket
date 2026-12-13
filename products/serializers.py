@@ -67,6 +67,27 @@ class ProductVariantSerializer(serializers.ModelSerializer):
         return max(0, obj.stock - obj.reserved_stock)
 
 
+def product_status(product):
+    """
+    Return the single display status for a product.
+
+    Precedence (first match wins), so overlapping flags resolve deterministically:
+      1. 'sold'     - stock == 0: nothing left to buy.
+      2. 'draft'    - is_draft: never published.
+      3. 'inactive' - not is_active: hidden/deactivated by the seller.
+      4. 'active'   - published and available.
+
+    Availability after reservations is exposed separately as ``available_stock``.
+    """
+    if product.stock == 0:
+        return 'sold'
+    if product.is_draft:
+        return 'draft'
+    if not product.is_active:
+        return 'inactive'
+    return 'active'
+
+
 class ProductListSerializer(serializers.ModelSerializer):
     category_name = serializers.CharField(source='category.name', read_only=True)
     student_name = serializers.CharField(source='student.user.username', read_only=True)
@@ -76,6 +97,9 @@ class ProductListSerializer(serializers.ModelSerializer):
     image_url = serializers.SerializerMethodField()
     has_variants = serializers.BooleanField(source='variants.exists', read_only=True)
     total_sales = serializers.IntegerField(read_only=True)
+    is_active = serializers.BooleanField(read_only=True)
+    is_draft = serializers.BooleanField(read_only=True)
+    status = serializers.SerializerMethodField()
 
     class Meta:
         model = Product
@@ -84,7 +108,11 @@ class ProductListSerializer(serializers.ModelSerializer):
             'category_name', 'image_url', 'student', 'student_name',
             'average_rating', 'is_wishlisted', 'available_stock',
             'condition', 'created_at', 'total_sales', 'has_variants',
+            'is_active', 'is_draft', 'status',
         ]
+
+    def get_status(self, obj):
+        return product_status(obj)
 
     def get_is_wishlisted(self, obj):
         """
@@ -123,6 +151,9 @@ class ProductDetailSerializer(serializers.ModelSerializer):
     related_products = serializers.SerializerMethodField()
     variants = ProductVariantSerializer(many=True, read_only=True)
     statistics = serializers.SerializerMethodField()
+    is_active = serializers.BooleanField(read_only=True)
+    is_draft = serializers.BooleanField(read_only=True)
+    status = serializers.SerializerMethodField()
 
     class Meta:
         model = Product
@@ -132,8 +163,12 @@ class ProductDetailSerializer(serializers.ModelSerializer):
             'is_wishlisted', 'available_stock', 'condition',
             'created_at', 'updated_at', 'related_products',
             'views_count', 'variants', 'statistics',
-            'total_sales', 'total_revenue', 'last_sale_date'
+            'total_sales', 'total_revenue', 'last_sale_date',
+            'is_active', 'is_draft', 'status'
         ]
+
+    def get_status(self, obj):
+        return product_status(obj)
 
     def get_statistics(self, obj):
         return {
