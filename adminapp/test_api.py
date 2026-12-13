@@ -290,11 +290,21 @@ class TestUsersAPI:
         assert superuser.is_superuser is False
         assert jwt_client_factory(superuser).get(f'{ADMIN}/users/').status_code == 403
 
-    def test_create_defaults_to_student_and_blank_names(self, admin_client):
+    def test_create_requires_user_type_and_defaults_blank_names(self, admin_client):
+        missing = admin_client.post(f'{ADMIN}/users/', {
+            'username': 'noRole',
+            'email': 'noRole@example.com',
+            'password': 'StrongPass1!',
+        }, format='json')
+        assert missing.status_code == 400
+        assert 'user_type' in missing.json()
+        assert not CustomUser.objects.filter(username='noRole').exists()
+
         resp = admin_client.post(f'{ADMIN}/users/', {
             'username': 'defaulted',
             'email': 'defaulted@example.com',
             'password': 'StrongPass1!',
+            'user_type': 'student',
         }, format='json')
 
         assert resp.status_code == 201
@@ -325,6 +335,7 @@ class TestUsersAPI:
     def test_create_rejects_weak_password_and_unknown_role(self, admin_client):
         weak = admin_client.post(f'{ADMIN}/users/', {
             'username': 'weak', 'email': 'weak@example.com', 'password': '123',
+            'user_type': 'customer',
         }, format='json')
         assert weak.status_code == 400
         assert 'password' in weak.json()

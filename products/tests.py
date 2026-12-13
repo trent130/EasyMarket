@@ -5,7 +5,7 @@ from django.core.exceptions import ValidationError
 
 from products.models import Product
 from products.serializers import ProductDetailSerializer, ProductListSerializer, ProductVariantSerializer
-from tests.factories import CategoryFactory, ProductFactory, ProductVariantFactory, StudentFactory
+from tests.factories import CategoryFactory, CustomUserFactory, ProductFactory, ProductVariantFactory, StudentFactory
 
 pytestmark = pytest.mark.django_db
 
@@ -347,6 +347,44 @@ class TestProductAPI:
             },
         )
         assert resp.status_code == 201
+
+    def test_create_product_admin_without_student_returns_403(self, client, jwt_client_factory):
+        admin = CustomUserFactory(is_staff=True, is_superuser=True, user_type='admin')
+        client = jwt_client_factory(admin)
+        category = CategoryFactory()
+
+        resp = client.post(
+            "/api/products/products/",
+            {
+                "title": "Admin Product", "description": "Desc",
+                "price": "19.99", "category": category.id,
+                "condition": "new", "stock": 10
+            },
+        )
+
+        assert resp.status_code == 403
+        assert "Admin accounts cannot use seller endpoints" in resp.json()["detail"]
+        assert not Product.objects.filter(title="Admin Product").exists()
+
+    def test_my_products_admin_without_student_returns_403(self, client, jwt_client_factory):
+        admin = CustomUserFactory(is_staff=True, is_superuser=True, user_type='admin')
+        client = jwt_client_factory(admin)
+
+        resp = client.get("/api/products/products/my-products/")
+
+        assert resp.status_code == 403
+
+    def test_save_draft_admin_without_student_returns_403(self, client, jwt_client_factory):
+        admin = CustomUserFactory(is_staff=True, is_superuser=True, user_type='admin')
+        client = jwt_client_factory(admin)
+
+        resp = client.post(
+            "/api/products/products/draft/",
+            {"title": "Admin Draft", "description": "Desc", "price": "10.00"},
+        )
+
+        assert resp.status_code == 403
+        assert not Product.objects.filter(title="Admin Draft").exists()
 
     def test_my_products_authenticated(self, client, jwt_client_factory):
         student = StudentFactory()

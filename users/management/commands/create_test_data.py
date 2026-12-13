@@ -85,6 +85,8 @@ class Command(BaseCommand):
         if created:
             self.admin.set_password('admin123')
             self.admin.save()
+        else:
+            self._ensure_user_type(self.admin, 'admin')
 
         # Create student users
         students_data = [
@@ -139,6 +141,8 @@ class Command(BaseCommand):
             if created:
                 user.set_password('student123')
                 user.save()
+            else:
+                self._ensure_user_type(user, 'student')
 
             # Update the Student profile created by signal
             student_profile, _ = Student.objects.get_or_create(user=user)
@@ -177,9 +181,25 @@ class Command(BaseCommand):
             if created:
                 user.set_password('customer123')
                 user.save()
+            else:
+                self._ensure_user_type(user, 'customer')
             self.customers.append(user)
 
         self.stdout.write(f'Created {len(self.students)} students and {len(self.customers)} customers')
+
+    @staticmethod
+    def _ensure_user_type(user, user_type):
+        """Correct a user's role on reruns: get_or_create defaults only apply once.
+
+        Superusers are never demoted: their role stays admin unless the seed
+        itself is creating an admin.
+        """
+        if user.is_superuser and user_type != 'admin':
+            return user
+        if user.user_type != user_type:
+            user.user_type = user_type
+            user.save(update_fields=['user_type'])
+        return user
 
     def create_categories(self):
         """Create product categories"""
