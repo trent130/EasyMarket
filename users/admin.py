@@ -20,7 +20,7 @@ class StudentAdmin(admin.ModelAdmin):
             'fields': ('user', 'student_id', 'university', 'bio', 'phone_number', 'date_of_birth')
         }),
         ('Two-Factor Authentication', {
-            'fields': ('two_factor_enabled', 'two_factor_verified', 'two_factor_secret', 'backup_codes')
+            'fields': ('two_factor_enabled', 'two_factor_secret', 'backup_codes')
         }),
         ('Timestamps', {
             'fields': ('created_at', 'updated_at'),

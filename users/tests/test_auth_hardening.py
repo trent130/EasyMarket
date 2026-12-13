@@ -1,0 +1,990 @@
+"""Regression tests for the hardened authentication / 2FA flows."""
+from datetime import timedelta
+
+import pyotp
+import pytest
+from django.contrib.auth.hashers import identify_hasher
+from django.core import signing
+from django.core.cache import cache
+from django.utils import timezone
+from rest_framework_simplejwt.token_blacklist.models import (
+    BlacklistedToken,
+    OutstandingToken,
+)
+from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
+
+from tests.factories import CustomUserFactory
+from users import views as user_views
+from users.authentication import EmailOrUsernameModelBackend
+from users.models import CustomUser, Student, UserSession
+from users.utils import two_factor as tf_utils
+from users.utils.lockout import client_ip
+
+pytestmark = pytest.mark.django_db
+
+PASSWORD = 'StrongPass1!'
+
+
+@pytest.fixture(autouse=True)
+def fast_hashers(settings):
+    """Keep password hashing cheap; production hashers stay untouched."""
+    settings.PASSWORD_HASHERS = ['django.contrib.auth.hashers.MD5PasswordHasher']
+
+
+def make_student(email='student@example.com', username='student', enable_2fa=False, secret=None):
+    user = CustomUser.objects.create_user(
+        email=email, username=username, first_name='Stu', password=PASSWORD,
+        user_type='student',
+    )
+    student = Student.objects.get(user=user)
+    if secret or enable_2fa:
+        secret = secret or pyotp.random_base32()
+        student.set_totp_secret(secret)
+        student.two_factor_enabled = enable_2fa
+        student.save()
+    return student
+
+
+def access_for(user, two_factor=False):
+    token = AccessToken.for_user(user)
+    token['token_version'] = user.token_version
+    token['2fa'] = two_factor
+    return str(token)
+
+
+def auth_headers(user, two_factor=False):
+    return {'HTTP_AUTHORIZATION': f'Bearer {access_for(user, two_factor)}'}
+
+
+def wrong_totp(secret):
+    totp = pyotp.TOTP(secret)
+    candidate = '000000'
+    while totp.verify(candidate, valid_window=1):
+        candidate = f'{int(candidate) + 1:06d}'
+    return candidate
+
+
+def challenge_for(client, student):
+    resp = client.post(
+        '/api/users/auth/signin/',
+        {'username_or_email': student.user.username, 'password': PASSWORD},
+        content_type='application/json',
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data['requires_2fa'] is True
+    return data['challenge_token']
+
+
+# --- 1. 2FA enforced at token issuance --------------------------------------
+
+class TestLoginEnforcement:
+    def test_signin_requires_2fa_and_issues_no_jwts(self, client):
+        student = make_student(enable_2fa=True)
+
+        resp = client.post(
+            '/api/users/auth/signin/',
+            {'username_or_email': student.user.username, 'password': PASSWORD},
+            content_type='application/json',
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data['requires_2fa'] is True
+        assert data['challenge_token']
+        assert 'access' not in data and 'refresh' not in data
+        assert not UserSession.objects.filter(user=student.user).exists()
+        assert not OutstandingToken.objects.filter(user=student.user).exists()
+
+    def test_token_endpoint_requires_2fa_and_issues_no_jwts(self, client):
+        student = make_student(enable_2fa=True)
+
+        resp = client.post(
+            '/api/users/auth/token/',
+            {'email': student.user.email, 'password': PASSWORD},
+            content_type='application/json',
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data['requires_2fa'] is True
+        assert data['challenge_token']
+        assert 'access' not in data and 'refresh' not in data
+        assert not OutstandingToken.objects.filter(user=student.user).exists()
+
+    def test_signin_without_2fa_issues_tracked_tokens(self, client):
+        student = make_student()
+
+        resp = client.post(
+            '/api/users/auth/signin/',
+            {'username_or_email': student.user.username, 'password': PASSWORD},
+            content_type='application/json',
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data['access'] and data['refresh']
+        session = UserSession.objects.get(user=student.user)
+        assert session.jti == RefreshToken(data['refresh'])['jti']
+
+    def test_verify_2fa_rejects_client_supplied_secret(self, client):
+        server_secret = pyotp.random_base32()
+        attacker_secret = pyotp.random_base32()
+        student = make_student(enable_2fa=True, secret=server_secret)
+
+        resp = client.post(
+            '/api/users/auth/2fa/verify/',
+            {'token': pyotp.TOTP(attacker_secret).now(), 'secret': attacker_secret},
+            content_type='application/json',
+            **auth_headers(student.user),
+        )
+
+        assert resp.status_code == 400
+
+    def test_verify_2fa_accepts_only_server_stored_secret(self, client):
+        secret = pyotp.random_base32()
+        student = make_student(enable_2fa=True, secret=secret)
+
+        resp = client.post(
+            '/api/users/auth/2fa/verify/',
+            {'token': pyotp.TOTP(secret).now()},
+            content_type='application/json',
+            **auth_headers(student.user),
+        )
+
+        assert resp.status_code == 200
+
+
+# --- 2. No persistent global "verified" flag --------------------------------
+
+class TestNoGlobalVerifiedFlag:
+    def test_student_has_no_two_factor_verified_field(self):
+        field_names = {f.name for f in Student._meta.get_fields()}
+        assert 'two_factor_verified' not in field_names
+
+    def test_enable_2fa_does_not_mark_enabled_before_proof(self, client):
+        student = make_student()
+
+        resp = client.post('/api/users/auth/2fa/enable/', **auth_headers(student.user))
+
+        assert resp.status_code == 200
+        secret = resp.json()['secret']
+        student.refresh_from_db()
+        assert student.two_factor_enabled is False
+        assert student.get_totp_secret() == secret
+
+        resp = client.post(
+            '/api/users/auth/2fa/verify/',
+            {'token': wrong_totp(secret)},
+            content_type='application/json',
+            **auth_headers(student.user),
+        )
+        assert resp.status_code == 400
+        student.refresh_from_db()
+        assert student.two_factor_enabled is False
+
+    def test_verify_2fa_enables_after_valid_proof_and_returns_backup_codes(self, client):
+        student = make_student()
+        secret = client.post(
+            '/api/users/auth/2fa/enable/', **auth_headers(student.user)
+        ).json()['secret']
+
+        resp = client.post(
+            '/api/users/auth/2fa/verify/',
+            {'token': pyotp.TOTP(secret).now()},
+            content_type='application/json',
+            **auth_headers(student.user),
+        )
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body['success'] is True
+        assert len(body['backup_codes']) == 8
+        assert body['access'] and body['refresh']
+        student.refresh_from_db()
+        assert student.two_factor_enabled is True
+
+
+# --- 3. Backup codes + TOTP secret storage ----------------------------------
+
+class TestSecretAndBackupCodeStorage:
+    def test_backup_codes_are_hashed_and_single_use(self):
+        student = make_student()
+        codes = student.generate_backup_codes(count=3)
+        student.refresh_from_db()
+
+        assert len(student.backup_codes) == 3
+        for stored in student.backup_codes:
+            assert stored not in codes
+            identify_hasher(stored)  # raises ValueError for plaintext
+
+        assert student.verify_backup_code(codes[0]) is True
+        assert student.verify_backup_code(codes[0]) is False
+        student.refresh_from_db()
+        assert len(student.backup_codes) == 2
+
+    def test_wrong_backup_code_does_not_consume(self):
+        student = make_student()
+        student.generate_backup_codes(count=2)
+        student.refresh_from_db()
+
+        assert student.verify_backup_code('WRONG123') is False
+        student.refresh_from_db()
+        assert len(student.backup_codes) == 2
+
+    def test_totp_secret_is_encrypted_at_rest(self):
+        student = make_student()
+        secret = pyotp.random_base32()
+
+        student.set_totp_secret(secret)
+        student.save()
+        student.refresh_from_db()
+
+        assert student.two_factor_secret != secret
+        assert secret not in student.two_factor_secret
+        assert student.get_totp_secret() == secret
+
+    def test_legacy_plaintext_secret_still_readable(self):
+        student = make_student()
+        student.two_factor_secret = 'JBSWY3DPEHPK3PXP'
+
+        assert student.get_totp_secret() == 'JBSWY3DPEHPK3PXP'
+
+
+# --- 2FA login challenge ----------------------------------------------------
+
+class TestTwoFactorChallenge:
+    def test_challenge_returns_tokens_with_verified_claim(self, client):
+        secret = pyotp.random_base32()
+        student = make_student(enable_2fa=True, secret=secret)
+        challenge = challenge_for(client, student)
+
+        resp = client.post(
+            '/api/users/auth/2fa/challenge/',
+            {'challenge_token': challenge, 'token': pyotp.TOTP(secret).now()},
+            content_type='application/json',
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert {'access', 'refresh', 'user_id', 'email', 'username'} <= data.keys()
+        assert data['user_id'] == str(student.user.id)
+        access = AccessToken(data['access'])
+        assert access['2fa'] is True
+        assert access['token_version'] == student.user.token_version
+
+    def test_challenge_is_single_use(self, client):
+        secret = pyotp.random_base32()
+        student = make_student(enable_2fa=True, secret=secret)
+        challenge = challenge_for(client, student)
+        payload = {'challenge_token': challenge, 'token': pyotp.TOTP(secret).now()}
+
+        first = client.post('/api/users/auth/2fa/challenge/', payload, content_type='application/json')
+        second = client.post('/api/users/auth/2fa/challenge/', payload, content_type='application/json')
+
+        assert first.status_code == 200
+        assert second.status_code == 401
+
+    def test_challenge_rejects_wrong_code(self, client):
+        secret = pyotp.random_base32()
+        student = make_student(enable_2fa=True, secret=secret)
+        challenge = challenge_for(client, student)
+
+        resp = client.post(
+            '/api/users/auth/2fa/challenge/',
+            {'challenge_token': challenge, 'token': wrong_totp(secret)},
+            content_type='application/json',
+        )
+
+        assert resp.status_code == 401
+
+    def test_challenge_accepts_backup_code_once(self, client):
+        secret = pyotp.random_base32()
+        student = make_student(enable_2fa=True, secret=secret)
+        code = student.generate_backup_codes()[0]
+        challenge = challenge_for(client, student)
+
+        resp = client.post(
+            '/api/users/auth/2fa/challenge/',
+            {'challenge_token': challenge, 'token': code},
+            content_type='application/json',
+        )
+        assert resp.status_code == 200
+
+        challenge = challenge_for(client, student)
+        reuse = client.post(
+            '/api/users/auth/2fa/challenge/',
+            {'challenge_token': challenge, 'token': code},
+            content_type='application/json',
+        )
+        assert reuse.status_code == 401
+
+    def test_challenge_rejects_tampered_token(self, client):
+        student = make_student(enable_2fa=True)
+        challenge = challenge_for(client, student)
+
+        resp = client.post(
+            '/api/users/auth/2fa/challenge/',
+            {'challenge_token': challenge[:-2] + 'xx', 'token': '123456'},
+            content_type='application/json',
+        )
+
+        assert resp.status_code == 401
+
+    def test_challenge_is_bound_to_user(self, client):
+        secret = pyotp.random_base32()
+        student = make_student(username='owner', email='owner@example.com', enable_2fa=True, secret=secret)
+        other = make_student(username='other', email='other@example.com')
+        challenge = challenge_for(client, student)
+        payload = signing.loads(challenge, salt=tf_utils.CHALLENGE_SALT)
+        # Simulate a cache entry pointing at a different user.
+        cache.set(
+            f'{tf_utils.CHALLENGE_CACHE_PREFIX}{payload["jti"]}',
+            str(other.user.pk),
+            tf_utils.CHALLENGE_MAX_AGE,
+        )
+
+        resp = client.post(
+            '/api/users/auth/2fa/challenge/',
+            {'challenge_token': challenge, 'token': pyotp.TOTP(secret).now()},
+            content_type='application/json',
+        )
+
+        assert resp.status_code == 401
+
+    def test_challenge_issued_access_unlocks_protected_endpoint(self, client):
+        secret = pyotp.random_base32()
+        student = make_student(enable_2fa=True, secret=secret)
+        challenge = challenge_for(client, student)
+
+        tokens = client.post(
+            '/api/users/auth/2fa/challenge/',
+            {'challenge_token': challenge, 'token': pyotp.TOTP(secret).now()},
+            content_type='application/json',
+        ).json()
+
+        resp = client.get(
+            '/api/users/auth/me/',
+            HTTP_AUTHORIZATION=f"Bearer {tokens['access']}",
+        )
+        assert resp.status_code == 200
+
+
+# --- 4. Password reset -----------------------------------------------------
+
+class TestPasswordReset:
+    def _set_reset_token(self, user, token='reset-token-123'):
+        user.reset_token = token
+        user.reset_token_expiry = timezone.now() + timedelta(hours=1)
+        user.save(update_fields=['reset_token', 'reset_token_expiry'])
+        return token
+
+    def test_requires_password_confirmation(self, client):
+        user = CustomUserFactory()
+        token = self._set_reset_token(user)
+
+        resp = client.post(
+            '/api/users/auth/reset-password/',
+            {'token': token, 'new_password': 'VeryStrongPass2!'},
+            content_type='application/json',
+        )
+
+        assert resp.status_code == 400
+        user.refresh_from_db()
+        assert user.check_password('testpass123')
+
+    def test_runs_password_validators(self, client):
+        user = CustomUserFactory()
+        token = self._set_reset_token(user)
+
+        resp = client.post(
+            '/api/users/auth/reset-password/',
+            {'token': token, 'new_password': 'short', 'confirm_password': 'short'},
+            content_type='application/json',
+        )
+
+        assert resp.status_code == 400
+
+    def test_reset_revokes_outstanding_jwts(self, client):
+        user = CustomUserFactory()
+        old_refresh = RefreshToken.for_user(user)
+        token = self._set_reset_token(user)
+
+        resp = client.post(
+            '/api/users/auth/reset-password/',
+            {
+                'token': token,
+                'new_password': 'VeryStrongPass2!',
+                'confirm_password': 'VeryStrongPass2!',
+            },
+            content_type='application/json',
+        )
+
+        assert resp.status_code == 200
+        user.refresh_from_db()
+        assert user.check_password('VeryStrongPass2!')
+        assert user.token_version == 1
+        assert BlacklistedToken.objects.filter(token__jti=old_refresh['jti']).exists()
+
+        stale_access = AccessToken.for_user(user)  # version claim defaults to 0
+        blocked = client.get(
+            '/api/users/auth/me/',
+            HTTP_AUTHORIZATION=f'Bearer {stale_access}',
+        )
+        assert blocked.status_code == 401
+
+        # Reset token cannot be replayed.
+        replay = client.post(
+            '/api/users/auth/reset-password/',
+            {
+                'token': token,
+                'new_password': 'AnotherPass3!',
+                'confirm_password': 'AnotherPass3!',
+            },
+            content_type='application/json',
+        )
+        assert replay.status_code == 400
+
+
+# --- 5. Change password ----------------------------------------------------
+
+class TestChangePassword:
+    def _change(self, client, user, **extra):
+        payload = {
+            'current_password': PASSWORD,
+            'new_password': 'VeryStrongPass2!',
+            'confirm_password': 'VeryStrongPass2!',
+        }
+        payload.update(extra.pop('payload', {}))
+        return client.post(
+            '/api/users/auth/change-password/',
+            payload,
+            content_type='application/json',
+            **auth_headers(user),
+            **extra,
+        )
+
+    def test_validates_new_password(self, client):
+        student = make_student()
+        resp = self._change(client, student.user, payload={
+            'new_password': 'short', 'confirm_password': 'short',
+        })
+        assert resp.status_code == 400
+
+    def test_requires_confirmation(self, client):
+        student = make_student()
+        resp = self._change(client, student.user, payload={'confirm_password': 'Different1!'})
+        assert resp.status_code == 400
+
+    def test_revokes_all_sessions_and_returns_fresh_tokens(self, client):
+        student = make_student()
+        current = RefreshToken.for_user(student.user)
+        other = RefreshToken.for_user(student.user)
+        UserSession.objects.create(user=student.user, jti=current['jti'])
+        UserSession.objects.create(user=student.user, jti=other['jti'])
+        old_access = access_for(student.user)
+
+        resp = self._change(client, student.user, HTTP_X_REFRESH_TOKEN=str(current))
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body['access'] and body['refresh']
+        assert BlacklistedToken.objects.filter(token__jti=current['jti']).exists()
+        assert BlacklistedToken.objects.filter(token__jti=other['jti']).exists()
+        student.user.refresh_from_db()
+        assert student.user.token_version == 1
+        # Old access tokens are dead immediately, the returned one works.
+        blocked = client.get('/api/users/auth/me/', HTTP_AUTHORIZATION=f'Bearer {old_access}')
+        assert blocked.status_code == 401
+        fresh = client.get('/api/users/auth/me/', HTTP_AUTHORIZATION=f"Bearer {body['access']}")
+        assert fresh.status_code == 200
+
+    def test_without_refresh_header_revokes_everything(self, client):
+        student = make_student()
+        refresh = RefreshToken.for_user(student.user)
+        UserSession.objects.create(user=student.user, jti=refresh['jti'])
+
+        resp = self._change(client, student.user)
+
+        assert resp.status_code == 200
+        student.user.refresh_from_db()
+        assert student.user.token_version == 1
+        assert BlacklistedToken.objects.filter(token__jti=refresh['jti']).exists()
+        assert UserSession.objects.get(jti=refresh['jti']).is_active is False
+
+    def test_foreign_refresh_header_does_not_prevent_revocation(self, client):
+        student = make_student()
+        own = RefreshToken.for_user(student.user)
+        foreign = RefreshToken.for_user(CustomUserFactory())
+
+        resp = self._change(client, student.user, HTTP_X_REFRESH_TOKEN=str(foreign))
+
+        assert resp.status_code == 200
+        student.user.refresh_from_db()
+        assert student.user.token_version == 1
+        assert BlacklistedToken.objects.filter(token__jti=own['jti']).exists()
+
+
+# --- 6. Throttling and lockout ---------------------------------------------
+
+class TestThrottlingAndLockout:
+    def test_views_do_not_build_a_redis_client_at_import(self):
+        assert 'redis_client' not in vars(user_views)
+
+    def test_cache_rate_limit(self):
+        for _ in range(user_views.RATE_LIMIT_MAX_REQUESTS):
+            assert user_views.rate_limit('limit@example.com') is True
+        assert user_views.rate_limit('limit@example.com') is False
+
+    def test_signin_lockout_after_repeated_failures(self, client):
+        student = make_student()
+
+        for _ in range(5):
+            resp = client.post(
+                '/api/users/auth/signin/',
+                {'username_or_email': student.user.email, 'password': 'wrong-password'},
+                content_type='application/json',
+            )
+            assert resp.status_code == 400
+
+        resp = client.post(
+            '/api/users/auth/signin/',
+            {'username_or_email': student.user.email, 'password': PASSWORD},
+            content_type='application/json',
+        )
+        assert resp.status_code == 429
+
+    def test_signin_is_throttled_per_ip(self, client):
+        for i in range(10):
+            resp = client.post(
+                '/api/users/auth/signin/',
+                {'username_or_email': f'ghost{i}@example.com', 'password': 'x'},
+                content_type='application/json',
+            )
+            assert resp.status_code == 400
+        resp = client.post(
+            '/api/users/auth/signin/',
+            {'username_or_email': 'ghost10@example.com', 'password': 'x'},
+            content_type='application/json',
+        )
+        assert resp.status_code == 429
+
+    def test_forgot_password_throttled(self, client):
+        for _ in range(5):
+            resp = client.post(
+                '/api/users/auth/forgot-password/',
+                {'email': 'nobody@example.com'},
+                content_type='application/json',
+            )
+            assert resp.status_code == 200
+        resp = client.post(
+            '/api/users/auth/forgot-password/',
+            {'email': 'nobody@example.com'},
+            content_type='application/json',
+        )
+        assert resp.status_code == 429
+
+
+# --- 7. Logout / session termination ---------------------------------------
+
+class TestSessionRevocation:
+    def _signin(self, client, student):
+        resp = client.post(
+            '/api/users/auth/signin/',
+            {'username_or_email': student.user.username, 'password': PASSWORD},
+            content_type='application/json',
+        )
+        return resp.json()
+
+    def test_refresh_rotation_updates_tracked_session(self, client):
+        student = make_student()
+        tokens = self._signin(client, student)
+        session = UserSession.objects.get(jti=RefreshToken(tokens['refresh'])['jti'])
+
+        resp = client.post(
+            '/api/users/auth/token/refresh/',
+            {'refresh': tokens['refresh']},
+            content_type='application/json',
+        )
+
+        assert resp.status_code == 200
+        new_refresh = resp.json()['refresh']
+        session.refresh_from_db()
+        assert session.jti == RefreshToken(new_refresh)['jti']
+
+    def test_signout_blacklists_rotated_refresh_token(self, client):
+        student = make_student()
+        tokens = self._signin(client, student)
+        rotated = client.post(
+            '/api/users/auth/token/refresh/',
+            {'refresh': tokens['refresh']},
+            content_type='application/json',
+        ).json()['refresh']
+        rotated_jti = RefreshToken(rotated)['jti']
+
+        resp = client.post(
+            '/api/users/auth/logout/',
+            {'refresh': rotated},
+            content_type='application/json',
+            HTTP_AUTHORIZATION=f"Bearer {tokens['access']}",
+        )
+
+        assert resp.status_code == 200
+        assert BlacklistedToken.objects.filter(token__jti=rotated_jti).exists()
+        assert UserSession.objects.filter(jti=rotated_jti, is_active=True).count() == 0
+
+    def test_list_sessions_delete_without_header_blacklists_nothing(self, client):
+        student = make_student()
+        refresh = RefreshToken.for_user(student.user)
+        session = UserSession.objects.create(user=student.user, jti=refresh['jti'])
+
+        resp = client.delete('/api/users/auth/sessions/', **auth_headers(student.user))
+
+        assert resp.status_code == 400
+        session.refresh_from_db()
+        assert session.is_active is True
+        assert not BlacklistedToken.objects.filter(token__jti=refresh['jti']).exists()
+
+    def test_list_sessions_delete_with_header_keeps_current(self, client):
+        student = make_student()
+        current = RefreshToken.for_user(student.user)
+        other = RefreshToken.for_user(student.user)
+        UserSession.objects.create(user=student.user, jti=current['jti'])
+        UserSession.objects.create(user=student.user, jti=other['jti'])
+
+        resp = client.delete(
+            '/api/users/auth/sessions/',
+            HTTP_X_REFRESH_TOKEN=str(current),
+            **auth_headers(student.user),
+        )
+
+        assert resp.status_code == 200
+        assert UserSession.objects.get(jti=current['jti']).is_active is True
+        assert UserSession.objects.get(jti=other['jti']).is_active is False
+        assert BlacklistedToken.objects.filter(token__jti=other['jti']).exists()
+
+
+# --- 8. Enumeration timing -------------------------------------------------
+
+class TestEnumerationTiming:
+    def test_missing_user_still_runs_the_password_hasher(self, monkeypatch):
+        calls = []
+        original = CustomUser.set_password
+
+        def spy(self, raw_password, *args, **kwargs):
+            calls.append(raw_password)
+            return original(self, raw_password, *args, **kwargs)
+
+        monkeypatch.setattr(CustomUser, 'set_password', spy)
+        backend = EmailOrUsernameModelBackend()
+
+        assert backend.authenticate(
+            request=None, username='ghost@example.com', password='whatever'
+        ) is None
+        assert calls == ['whatever']
+
+
+# --- 9. Middleware replaced by a DRF permission ---------------------------
+
+class TestTwoFactorPermission:
+    def test_middleware_is_no_longer_installed(self, settings):
+        assert 'users.middleware.TwoFactorMiddleware' not in settings.MIDDLEWARE
+
+    def test_unverified_token_is_blocked_with_2fa_required(self, client):
+        student = make_student(enable_2fa=True)
+
+        resp = client.get('/api/users/auth/me/', **auth_headers(student.user))
+
+        assert resp.status_code == 403
+        assert resp.json()['code'] == '2FA_REQUIRED'
+
+    def test_verified_token_is_allowed(self, client):
+        student = make_student(enable_2fa=True)
+
+        resp = client.get('/api/users/auth/me/', **auth_headers(student.user, two_factor=True))
+
+        assert resp.status_code == 200
+
+    def test_non_student_user_without_student_row_gets_no_404(self, client):
+        user = CustomUser.objects.create_user(
+            email='admin@example.com', username='admin', first_name='Ad',
+            password=PASSWORD, user_type='admin',
+        )
+        assert not Student.objects.filter(user=user).exists()
+
+        resp = client.get('/api/users/auth/me/', **auth_headers(user))
+
+        assert resp.status_code == 200
+
+    def test_2fa_management_endpoints_stay_reachable(self, client):
+        student = make_student(enable_2fa=True)
+
+        resp = client.get('/api/users/auth/2fa/status/', **auth_headers(student.user))
+
+        assert resp.status_code == 200
+
+
+# --- Round 2: backup-code regeneration requires a 2FA proof ----------------
+
+class TestRegenerateBackupCodesProof:
+    def _regenerate(self, client, user, two_factor=False, payload=None):
+        return client.post(
+            '/api/users/auth/2fa/regenerate/',
+            payload or {},
+            content_type='application/json',
+            **auth_headers(user, two_factor),
+        )
+
+    def test_unverified_token_without_proof_is_rejected(self, client):
+        secret = pyotp.random_base32()
+        student = make_student(enable_2fa=True, secret=secret)
+        student.generate_backup_codes()
+        student.refresh_from_db()
+        stored_before = list(student.backup_codes)
+
+        resp = self._regenerate(client, student.user)
+
+        assert resp.status_code == 403
+        assert 'codes' not in resp.json()
+        student.refresh_from_db()
+        assert student.backup_codes == stored_before
+
+    def test_unverified_token_with_totp_proof_succeeds(self, client):
+        secret = pyotp.random_base32()
+        student = make_student(enable_2fa=True, secret=secret)
+
+        resp = self._regenerate(
+            client, student.user, payload={'token': pyotp.TOTP(secret).now()}
+        )
+
+        assert resp.status_code == 200
+        codes = resp.json()['codes']
+        assert len(codes) == 8
+        # The freshly returned codes can complete a login challenge.
+        challenge = challenge_for(client, student)
+        login = client.post(
+            '/api/users/auth/2fa/challenge/',
+            {'challenge_token': challenge, 'token': codes[0]},
+            content_type='application/json',
+        )
+        assert login.status_code == 200
+
+    def test_unverified_token_with_backup_code_proof_succeeds(self, client):
+        secret = pyotp.random_base32()
+        student = make_student(enable_2fa=True, secret=secret)
+        code = student.generate_backup_codes()[0]
+
+        resp = self._regenerate(client, student.user, payload={'code': code})
+
+        assert resp.status_code == 200
+
+    def test_unverified_token_with_wrong_proof_is_rejected(self, client):
+        secret = pyotp.random_base32()
+        student = make_student(enable_2fa=True, secret=secret)
+        student.generate_backup_codes()
+        student.refresh_from_db()
+        stored_before = list(student.backup_codes)
+
+        resp = self._regenerate(
+            client, student.user, payload={'token': wrong_totp(secret)}
+        )
+
+        assert resp.status_code == 400
+        student.refresh_from_db()
+        assert student.backup_codes == stored_before
+
+    def test_verified_token_can_regenerate_without_proof(self, client):
+        student = make_student(enable_2fa=True)
+
+        resp = self._regenerate(client, student.user, two_factor=True)
+
+        assert resp.status_code == 200
+        assert len(resp.json()['codes']) == 8
+
+
+# --- Round 2: client IP must not be spoofable via X-Forwarded-For ----------
+
+class TestClientIpTrust:
+    def test_default_ignores_forwarded_for(self, rf):
+        request = rf.get('/', REMOTE_ADDR='10.0.0.1', HTTP_X_FORWARDED_FOR='1.1.1.1')
+        assert client_ip(request) == '10.0.0.1'
+
+    def test_trusted_proxy_uses_rightmost_forwarded_hop(self, rf, settings):
+        settings.TRUSTED_PROXY_COUNT = 1
+        request = rf.get(
+            '/', REMOTE_ADDR='10.0.0.1', HTTP_X_FORWARDED_FOR='6.6.6.6, 1.1.1.1'
+        )
+        assert client_ip(request) == '1.1.1.1'
+
+    def test_lockout_not_evaded_by_rotating_forwarded_for(self, client):
+        student = make_student()
+        for i in range(5):
+            client.post(
+                '/api/users/auth/signin/',
+                {'username_or_email': student.user.email, 'password': 'wrong'},
+                content_type='application/json',
+                HTTP_X_FORWARDED_FOR=f'9.9.9.{i}',
+            )
+
+        resp = client.post(
+            '/api/users/auth/signin/',
+            {'username_or_email': student.user.email, 'password': PASSWORD},
+            content_type='application/json',
+            HTTP_X_FORWARDED_FOR='8.8.8.8',
+        )
+
+        assert resp.status_code == 429
+
+    def test_throttle_not_evaded_by_rotating_forwarded_for(self, client):
+        for i in range(10):
+            resp = client.post(
+                '/api/users/auth/signin/',
+                {'username_or_email': f'ghost{i}@example.com', 'password': 'x'},
+                content_type='application/json',
+                HTTP_X_FORWARDED_FOR=f'7.7.7.{i}',
+            )
+            assert resp.status_code == 400
+
+        resp = client.post(
+            '/api/users/auth/signin/',
+            {'username_or_email': 'ghost10@example.com', 'password': 'x'},
+            content_type='application/json',
+            HTTP_X_FORWARDED_FOR='7.7.7.99',
+        )
+        assert resp.status_code == 429
+
+
+# --- Round 2: TOTP replay guard --------------------------------------------
+
+class TestTotpReplay:
+    def test_same_code_cannot_complete_two_challenges(self, client):
+        secret = pyotp.random_base32()
+        student = make_student(enable_2fa=True, secret=secret)
+        code = pyotp.TOTP(secret).now()
+
+        first = client.post(
+            '/api/users/auth/2fa/challenge/',
+            {'challenge_token': challenge_for(client, student), 'token': code},
+            content_type='application/json',
+        )
+        second = client.post(
+            '/api/users/auth/2fa/challenge/',
+            {'challenge_token': challenge_for(client, student), 'token': code},
+            content_type='application/json',
+        )
+
+        assert first.status_code == 200
+        assert second.status_code == 401
+
+    def test_same_code_cannot_be_verified_twice(self, client):
+        secret = pyotp.random_base32()
+        student = make_student(enable_2fa=True, secret=secret)
+        code = pyotp.TOTP(secret).now()
+
+        first = client.post(
+            '/api/users/auth/2fa/verify/',
+            {'token': code},
+            content_type='application/json',
+            **auth_headers(student.user),
+        )
+        second = client.post(
+            '/api/users/auth/2fa/verify/',
+            {'token': code},
+            content_type='application/json',
+            **auth_headers(student.user),
+        )
+
+        assert first.status_code == 200
+        assert second.status_code == 400
+
+
+# --- Round 2: 2fa claim invalidation on disable / re-enable ----------------
+
+class TestTwoFactorClaimInvalidation:
+    def test_disable_revokes_previously_verified_tokens(self, client):
+        secret = pyotp.random_base32()
+        student = make_student(enable_2fa=True, secret=secret)
+        verified_access = access_for(student.user, two_factor=True)
+        assert client.get(
+            '/api/users/auth/me/',
+            HTTP_AUTHORIZATION=f'Bearer {verified_access}',
+        ).status_code == 200
+
+        resp = client.post(
+            '/api/users/auth/2fa/disable/',
+            {'token': pyotp.TOTP(secret).now()},
+            content_type='application/json',
+            HTTP_AUTHORIZATION=f'Bearer {verified_access}',
+        )
+
+        assert resp.status_code == 200
+        student.user.refresh_from_db()
+        assert student.user.token_version == 1
+        assert client.get(
+            '/api/users/auth/me/',
+            HTTP_AUTHORIZATION=f'Bearer {verified_access}',
+        ).status_code == 401
+
+    def test_re_enable_does_not_resurrect_old_verified_token(self, client):
+        secret = pyotp.random_base32()
+        student = make_student(enable_2fa=True, secret=secret)
+        old_verified = access_for(student.user, two_factor=True)
+        client.post(
+            '/api/users/auth/2fa/disable/',
+            {'token': pyotp.TOTP(secret).now()},
+            content_type='application/json',
+            HTTP_AUTHORIZATION=f'Bearer {old_verified}',
+        )
+        student.user.refresh_from_db()
+
+        new_secret = client.post(
+            '/api/users/auth/2fa/enable/', **auth_headers(student.user)
+        ).json()['secret']
+        re_enabled = client.post(
+            '/api/users/auth/2fa/verify/',
+            {'token': pyotp.TOTP(new_secret).now()},
+            content_type='application/json',
+            **auth_headers(student.user),
+        )
+        assert re_enabled.status_code == 200
+
+        assert client.get(
+            '/api/users/auth/me/',
+            HTTP_AUTHORIZATION=f'Bearer {old_verified}',
+        ).status_code == 401
+
+
+# --- Round 2: refresh honours token_version --------------------------------
+
+class TestRefreshTokenVersion:
+    def test_refresh_rejected_after_version_bump(self, client):
+        student = make_student()
+        tokens = client.post(
+            '/api/users/auth/signin/',
+            {'username_or_email': student.user.username, 'password': PASSWORD},
+            content_type='application/json',
+        ).json()
+        student.user.token_version = 1
+        student.user.save(update_fields=['token_version'])
+
+        resp = client.post(
+            '/api/users/auth/token/refresh/',
+            {'refresh': tokens['refresh']},
+            content_type='application/json',
+        )
+
+        assert resp.status_code == 401
+
+
+# --- Round 2: decrypt does not silently accept corrupt ciphertext ----------
+
+class TestSecretDecryption:
+    def test_ciphertext_with_wrong_key_is_not_treated_as_plaintext(self, settings):
+        from cryptography.fernet import InvalidToken
+        from users.utils.crypto import decrypt_secret, encrypt_secret
+
+        encrypted = encrypt_secret('ABC123')
+        settings.SECRET_KEY = 'a-different-secret'
+
+        with pytest.raises(InvalidToken):
+            decrypt_secret(encrypted)
