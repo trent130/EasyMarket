@@ -16,7 +16,7 @@ from tests.factories import (
     OrderItemFactory,
     ProductFactory,
 )
-from users.models import CustomUser, UserSession
+from users.models import CustomUser, Student, UserSession
 
 pytestmark = pytest.mark.django_db
 
@@ -118,6 +118,7 @@ class TestDashboardAPI:
         recent = CustomUserFactory()
         stale = CustomUserFactory()
         disabled = CustomUserFactory()
+        deactivated = CustomUserFactory(is_active=False)
         UserSession.objects.create(user=recent, jti='a' * 36)
         UserSession.objects.create(user=recent, jti='b' * 36)
         stale_session = UserSession.objects.create(user=stale, jti='c' * 36)
@@ -125,11 +126,12 @@ class TestDashboardAPI:
             last_active=timezone.now() - timedelta(days=40)
         )
         UserSession.objects.create(user=disabled, jti='d' * 36, is_active=False)
+        UserSession.objects.create(user=deactivated, jti='e' * 36)
 
         body = admin_client.get(f'{ADMIN}/dashboard/').json()
 
         # Two sessions for one user still count once; stale and inactive
-        # sessions are excluded.
+        # sessions and deactivated accounts are excluded.
         assert body['active_users'] == 1
 
     def test_dashboard_recent_orders_embed_user_object(self, admin_client):
@@ -231,6 +233,42 @@ class TestUsersAPI:
             action='create', model_name='CustomUser', object_id=str(created.id)
         ).exists()
 
+    def test_create_admin_grants_staff_access(self, admin_client, jwt_client_factory):
+        resp = admin_client.post(f'{ADMIN}/users/', {
+            'username': 'newadmin',
+            'email': 'newadmin@example.com',
+            'password': 'StrongPass1!',
+            'user_type': 'admin',
+        }, format='json')
+
+        assert resp.status_code == 201
+        created = CustomUser.objects.get(id=resp.json()['id'])
+        assert created.is_staff is True
+        assert created.is_superuser is False
+        assert jwt_client_factory(created).get(f'{ADMIN}/users/').status_code == 200
+
+    def test_role_changes_keep_staff_access_in_sync(self, admin_client, jwt_client_factory):
+        target = CustomUserFactory(user_type='customer', is_staff=False)
+        assert jwt_client_factory(target).get(f'{ADMIN}/users/').status_code == 403
+
+        resp = admin_client.patch(
+            f'{ADMIN}/users/{target.id}/', {'user_type': 'admin'}, format='json'
+        )
+        assert resp.status_code == 200
+        target.refresh_from_db()
+        assert target.is_staff is True
+        assert jwt_client_factory(target).get(f'{ADMIN}/users/').status_code == 200
+
+        CustomUser.objects.filter(pk=target.pk).update(is_superuser=True)
+        resp = admin_client.patch(
+            f'{ADMIN}/users/{target.id}/', {'user_type': 'customer'}, format='json'
+        )
+        assert resp.status_code == 200
+        target.refresh_from_db()
+        assert target.is_staff is False
+        assert target.is_superuser is False
+        assert jwt_client_factory(target).get(f'{ADMIN}/users/').status_code == 403
+
     def test_create_defaults_to_student_and_blank_names(self, admin_client):
         resp = admin_client.post(f'{ADMIN}/users/', {
             'username': 'defaulted',
@@ -324,12 +362,38 @@ class TestUsersAPI:
         assert admin_client.patch(
             f'{ADMIN}/users/{target.id}/', {'user_type': 'root'}, format='json'
         ).status_code == 400
+        # Unknown fields are rejected instead of silently ignored.
+        assert admin_client.patch(
+            f'{ADMIN}/users/{target.id}/', {'is_staff': True}, format='json'
+        ).status_code == 400
 
         unknown = uuid.uuid4()
         assert admin_client.get(f'{ADMIN}/users/{unknown}/').status_code == 404
         assert admin_client.patch(
             f'{ADMIN}/users/{unknown}/', {'is_active': False}, format='json'
         ).status_code == 404
+
+    def test_patch_to_student_creates_missing_student_profile(self, admin_client):
+        target = CustomUserFactory(user_type='customer')
+        assert not Student.objects.filter(user=target).exists()
+
+        resp = admin_client.patch(
+            f'{ADMIN}/users/{target.id}/', {'user_type': 'student'}, format='json'
+        )
+
+        assert resp.status_code == 200
+        assert Student.objects.filter(user=target).exists()
+
+    def test_noop_patch_is_not_audited(self, admin_client):
+        target = CustomUserFactory(first_name='Same')
+        audits = AuditLog.objects.filter(object_id=str(target.id)).count()
+
+        resp = admin_client.patch(
+            f'{ADMIN}/users/{target.id}/', {'first_name': 'Same'}, format='json'
+        )
+
+        assert resp.status_code == 200
+        assert AuditLog.objects.filter(object_id=str(target.id)).count() == audits
 
     def test_patch_self_protection(self, admin_client, admin_user):
         resp = admin_client.patch(
@@ -372,6 +436,37 @@ class TestUsersAPI:
         CustomUserFactory(user_type='admin')
         assert client.patch(
             f'{ADMIN}/users/{only_admin.id}/', {'user_type': 'customer'}, format='json'
+        ).status_code == 200
+
+    def test_status_and_suspend_cannot_deactivate_self(self, admin_client, admin_user):
+        resp = admin_client.put(
+            f'{ADMIN}/users/{admin_user.id}/status/', {'status': 'inactive'}, format='json'
+        )
+        assert resp.status_code == 400
+
+        resp = admin_client.post(f'{ADMIN}/users/{admin_user.id}/suspend/', {}, format='json')
+        assert resp.status_code == 400
+
+        admin_user.refresh_from_db()
+        assert admin_user.is_active is True
+
+    def test_status_and_suspend_protect_the_last_admin(self, jwt_client_factory):
+        staff = CustomUserFactory(is_staff=True, user_type='student')
+        client = jwt_client_factory(staff)
+        only_admin = CustomUserFactory(user_type='admin')
+
+        assert client.put(
+            f'{ADMIN}/users/{only_admin.id}/status/', {'status': 'inactive'}, format='json'
+        ).status_code == 400
+        assert client.post(
+            f'{ADMIN}/users/{only_admin.id}/suspend/', {}, format='json'
+        ).status_code == 400
+        only_admin.refresh_from_db()
+        assert only_admin.is_active is True
+
+        CustomUserFactory(user_type='admin')
+        assert client.put(
+            f'{ADMIN}/users/{only_admin.id}/status/', {'status': 'inactive'}, format='json'
         ).status_code == 200
 
 
@@ -591,6 +686,9 @@ class TestAnalyticsAPI:
         Order.objects.filter(pk=old.pk).update(
             created_at=timezone.now() - timedelta(days=60)
         )
+        # Guest orders must not inflate the numerator: there is no customer
+        # to put in the denominator.
+        OrderFactory(user=None, payment_status=True, total_amount=100)
 
         metrics = admin_client.get(f'{ADMIN}/analytics/dashboard/').json()['metrics']
 
@@ -609,7 +707,8 @@ class TestAnalyticsAPI:
 
         assert metrics['customer_acquisition_cost'] is None
         assert metrics['customer_lifetime_value'] == 0
-        assert metrics['clv_change'] == 0
+        # No baseline to compare against: unknown, not a fake 0%.
+        assert metrics['clv_change'] is None
 
 
 class TestSystemAPI:

@@ -8,6 +8,7 @@ from django.contrib.auth.decorators import user_passes_test
 from django.contrib.auth.mixins import LoginRequiredMixin, UserPassesTestMixin
 from django.contrib.auth.models import Group, Permission
 from django.core.paginator import Paginator
+from django.db import transaction
 from django.db.models import Count, Q, Sum
 from django.http import FileResponse, Http404
 from django.shortcuts import get_object_or_404, redirect, render
@@ -21,6 +22,7 @@ from rest_framework.response import Response
 
 from orders.models import Order, OrderItem
 from products.models import Product
+from users.models import Student
 
 from .forms import UserRoleForm
 from .models import AuditLog, Report, SystemSettings, VerificationRequest
@@ -140,8 +142,9 @@ def admin_home(request):
 def dashboard_data(request):
     """Get admin dashboard statistics.
 
-    ``active_users`` is the number of distinct users with an active
-    UserSession seen in the last 30 days - a real activity metric rather
+    ``active_users`` counts non-deactivated accounts holding a live session
+    created or refreshed in the last 30 days (``UserSession.last_active`` is
+    written at login and on refresh rotation) - a real activity metric rather
     than the hardcoded 0 the dashboard used to show.
     """
     try:
@@ -160,10 +163,12 @@ def dashboard_data(request):
         # Counted from the whole table, not from the capped recent list.
         pending_orders = Order.objects.filter(status='pending').count()
 
-        # Active users: distinct users with an active session in the last
-        # 30 days (UserSession.last_active is refreshed on token use).
+        # Active users: non-deactivated accounts holding a live session
+        # created or refreshed in the last 30 days. last_active is written at
+        # login and on refresh rotation; revoked sessions are is_active=False.
         active_since = timezone.now() - timedelta(days=30)
         active_users = CustomUser.objects.filter(
+            is_active=True,
             user_sessions__is_active=True,
             user_sessions__last_active__gte=active_since,
         ).distinct().count()
@@ -245,16 +250,17 @@ def admin_users_list(request):
     if request.method == 'POST':
         serializer = AdminUserCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        user = serializer.save()
-        AuditLog.objects.create(
-            user=request.user,
-            action='create',
-            model_name='CustomUser',
-            object_id=str(user.id),
-            object_repr=str(user),
-            changes={'username': user.username, 'user_type': user.user_type},
-            ip_address=request.META.get('REMOTE_ADDR'),
-        )
+        with transaction.atomic():
+            user = serializer.save()
+            AuditLog.objects.create(
+                user=request.user,
+                action='create',
+                model_name='CustomUser',
+                object_id=str(user.id),
+                object_repr=str(user),
+                changes={'username': user.username, 'user_type': user.user_type},
+                ip_address=request.META.get('REMOTE_ADDR'),
+            )
         return Response(
             AdminUserSummarySerializer(user).data,
             status=status.HTTP_201_CREATED,
@@ -305,64 +311,90 @@ def admin_users_list(request):
         )
 
 
+def _admin_mutation_error(target, requester, new_user_type, new_is_active):
+    """Why a user change would lock admins out, or None when it is safe.
+
+    Guards: nobody may deactivate or re-role themselves, and the ``admin``
+    role must always keep at least one active holder.
+    """
+    if target == requester:
+        if not new_is_active:
+            return 'You cannot deactivate your own account.'
+        if new_user_type != target.user_type:
+            return 'You cannot change your own role.'
+    if target.user_type == 'admin' and target.is_active:
+        if not (new_user_type == 'admin' and new_is_active):
+            other_admins = CustomUser.objects.filter(
+                user_type='admin', is_active=True
+            ).exclude(pk=target.pk)
+            if not other_admins.exists():
+                return 'Cannot remove the last active admin account.'
+    return None
+
+
 @api_view(['GET', 'PATCH'])
 @permission_classes([IsAdminUser])
 def admin_user_detail(request, pk):
     """Read (GET) or update (PATCH) a single user.
 
     PATCH accepts ``user_type``, ``is_active``, ``first_name`` and
-    ``last_name``. Safety rules: you cannot deactivate or re-role your own
-    account, and the admin role always keeps at least one active holder.
+    ``last_name``; unknown fields are rejected. Role policy: ``user_type``
+    is the source of truth for admin access - promoting to admin grants
+    ``is_staff``, demoting revokes ``is_staff`` (and ``is_superuser``, which
+    this API never grants). You cannot deactivate or re-role your own
+    account, and the admin role always keeps one active holder.
     """
-    user = get_object_or_404(CustomUser, pk=pk)
-
     if request.method == 'GET':
+        user = get_object_or_404(CustomUser, pk=pk)
         return Response(AdminUserSummarySerializer(user).data)
 
     serializer = AdminUserUpdateSerializer(data=request.data, partial=True)
     serializer.is_valid(raise_exception=True)
-    changes = serializer.validated_data
+    changes = dict(serializer.validated_data)
 
-    if user == request.user:
-        if changes.get('is_active') is False:
-            return Response(
-                {'error': 'You cannot deactivate your own account.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        if 'user_type' in changes and changes['user_type'] != user.user_type:
-            return Response(
-                {'error': 'You cannot change your own role.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+    with transaction.atomic():
+        # Row lock so the last-admin check cannot race another update.
+        user = get_object_or_404(CustomUser.objects.select_for_update(), pk=pk)
 
-    # Last-admin protection: the admin role must keep an active holder.
-    new_user_type = changes.get('user_type', user.user_type)
-    new_is_active = changes.get('is_active', user.is_active)
-    if user.user_type == 'admin' and user.is_active:
-        if not (new_user_type == 'admin' and new_is_active):
-            other_admins = CustomUser.objects.filter(
-                user_type='admin', is_active=True
-            ).exclude(pk=user.pk)
-            if not other_admins.exists():
-                return Response(
-                    {'error': 'Cannot remove the last active admin account.'},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-
-    if changes:
-        for field, value in changes.items():
-            setattr(user, field, value)
-        user.save(update_fields=list(changes))
-
-        AuditLog.objects.create(
-            user=request.user,
-            action='update',
-            model_name='CustomUser',
-            object_id=str(user.id),
-            object_repr=str(user),
-            changes=dict(changes),
-            ip_address=request.META.get('REMOTE_ADDR'),
+        error = _admin_mutation_error(
+            user,
+            request.user,
+            changes.get('user_type', user.user_type),
+            changes.get('is_active', user.is_active),
         )
+        if error:
+            return Response({'error': error}, status=status.HTTP_400_BAD_REQUEST)
+
+        if 'user_type' in changes:
+            if changes['user_type'] == 'admin':
+                changes['is_staff'] = True
+            elif user.user_type == 'admin':
+                changes['is_staff'] = False
+                if user.is_superuser:
+                    changes['is_superuser'] = False
+
+        effective = {
+            field: value
+            for field, value in changes.items()
+            if getattr(user, field) != value
+        }
+        if effective:
+            for field, value in effective.items():
+                setattr(user, field, value)
+            user.save(update_fields=list(effective))
+
+            AuditLog.objects.create(
+                user=request.user,
+                action='update',
+                model_name='CustomUser',
+                object_id=str(user.id),
+                object_repr=str(user),
+                changes=effective,
+                ip_address=request.META.get('REMOTE_ADDR'),
+            )
+
+            if user.user_type == 'student' and getattr(user, 'student_profile', None) is None:
+                Student.objects.create(user=user)
 
     return Response(AdminUserSummarySerializer(user).data)
 
@@ -370,12 +402,25 @@ def admin_user_detail(request, pk):
 @api_view(['PUT'])
 @permission_classes([IsAdminUser])
 def update_user_status(request, user_id):
-    """Update user status"""
+    """Update user status, enforcing the same lockout guards as the detail API."""
     try:
-        user = get_object_or_404(CustomUser, id=user_id)
         new_status = request.data.get('status')
 
-        if new_status in ['active', 'inactive']:
+        if new_status not in ['active', 'inactive']:
+            return Response(
+                {'error': 'Invalid status'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        with transaction.atomic():
+            user = get_object_or_404(CustomUser.objects.select_for_update(), id=user_id)
+
+            error = _admin_mutation_error(
+                user, request.user, user.user_type, new_status == 'active'
+            )
+            if error:
+                return Response({'error': error}, status=status.HTTP_400_BAD_REQUEST)
+
             user.is_active = new_status == 'active'
             user.save()
 
@@ -390,12 +435,7 @@ def update_user_status(request, user_id):
                 ip_address=request.META.get('REMOTE_ADDR')
             )
 
-            return Response({'message': 'User status updated successfully'})
-        else:
-            return Response(
-                {'error': 'Invalid status'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+        return Response({'message': 'User status updated successfully'})
 
     except Exception as e:
         return Response(
@@ -407,24 +447,30 @@ def update_user_status(request, user_id):
 @api_view(['POST'])
 @permission_classes([IsAdminUser])
 def suspend_user(request, user_id):
-    """Suspend a user"""
+    """Suspend a user, enforcing the same lockout guards as the detail API."""
     try:
-        user = get_object_or_404(CustomUser, id=user_id)
         reason = request.data.get('reason', '')
 
-        user.is_active = False
-        user.save()
+        with transaction.atomic():
+            user = get_object_or_404(CustomUser.objects.select_for_update(), id=user_id)
 
-        # Log the action
-        AuditLog.objects.create(
-            user=request.user,
-            action='suspend',
-            model_name='CustomUser',
-            object_id=str(user.id),
-            object_repr=str(user),
-            changes={'reason': reason, 'suspended_by': request.user.username},
-            ip_address=request.META.get('REMOTE_ADDR')
-        )
+            error = _admin_mutation_error(user, request.user, user.user_type, False)
+            if error:
+                return Response({'error': error}, status=status.HTTP_400_BAD_REQUEST)
+
+            user.is_active = False
+            user.save()
+
+            # Log the action
+            AuditLog.objects.create(
+                user=request.user,
+                action='suspend',
+                model_name='CustomUser',
+                object_id=str(user.id),
+                object_repr=str(user),
+                changes={'reason': reason, 'suspended_by': request.user.username},
+                ip_address=request.META.get('REMOTE_ADDR')
+            )
 
         return Response({'message': 'User suspended successfully'})
 
@@ -440,21 +486,22 @@ def suspend_user(request, user_id):
 def activate_user(request, user_id):
     """Activate a user"""
     try:
-        user = get_object_or_404(CustomUser, id=user_id)
+        with transaction.atomic():
+            user = get_object_or_404(CustomUser, id=user_id)
 
-        user.is_active = True
-        user.save()
+            user.is_active = True
+            user.save()
 
-        # Log the action
-        AuditLog.objects.create(
-            user=request.user,
-            action='activate',
-            model_name='CustomUser',
-            object_id=str(user.id),
-            object_repr=str(user),
-            changes={'activated_by': request.user.username},
-            ip_address=request.META.get('REMOTE_ADDR')
-        )
+            # Log the action
+            AuditLog.objects.create(
+                user=request.user,
+                action='activate',
+                model_name='CustomUser',
+                object_id=str(user.id),
+                object_repr=str(user),
+                changes={'activated_by': request.user.username},
+                ip_address=request.META.get('REMOTE_ADDR')
+            )
 
         return Response({'message': 'User activated successfully'})
 
@@ -1233,11 +1280,10 @@ def analytics_dashboard(request):
         conv_change = conv_rate - prev_conv
 
         # Customer lifetime value: all-time paid revenue per customer who
-        # has ever paid. It is a historical average, not a prediction.
-        paid_orders = Order.objects.filter(payment_status=True)
-        paying_users = (
-            paid_orders.exclude(user__isnull=True).values('user').distinct().count()
-        )
+        # has ever paid. It is a historical average, not a prediction. Guest
+        # orders are excluded from both numerator and denominator.
+        paid_orders = Order.objects.filter(payment_status=True, user__isnull=False)
+        paying_users = paid_orders.values('user').distinct().count()
         lifetime_revenue = float(
             paid_orders.aggregate(total=Sum('total_amount'))['total'] or 0
         )
@@ -1245,15 +1291,14 @@ def analytics_dashboard(request):
 
         # Change in that average attributable to this period: the same
         # average computed without this period's paid orders is the baseline.
+        # None when there is no baseline to compare against.
         prior_paid = paid_orders.exclude(created_at__date__gte=start_date)
-        prior_paying = (
-            prior_paid.exclude(user__isnull=True).values('user').distinct().count()
-        )
+        prior_paying = prior_paid.values('user').distinct().count()
         prior_revenue = float(
             prior_paid.aggregate(total=Sum('total_amount'))['total'] or 0
         )
         prior_clv = prior_revenue / prior_paying if prior_paying else 0
-        clv_change = ((clv - prior_clv) / prior_clv * 100) if prior_clv else 0
+        clv_change = ((clv - prior_clv) / prior_clv * 100) if prior_clv else None
 
         return Response({
             'sales_data': sales_data,
@@ -1270,7 +1315,7 @@ def analytics_dashboard(request):
                 'customer_acquisition_cost': None,
                 'cac_change': None,
                 'customer_lifetime_value': round(clv, 2),
-                'clv_change': round(clv_change, 1),
+                'clv_change': round(clv_change, 1) if clv_change is not None else None,
             },
         })
 
