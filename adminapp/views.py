@@ -1204,7 +1204,7 @@ def _backup_dir():
 
 def _backup_path(backup_id):
     """Resolve a backup id, rejecting anything that could escape the dir."""
-    if not _BACKUP_ID_RE.match(backup_id or ''):
+    if not _BACKUP_ID_RE.fullmatch(backup_id or ''):
         raise Http404
     return _backup_dir() / f'{backup_id}.json'
 
