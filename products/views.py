@@ -480,11 +480,47 @@ class ProductViewSet(viewsets.ModelViewSet):
         try:
             student = Student.objects.get(user=request.user)
             queryset = self.get_queryset().filter(student=student)
+            params = request.query_params
 
             # Filter by draft status if specified
-            is_draft = request.query_params.get('is_draft')
+            is_draft = params.get('is_draft')
             if is_draft is not None:
                 queryset = queryset.filter(is_draft=is_draft.lower() == 'true')
+
+            # Status buckets used by the seller dashboard (draft/active/sold).
+            status_filter = params.get('status')
+            if status_filter and status_filter != 'all':
+                if status_filter == 'draft':
+                    queryset = queryset.filter(is_draft=True)
+                elif status_filter == 'active':
+                    queryset = queryset.filter(
+                        is_draft=False, is_active=True, stock__gt=0
+                    )
+                elif status_filter == 'sold':
+                    queryset = queryset.filter(is_draft=False, stock=0)
+
+            search = params.get('search')
+            if search:
+                queryset = queryset.filter(
+                    Q(title__icontains=search) | Q(description__icontains=search)
+                )
+
+            category = params.get('category')
+            if category and category != 'all':
+                if category.isdigit():
+                    queryset = queryset.filter(category_id=category)
+                else:
+                    queryset = queryset.filter(category__slug=category)
+
+            # Honour the dashboard's page size (page_size or its limit alias).
+            page_size = params.get('page_size') or params.get('limit')
+            if page_size is not None:
+                try:
+                    page_size = int(page_size)
+                except (TypeError, ValueError):
+                    page_size = None
+                if page_size and page_size > 0 and self.paginator is not None:
+                    self.paginator.page_size = page_size
 
             page = self.paginate_queryset(queryset)
             if page is not None:
