@@ -297,12 +297,13 @@ MIDDLEWARE = [
 if DEBUG:
     MIDDLEWARE.append('livereload.middleware.LiveReloadScript')
 
-STATICFILES_DIRS = [BASE_DIR / "static"]
 STATIC_URL = "/static/"
 STATIC_ROOT = BASE_DIR / 'staticfiles'
 
-MEDIA_URL = '/media/'
-MEDIA_ROOT = BASE_DIR / "media"
+# Media locations are deployment configuration: MEDIA_ROOT points at a
+# mounted volume (or any persistent path) so uploads survive redeploys.
+MEDIA_URL = os.getenv('MEDIA_URL') or '/media/'
+MEDIA_ROOT = Path(os.getenv('MEDIA_ROOT') or BASE_DIR / 'media')
 
 # Media layout:
 # - MEDIA_ROOT holds public uploads (product images, avatars, ...).
@@ -321,18 +322,29 @@ MEDIA_ROOT = BASE_DIR / "media"
 #   updates their rows. It is idempotent and safe to re-run on deploy.
 MEDIA_PRIVATE_PREFIX = 'private'
 
-STATICFILES_STORAGE = (
-    'django.contrib.staticfiles.storage.StaticFilesStorage'
-    if DEBUG
-    else 'whitenoise.storage.CompressedManifestStaticFilesStorage'
-)
+# Django 6 removed the STATICFILES_STORAGE setting in favour of STORAGES.
+# Production serves compressed, manifest-hashed static files through
+# WhiteNoise; DEBUG keeps plain storage so local development does not need a
+# collectstatic run.
+STORAGES = {
+    'default': {
+        'BACKEND': 'django.core.files.storage.FileSystemStorage',
+    },
+    'staticfiles': {
+        'BACKEND': (
+            'django.contrib.staticfiles.storage.StaticFilesStorage'
+            if DEBUG
+            else 'whitenoise.storage.CompressedManifestStaticFilesStorage'
+        ),
+    },
+}
 
 ROOT_URLCONF = 'students.urls'
 
 TEMPLATES = [
     {
         'BACKEND': 'django.template.backends.django.DjangoTemplates',
-        'DIRS': [BASE_DIR / 'templates'],
+        'DIRS': [],
         'APP_DIRS': True,
         'OPTIONS': {
             'context_processors': [
