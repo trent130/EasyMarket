@@ -11,6 +11,8 @@ def get_user_from_token(raw_token):
     from rest_framework_simplejwt.exceptions import TokenError
     from rest_framework_simplejwt.tokens import AccessToken
 
+    from users.utils.two_factor import requires_2fa
+
     user_model = get_user_model()
     try:
         token = AccessToken(raw_token)
@@ -18,6 +20,14 @@ def get_user_from_token(raw_token):
     except (TokenError, KeyError, user_model.DoesNotExist):
         return AnonymousUser()
     if not user.is_active:
+        return AnonymousUser()
+    # Mirror the HTTP backend: a token minted before a logout, password reset
+    # or 2FA change carries a stale token_version and must stop working.
+    if token.get('token_version', 0) != getattr(user, 'token_version', 0):
+        return AnonymousUser()
+    # Mirror TwoFactorVerified: accounts with 2FA enabled need the per-login
+    # ``2fa`` claim set by the challenge endpoint.
+    if requires_2fa(user) and token.get('2fa') is not True:
         return AnonymousUser()
     return user
 
