@@ -2,9 +2,11 @@ import logging
 
 from django.conf import settings
 from django.core.cache import cache
+from django.core.exceptions import ValidationError
 from django.db.models import Count, F, Prefetch, Q
 from django.http import Http404
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from django.utils.text import slugify
 from rest_framework import filters, status, viewsets
 from rest_framework.decorators import action
@@ -14,7 +16,7 @@ from rest_framework.response import Response
 from marketplace.models import Review
 from users.utils.profiles import require_student_profile
 
-from .models import Category, Product
+from .models import Category, Product, ProductVariant
 from .search import search_products
 from .serializers import (
     CategorySerializer,
@@ -486,18 +488,27 @@ class ProductViewSet(viewsets.ModelViewSet):
 
             if variant_id:
                 variant = product.variants.get(id=variant_id)
-                if new_stock < variant.reserved_stock:
+                # Conditional update: the reserved check runs against the
+                # database, so a stale variant instance cannot clobber it.
+                updated = ProductVariant.objects.filter(
+                    id=variant.id,
+                    reserved_stock__lte=new_stock,
+                ).update(stock=new_stock, updated_at=timezone.now())
+                if not updated:
                     raise ValueError("New stock cannot be less than reserved stock")
-                variant.stock = new_stock
-                variant.save()
             else:
                 product.update_stock(new_stock)
             
             invalidate_product_cache(slug=product.slug)
             serializer = self.get_serializer(product)
             return Response(serializer.data)
-        except (TypeError, ValueError) as e:
-            return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        except (TypeError, ValueError, ValidationError) as e:
+            message = (
+                e.messages[0] if isinstance(e, ValidationError) else str(e)
+            )
+            return Response(
+                {'error': message}, status=status.HTTP_400_BAD_REQUEST
+            )
 
     @action(detail=False, methods=['post'])
     def bulk_action(self, request):
