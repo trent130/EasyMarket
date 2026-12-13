@@ -4,8 +4,11 @@ from decimal import Decimal
 
 import pytest
 
+from marketplace.models import CartItem
 from orders.models import Order, Refund
 from tests.factories import (
+    CartFactory,
+    CartItemFactory,
     CustomUserFactory,
     OrderFactory,
     OrderItemFactory,
@@ -174,6 +177,28 @@ class TestOrderAPI:
             content_type="application/json",
             HTTP_AUTHORIZATION=f"Bearer {token}"
         )
+
+    def test_create_order_clears_cart_lines(self, client):
+        user = CustomUserFactory()
+        product = ProductFactory(stock=5)
+        cart = CartFactory(user=user)
+        CartItemFactory(cart=cart, product=product, quantity=1)
+
+        resp = self._create_order(client, user, product)
+
+        assert resp.status_code == 201
+        assert not CartItem.objects.filter(cart=cart).exists()
+
+    def test_failed_order_keeps_cart_lines(self, client):
+        user = CustomUserFactory()
+        product = ProductFactory(stock=1)
+        cart = CartFactory(user=user)
+        CartItemFactory(cart=cart, product=product, quantity=1)
+
+        resp = self._create_order(client, user, product, quantity=2)
+
+        assert resp.status_code == 400
+        assert CartItem.objects.filter(cart=cart).exists()
 
     def test_create_order_reserves_stock(self, client):
         user = CustomUserFactory()
