@@ -28,7 +28,11 @@ from .serializers import (
     AdminDashboardSerializer,
     AdminOrderSerializer,
     AdminProductSerializer,
+    AdminRecentOrderSerializer,
+    AdminUserCreateSerializer,
     AdminUserSerializer,
+    AdminUserSummarySerializer,
+    AdminUserUpdateSerializer,
     AnalyticsSerializer,
     AuditLogSerializer,
     ReportSerializer,
@@ -134,7 +138,12 @@ def admin_home(request):
 @api_view(['GET'])
 @permission_classes([IsAdminUser])
 def dashboard_data(request):
-    """Get admin dashboard statistics"""
+    """Get admin dashboard statistics.
+
+    ``active_users`` is the number of distinct users with an active
+    UserSession seen in the last 30 days - a real activity metric rather
+    than the hardcoded 0 the dashboard used to show.
+    """
     try:
         # Calculate date ranges
         today = timezone.now().date()
@@ -147,6 +156,17 @@ def dashboard_data(request):
         total_revenue = Order.objects.filter(
             payment_status=True
         ).aggregate(total=Sum('total_amount'))['total'] or 0
+
+        # Counted from the whole table, not from the capped recent list.
+        pending_orders = Order.objects.filter(status='pending').count()
+
+        # Active users: distinct users with an active session in the last
+        # 30 days (UserSession.last_active is refreshed on token use).
+        active_since = timezone.now() - timedelta(days=30)
+        active_users = CustomUser.objects.filter(
+            user_sessions__is_active=True,
+            user_sessions__last_active__gte=active_since,
+        ).distinct().count()
 
         pending_verifications = VerificationRequest.objects.filter(
             status='pending'
@@ -161,7 +181,7 @@ def dashboard_data(request):
         # Recent orders (last 7 days)
         recent_orders = Order.objects.filter(
             created_at__gte=last_7_days
-        ).order_by('-created_at')[:5]
+        ).select_related('user').order_by('-created_at')[:5]
 
         # Revenue chart data (last 30 days)
         revenue_chart = []
@@ -195,8 +215,10 @@ def dashboard_data(request):
             'total_revenue': total_revenue,
             'pending_verifications': pending_verifications,
             'pending_reports': pending_reports,
+            'pending_orders': pending_orders,
+            'active_users': active_users,
             'recent_users': AdminUserSerializer(recent_users, many=True).data,
-            'recent_orders': AdminOrderSerializer(recent_orders, many=True).data,
+            'recent_orders': AdminRecentOrderSerializer(recent_orders, many=True).data,
             'revenue_chart': revenue_chart,
             'user_growth_chart': user_growth_chart
         }
@@ -211,10 +233,33 @@ def dashboard_data(request):
         )
 
 
-@api_view(['GET'])
+@api_view(['GET', 'POST'])
 @permission_classes([IsAdminUser])
 def admin_users_list(request):
-    """Get users list with filtering and pagination"""
+    """List users (GET) or create one (POST).
+
+    POST body: ``{username, email, password, first_name?, last_name?,
+    user_type?}``. ``user_type`` is limited to customer/student/admin and
+    defaults to student. Responds 201 with the compact user payload.
+    """
+    if request.method == 'POST':
+        serializer = AdminUserCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        user = serializer.save()
+        AuditLog.objects.create(
+            user=request.user,
+            action='create',
+            model_name='CustomUser',
+            object_id=str(user.id),
+            object_repr=str(user),
+            changes={'username': user.username, 'user_type': user.user_type},
+            ip_address=request.META.get('REMOTE_ADDR'),
+        )
+        return Response(
+            AdminUserSummarySerializer(user).data,
+            status=status.HTTP_201_CREATED,
+        )
+
     try:
         queryset = CustomUser.objects.all().order_by('-date_joined')
 
@@ -258,6 +303,68 @@ def admin_users_list(request):
             {'error': str(e)},
             status=status.HTTP_500_INTERNAL_SERVER_ERROR
         )
+
+
+@api_view(['GET', 'PATCH'])
+@permission_classes([IsAdminUser])
+def admin_user_detail(request, pk):
+    """Read (GET) or update (PATCH) a single user.
+
+    PATCH accepts ``user_type``, ``is_active``, ``first_name`` and
+    ``last_name``. Safety rules: you cannot deactivate or re-role your own
+    account, and the admin role always keeps at least one active holder.
+    """
+    user = get_object_or_404(CustomUser, pk=pk)
+
+    if request.method == 'GET':
+        return Response(AdminUserSummarySerializer(user).data)
+
+    serializer = AdminUserUpdateSerializer(data=request.data, partial=True)
+    serializer.is_valid(raise_exception=True)
+    changes = serializer.validated_data
+
+    if user == request.user:
+        if changes.get('is_active') is False:
+            return Response(
+                {'error': 'You cannot deactivate your own account.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if 'user_type' in changes and changes['user_type'] != user.user_type:
+            return Response(
+                {'error': 'You cannot change your own role.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+    # Last-admin protection: the admin role must keep an active holder.
+    new_user_type = changes.get('user_type', user.user_type)
+    new_is_active = changes.get('is_active', user.is_active)
+    if user.user_type == 'admin' and user.is_active:
+        if not (new_user_type == 'admin' and new_is_active):
+            other_admins = CustomUser.objects.filter(
+                user_type='admin', is_active=True
+            ).exclude(pk=user.pk)
+            if not other_admins.exists():
+                return Response(
+                    {'error': 'Cannot remove the last active admin account.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+    if changes:
+        for field, value in changes.items():
+            setattr(user, field, value)
+        user.save(update_fields=list(changes))
+
+        AuditLog.objects.create(
+            user=request.user,
+            action='update',
+            model_name='CustomUser',
+            object_id=str(user.id),
+            object_repr=str(user),
+            changes=dict(changes),
+            ip_address=request.META.get('REMOTE_ADDR'),
+        )
+
+    return Response(AdminUserSummarySerializer(user).data)
 
 
 @api_view(['PUT'])
@@ -1125,6 +1232,29 @@ def analytics_dashboard(request):
         prev_conv = (prev_count / total_users * 100) if total_users else 0
         conv_change = conv_rate - prev_conv
 
+        # Customer lifetime value: all-time paid revenue per customer who
+        # has ever paid. It is a historical average, not a prediction.
+        paid_orders = Order.objects.filter(payment_status=True)
+        paying_users = (
+            paid_orders.exclude(user__isnull=True).values('user').distinct().count()
+        )
+        lifetime_revenue = float(
+            paid_orders.aggregate(total=Sum('total_amount'))['total'] or 0
+        )
+        clv = lifetime_revenue / paying_users if paying_users else 0
+
+        # Change in that average attributable to this period: the same
+        # average computed without this period's paid orders is the baseline.
+        prior_paid = paid_orders.exclude(created_at__date__gte=start_date)
+        prior_paying = (
+            prior_paid.exclude(user__isnull=True).values('user').distinct().count()
+        )
+        prior_revenue = float(
+            prior_paid.aggregate(total=Sum('total_amount'))['total'] or 0
+        )
+        prior_clv = prior_revenue / prior_paying if prior_paying else 0
+        clv_change = ((clv - prior_clv) / prior_clv * 100) if prior_clv else 0
+
         return Response({
             'sales_data': sales_data,
             'category_data': category_data,
@@ -1134,10 +1264,13 @@ def analytics_dashboard(request):
                 'aov_change': round(aov_change, 1),
                 'conversion_rate': round(conv_rate, 1),
                 'conversion_change': round(conv_change, 1),
-                'customer_acquisition_cost': 0,
-                'cac_change': 0,
-                'customer_lifetime_value': round(aov * 3, 2),
-                'clv_change': round(aov_change, 1),
+                # No marketing spend is recorded anywhere in the system, so
+                # acquisition cost cannot be measured; null marks it as
+                # unknown instead of presenting an invented 0.
+                'customer_acquisition_cost': None,
+                'cac_change': None,
+                'customer_lifetime_value': round(clv, 2),
+                'clv_change': round(clv_change, 1),
             },
         })
 
