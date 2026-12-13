@@ -74,12 +74,12 @@ def account_lockout_key(request, identifier):
     Because both sides run the same query with the same tie-break and casing
     rules, the bucket always belongs to the account whose password is checked.
     """
-    from users.authentication import resolve_identifier
+    from users.authentication import normalize_identifier, resolve_identifier
 
     user = resolve_identifier(identifier)
     if user is not None:
         return user_lockout_key(request, user.pk)
-    normalized = (identifier or '').strip().lower()
+    normalized = normalize_identifier(identifier).lower()
     return lockout_key(request, f'identifier:{normalized}')
 
 

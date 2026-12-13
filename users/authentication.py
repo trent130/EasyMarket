@@ -7,6 +7,18 @@ from rest_framework_simplejwt.exceptions import AuthenticationFailed
 CustomUser = get_user_model()
 
 
+def normalize_identifier(identifier):
+    """Coerce an untrusted identifier to the stripped string used for lookup.
+
+    DRF trims string fields before authenticating, so the pre-auth lockout must
+    trim too or a padded spelling would get its own bucket. Non-string values
+    (arbitrary JSON) are stringified instead of crashing the request.
+    """
+    if identifier is None:
+        return ''
+    return str(identifier).strip()
+
+
 def resolve_identifier(identifier):
     """Resolve a username-or-email identifier to the one account it names.
 
@@ -24,6 +36,7 @@ def resolve_identifier(identifier):
     the pre-authentication lockout key, so failures are always counted against
     the account whose credentials ``authenticate`` checks, for any spelling.
     """
+    identifier = normalize_identifier(identifier)
     if not identifier:
         return None
     user = CustomUser.objects.filter(email=identifier).first()
