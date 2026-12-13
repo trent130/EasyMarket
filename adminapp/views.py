@@ -1,13 +1,16 @@
+import re
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import psutil
+from django.conf import settings
 from django.contrib.admin.models import LogEntry
 from django.contrib.auth import get_user_model
 from django.contrib.auth.decorators import user_passes_test
 from django.contrib.auth.mixins import LoginRequiredMixin, UserPassesTestMixin
 from django.contrib.auth.models import Group, Permission
+from django.core.management import call_command
 from django.core.paginator import Paginator
 from django.db import transaction
 from django.db.models import Count, Q, Sum
@@ -1182,70 +1185,98 @@ def system_health(request):
         )
 
 
+_BACKUP_ID_RE = re.compile(r'^[0-9A-Za-z_]+$')
+
+# A full database dump contains every user's data, so backups live under the
+# private media prefix: they are never served publicly and only the admin API
+# can read them back.
+def _backup_dir():
+    return Path(settings.MEDIA_ROOT) / settings.MEDIA_PRIVATE_PREFIX / 'backups'
+
+
+def _backup_path(backup_id):
+    """Resolve a backup id, rejecting anything that could escape the dir."""
+    if not _BACKUP_ID_RE.match(backup_id or ''):
+        raise Http404
+    return _backup_dir() / f'{backup_id}.json'
+
+
 @api_view(['POST'])
 @permission_classes([IsAdminUser])
 def create_backup(request):
-    """Create system backup"""
+    """Write a JSON dump of the database into the private media storage."""
+    backup_id = f"backup_{timezone.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
+    backup_dir = _backup_dir()
+    path = backup_dir / f'{backup_id}.json'
     try:
-        # This is a simplified backup creation
-        # In a real implementation, you would use Django's dumpdata command
-        # or implement a proper backup strategy
-
-        backup_id = f"backup_{timezone.now().strftime('%Y%m%d_%H%M%S')}"
-
-        # Log the action
-        AuditLog.objects.create(
-            user=request.user,
-            action='create',
-            model_name='Backup',
-            object_id=backup_id,
-            object_repr=f"System Backup {backup_id}",
-            changes={'created_by': request.user.username},
-            ip_address=request.META.get('REMOTE_ADDR')
-        )
-
-        return Response({
-            'message': 'Backup created successfully',
-            'backup_id': backup_id,
-            'created_at': timezone.now().isoformat()
-        })
-
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        with path.open('w', encoding='utf-8') as dump:
+            call_command(
+                'dumpdata',
+                # Recreated by migrate/post_migrate on restore; dumping them
+                # would collide with the rows already in the database.
+                exclude=['contenttypes', 'auth.permission', 'sessions', 'admin.logentry'],
+                indent=2,
+                stdout=dump,
+            )
     except Exception as e:
+        path.unlink(missing_ok=True)
         return Response(
             {'error': str(e)},
             status=status.HTTP_500_INTERNAL_SERVER_ERROR
         )
+
+    AuditLog.objects.create(
+        user=request.user,
+        action='create',
+        model_name='Backup',
+        object_id=backup_id,
+        object_repr=f"System Backup {backup_id}",
+        changes={'created_by': request.user.username},
+        ip_address=request.META.get('REMOTE_ADDR')
+    )
+
+    return Response({
+        'message': 'Backup created successfully',
+        'backup_id': backup_id,
+        'created_at': timezone.now().isoformat(),
+        'size': path.stat().st_size,
+    })
 
 
 @api_view(['POST'])
 @permission_classes([IsAdminUser])
 def restore_backup(request, backup_id):
-    """Restore system backup"""
-    try:
-        # This is a simplified backup restoration
-        # In a real implementation, you would implement proper backup restoration
-
-        # Log the action
-        AuditLog.objects.create(
-            user=request.user,
-            action='import',
-            model_name='Backup',
-            object_id=backup_id,
-            object_repr=f"System Backup Restore {backup_id}",
-            changes={'restored_by': request.user.username},
-            ip_address=request.META.get('REMOTE_ADDR')
+    """Restore a backup written by create_backup (JSON dumpdata fixture)."""
+    path = _backup_path(backup_id)
+    if not path.is_file():
+        return Response(
+            {'error': f'Backup {backup_id} not found'},
+            status=status.HTTP_404_NOT_FOUND
         )
 
-        return Response({
-            'message': f'Backup {backup_id} restored successfully',
-            'restored_at': timezone.now().isoformat()
-        })
-
+    try:
+        call_command('loaddata', str(path), verbosity=0)
     except Exception as e:
         return Response(
             {'error': str(e)},
             status=status.HTTP_500_INTERNAL_SERVER_ERROR
         )
+
+    AuditLog.objects.create(
+        user=request.user,
+        action='import',
+        model_name='Backup',
+        object_id=backup_id,
+        object_repr=f"System Backup Restore {backup_id}",
+        changes={'restored_by': request.user.username},
+        ip_address=request.META.get('REMOTE_ADDR')
+    )
+
+    return Response({
+        'message': f'Backup {backup_id} restored successfully',
+        'restored_at': timezone.now().isoformat()
+    })
 
 
 @api_view(['GET'])
