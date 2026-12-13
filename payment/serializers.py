@@ -108,9 +108,10 @@ class RefundSerializer(serializers.Serializer):
             raise serializers.ValidationError(
                 "Can only refund completed transactions"
             )
-        if data.get('amount') and data['amount'] > transaction.amount:
+        remaining = transaction.amount - transaction.refunded_amount
+        if data.get('amount') and data['amount'] > remaining:
             raise serializers.ValidationError(
-                "Refund amount cannot exceed transaction amount"
+                "Refund amount cannot exceed the remaining refundable amount"
             )
         return data
 
