@@ -1617,6 +1617,77 @@ class TestStrandedPayments:
         assert order.status == 'pending'
 
 
+    def test_success_callback_with_a_missing_order_is_recorded(self, client):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='R-MISSING',
+        )
+        order.delete()
+        transaction.refresh_from_db()
+        assert transaction.order_id is None
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            response = client.post(
+                '/api/payment/mpesa-callback/',
+                self._success_payload('R-MISSING', transaction.amount, 'R-GONE'),
+                content_type='application/json',
+            )
+
+        assert response.status_code == 200
+        transaction.refresh_from_db()
+        assert transaction.mpesa_receipt == 'R-GONE'
+        assert transaction.refund_required is True
+        assert PaymentAuditLog.objects.filter(
+            transaction=transaction, action='refund_required'
+        ).exists()
+
+    def test_reversal_timeout_keeps_the_claim_for_a_later_success(self, client):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_status=True)
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            status='refund_pending',
+            mpesa_receipt='R-TIMEOUT',
+            reversal_conversation_id='CONV-TIMEOUT',
+            refund_amount=Decimal('100.00'),
+        )
+
+        timeout = client.post(
+            '/api/payment/webhooks/mpesa/reversal/',
+            {'Result': {
+                'ConversationID': 'CONV-TIMEOUT',
+                'TransactionID': 'R-TIMEOUT',
+                'ResultCode': 1,
+                'ResultType': 1,
+                'ResultDesc': 'The service request timed out.',
+            }},
+            content_type='application/json',
+        )
+
+        assert timeout.status_code == 200
+        transaction.refresh_from_db()
+        # A timeout is not a rejection: the claim survives so a retry cannot
+        # issue a second reversal for the same money.
+        assert transaction.status == 'refund_pending'
+        assert PaymentAuditLog.objects.filter(
+            transaction=transaction, action='refund_timeout'
+        ).exists()
+
+        client.post(
+            '/api/payment/webhooks/mpesa/reversal/',
+            self._reversal_payload('CONV-TIMEOUT', 'R-TIMEOUT'),
+            content_type='application/json',
+        )
+        transaction.refresh_from_db()
+        assert transaction.status == 'refunded'
+
+
 def _make_stale(transaction, seconds=25 * 60 * 60):
     Transaction.objects.filter(pk=transaction.pk).update(
         timestamp=timezone.now() - timedelta(seconds=seconds)
@@ -1734,6 +1805,19 @@ class TestExpireStalePayments:
 
         transaction.refresh_from_db()
         assert transaction.status == 'failed'
+
+    def test_cash_orders_are_not_canceled(self):
+        from django.core.management import call_command
+
+        order = OrderFactory(status='pending', payment_method='CASH')
+        Order.objects.filter(pk=order.pk).update(
+            created_at=timezone.now() - timedelta(days=2)
+        )
+
+        call_command('expire_stale_payments')
+
+        order.refresh_from_db()
+        assert order.status == 'pending'
 
     def test_cancel_is_allowed_when_the_pending_attempt_is_stale(
         self, client, auth_client

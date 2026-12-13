@@ -41,6 +41,21 @@ def _active_payment_attempts(order):
     )
 
 
+def _has_refundable_charge(order):
+    """Whether deleting the order would lose track of money taken.
+
+    Paid orders and unreversed / still-refundable charges must be refunded
+    (or kept) before the order disappears.
+    """
+    return (
+        order.payment_status
+        or order.transactions.filter(
+            Q(status__in=['completed', 'refund_pending'])
+            | (Q(refund_required=True) & ~Q(status='refunded'))
+        ).exists()
+    )
+
+
 def _queue_refund_after_cancel(order):
     """Leave a refund request behind when an already-paid order is closed.
 
@@ -125,6 +140,13 @@ class OrderViewSet(viewsets.ModelViewSet):
                 # SET_NULL) and its callback could no longer be reconciled.
                 return Response(
                     {'error': 'Cannot delete an order with a payment in progress.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if _has_refundable_charge(order):
+                # Deleting cascades the Refund rows and drops the payment
+                # evidence: the customer's money must be returned first.
+                return Response(
+                    {'error': 'Cannot delete an order with a completed payment; refund it first.'},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
             if order.status != 'canceled':

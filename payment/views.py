@@ -57,6 +57,12 @@ def _mark_payment_completed(
     """
     completed_at = timezone.now()
     with db_transaction.atomic():
+        # Lock the order before its transactions, the same order as the
+        # cancel path, so the two cannot deadlock on PostgreSQL.
+        locked_order = Order.objects.select_for_update().get(
+            id=order.id,
+            user=user,
+        )
         locked_transaction = Transaction.objects.select_for_update().get(
             id=transaction.id,
             user=user,
@@ -64,10 +70,6 @@ def _mark_payment_completed(
         allowed_statuses = {'pending', 'failed'} if reconcile else {'pending'}
         if locked_transaction.status not in allowed_statuses:
             return False
-        locked_order = Order.objects.select_for_update().get(
-            id=order.id,
-            user=user,
-        )
         if locked_order.status in CLOSED_ORDER_STATUSES:
             logger.warning(
                 'Refusing to complete payment %s for closed order %s (%s)',
@@ -221,6 +223,10 @@ def _record_refund_required(transaction, order, mpesa_receipt, reason):
     with db_transaction.atomic():
         locked = Transaction.objects.select_for_update().get(pk=transaction.pk)
         if locked.refund_required:
+            # A later callback may know the receipt the first record did not.
+            if mpesa_receipt and not locked.mpesa_receipt:
+                locked.mpesa_receipt = mpesa_receipt
+                locked.save(update_fields=['mpesa_receipt', 'updated_at'])
             return False
         update_fields = ['refund_required', 'updated_at']
         locked.refund_required = True
@@ -773,14 +779,6 @@ def mpesa_callback(request):
         )
         return Response(status=status.HTTP_200_OK)
 
-    order = _order_for_transaction(transaction)
-    if order is None:
-        logger.error(
-            'M-Pesa callback matched transaction %s but no matching order was found',
-            transaction.transaction_id,
-        )
-        return Response(status=status.HTTP_200_OK)
-
     provider_status = _query_provider_status(transaction)
     if provider_status is None:
         return Response(status=status.HTTP_502_BAD_GATEWAY)
@@ -793,11 +791,25 @@ def mpesa_callback(request):
         )
         return Response(status=status.HTTP_200_OK)
 
+    receipt = _callback_receipt(callback_data)
+    order = _order_for_transaction(transaction)
+    if order is None:
+        # The money was taken but the order is gone: keep the receipt and
+        # make the charge refundable instead of dropping it.
+        logger.error(
+            'M-Pesa callback matched transaction %s but no matching order was found',
+            transaction.transaction_id,
+        )
+        _record_refund_required(
+            transaction, None, receipt, 'order_missing'
+        )
+        return Response(status=status.HTTP_200_OK)
+
     _mark_payment_completed(
         transaction,
         order,
         transaction.user,
-        mpesa_receipt=_callback_receipt(callback_data),
+        mpesa_receipt=receipt,
     )
     return Response(status=status.HTTP_200_OK)
 
@@ -850,6 +862,11 @@ def mpesa_reversal_callback(request):
         result.get('ConversationID') or result.get('OriginatorConversationID')
     )
     result_code = str(result.get('ResultCode'))
+    # Daraja uses ResultType 1 for a queue timeout; a timeout is not a
+    # rejection and must not release the refund claim.
+    is_timeout = str(result.get('ResultType', '0')) == '1' or 'timeout' in str(
+        result.get('ResultDesc') or ''
+    ).lower()
     logger.info(
         'M-Pesa reversal callback ConversationID=%s ResultCode=%s TransactionID=%s',
         conversation_id,
@@ -884,6 +901,21 @@ def mpesa_reversal_callback(request):
                 'receipt for transaction %s',
                 result_transaction_id,
                 locked.transaction_id,
+            )
+            return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
+        if is_timeout:
+            # The reversal may still complete after a timeout. Keep the
+            # claim so a later success callback can finalise it and a retry
+            # cannot issue a second reversal.
+            PaymentAuditLog.objects.create(
+                transaction=locked,
+                order=locked.order,
+                action='refund_timeout',
+                details={
+                    'conversation_id': conversation_id,
+                    'result_code': result_code,
+                    'result_desc': result.get('ResultDesc'),
+                },
             )
             return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
         order = locked.order or _order_for_transaction(locked)
