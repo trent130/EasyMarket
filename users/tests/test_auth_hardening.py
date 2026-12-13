@@ -617,6 +617,109 @@ class TestThrottlingAndLockout:
         )
         assert resp.status_code == 429
 
+    def test_password_success_does_not_reset_challenge_failures(self, client):
+        cache.clear()
+        secret = pyotp.random_base32()
+        student = make_student(
+            email='keepcount@example.com', username='keepcount',
+            enable_2fa=True, secret=secret,
+        )
+        challenge = challenge_for(client, student)
+        for _ in range(4):
+            resp = client.post(
+                '/api/users/auth/2fa/challenge/',
+                {'challenge_token': challenge, 'token': wrong_totp(secret)},
+                content_type='application/json',
+            )
+            assert resp.status_code == 401
+
+        # A correct password is only the first factor: it must not clear the
+        # shared bucket.
+        resp = client.post(
+            '/api/users/auth/signin/',
+            {'username_or_email': student.user.email, 'password': PASSWORD},
+            content_type='application/json',
+        )
+        assert resp.status_code == 200
+        assert resp.json()['requires_2fa'] is True
+        challenge = resp.json()['challenge_token']
+
+        resp = client.post(
+            '/api/users/auth/2fa/challenge/',
+            {'challenge_token': challenge, 'token': wrong_totp(secret)},
+            content_type='application/json',
+        )
+        assert resp.status_code == 401
+        # Fifth failure locked it: even the valid code is refused now.
+        resp = client.post(
+            '/api/users/auth/2fa/challenge/',
+            {'challenge_token': challenge, 'token': pyotp.TOTP(secret).now()},
+            content_type='application/json',
+        )
+        assert resp.status_code == 429
+
+    def test_token_success_does_not_reset_challenge_failures(self, client):
+        cache.clear()
+        secret = pyotp.random_base32()
+        student = make_student(
+            email='keepcount2@example.com', username='keepcount2',
+            enable_2fa=True, secret=secret,
+        )
+        challenge = challenge_for(client, student)
+        for _ in range(4):
+            client.post(
+                '/api/users/auth/2fa/challenge/',
+                {'challenge_token': challenge, 'token': wrong_totp(secret)},
+                content_type='application/json',
+            )
+
+        resp = client.post(
+            '/api/users/auth/token/',
+            {'email': student.user.email, 'password': PASSWORD},
+            content_type='application/json',
+        )
+        assert resp.status_code == 200
+        assert resp.json()['requires_2fa'] is True
+        challenge = resp.json()['challenge_token']
+
+        resp = client.post(
+            '/api/users/auth/2fa/challenge/',
+            {'challenge_token': challenge, 'token': wrong_totp(secret)},
+            content_type='application/json',
+        )
+        assert resp.status_code == 401
+        resp = client.post(
+            '/api/users/auth/2fa/challenge/',
+            {'challenge_token': challenge, 'token': pyotp.TOTP(secret).now()},
+            content_type='application/json',
+        )
+        assert resp.status_code == 429
+
+    def test_password_success_clears_when_2fa_is_disabled(self, client):
+        cache.clear()
+        student = make_student(email='clear@example.com', username='clearuser')
+        for _ in range(4):
+            client.post(
+                '/api/users/auth/signin/',
+                {'username_or_email': student.user.username, 'password': 'wrong-password'},
+                content_type='application/json',
+            )
+
+        resp = client.post(
+            '/api/users/auth/signin/',
+            {'username_or_email': student.user.username, 'password': PASSWORD},
+            content_type='application/json',
+        )
+        assert resp.status_code == 200
+
+        # Count restarted at 1, so this is a 400, not a lockout.
+        resp = client.post(
+            '/api/users/auth/signin/',
+            {'username_or_email': student.user.username, 'password': 'wrong-password'},
+            content_type='application/json',
+        )
+        assert resp.status_code == 400
+
     def test_signin_is_throttled_per_ip(self, client):
         for i in range(10):
             resp = client.post(
@@ -876,13 +979,33 @@ class TestAccountLockoutKey:
             request, 'mixed@example.com'
         )
 
-    def test_email_match_wins_a_username_email_collision(self, rf):
-        CustomUserFactory(username='collision@example.com', email='first@example.com')
-        second = CustomUserFactory(username='second', email='collision@example.com')
+    def test_collision_bucket_matches_the_account_authenticate_checks(self, rf):
+        import uuid
+
+        # The email owner has the higher pk, so email-first resolution and
+        # pk-order resolution disagree unless both use the same tie-break.
+        first = CustomUserFactory(
+            id=uuid.UUID('00000000-0000-0000-0000-000000000001'),
+            username='collision@example.com',
+            email='first@example.com',
+        )
+        second = CustomUserFactory(
+            id=uuid.UUID('00000000-0000-0000-0000-000000000002'),
+            username='second',
+            email='collision@example.com',
+        )
+        expected_pk = min(first.pk, second.pk)
         request = rf.get('/')
 
+        # authenticate() and the pre-auth lockout resolver pick the same row
+        # (lowest pk), so the bucket punished is the one whose password is
+        # checked.
+        resolved = EmailOrUsernameModelBackend().authenticate(
+            request=None, username='collision@example.com', password='testpass123'
+        )
+        assert resolved.pk == expected_pk
         assert account_lockout_key(request, 'collision@example.com') == lockout_key(
-            request, f'user:{second.pk}'
+            request, f'user:{expected_pk}'
         )
 
 
