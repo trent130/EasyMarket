@@ -12,11 +12,12 @@ class EmailOrUsernameModelBackend(ModelBackend):
             username = kwargs.get(CustomUser.USERNAME_FIELD)
         if username is None or password is None:
             return None
-        # One query for either identifier; .first() keeps duplicate-safe behavior
-        # (email is unique, but usernames could collide with another user's email).
+        # One query for either identifier. Ordering by pk makes the collision
+        # case (one user's username equals another user's email) deterministic
+        # and identical to the pre-auth lockout resolver in utils.lockout.
         user = CustomUser.objects.filter(
             Q(username=username) | Q(email=username)
-        ).first()
+        ).order_by('pk').first()
         if user is None:
             # Run the password hasher anyway so a missing account takes the
             # same time as a wrong password (prevents enumeration by timing).

@@ -218,13 +218,18 @@ def signin(request):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
     user = serializer.validated_data['user']
-    clear_failures(key)
 
     if requires_2fa(user):
+        # Do not clear the shared lockout bucket here: the password is only
+        # half of the authentication, and clearing would reset the 2FA
+        # challenge budget on every password success. The challenge endpoint
+        # clears it once the second factor is verified.
         return Response(
             {'requires_2fa': True, 'challenge_token': create_challenge_token(user)},
             status=status.HTTP_200_OK,
         )
+
+    clear_failures(key)
 
     refresh = _issue_tokens(user)
     _record_session(request, user, refresh)
@@ -874,7 +879,10 @@ class CustomTokenObtainPairView(TokenObtainPairView):
                 {'error': 'Invalid credentials'},
                 status=status.HTTP_401_UNAUTHORIZED,
             )
-        clear_failures(key)
+        if not serializer.validated_data.get('requires_2fa'):
+            # Password-only success must not reset the 2FA challenge budget;
+            # the challenge endpoint clears the shared bucket after 2FA.
+            clear_failures(key)
         return Response(serializer.validated_data)
 
 
