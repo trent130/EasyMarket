@@ -598,6 +598,30 @@ class TestThrottlingAndLockout:
         )
         assert resp.status_code == 429
 
+    def test_padded_email_failures_share_the_exact_email_bucket(self, client):
+        cache.clear()
+        student = make_student(email='padded@example.com', username='paddeduser')
+
+        # DRF trims the field before authenticating, so the padded spelling
+        # checks the same account and must spend the same attempt budget.
+        for _ in range(5):
+            resp = client.post(
+                '/api/users/auth/signin/',
+                {
+                    'username_or_email': f'  {student.user.email}  ',
+                    'password': 'wrong-password',
+                },
+                content_type='application/json',
+            )
+            assert resp.status_code == 400
+
+        resp = client.post(
+            '/api/users/auth/signin/',
+            {'username_or_email': student.user.email, 'password': PASSWORD},
+            content_type='application/json',
+        )
+        assert resp.status_code == 429
+
     def test_token_view_username_rotation_does_not_bypass_lockout(self, client):
         cache.clear()
         student = make_student(email='rotate@example.com', username='rotateuser')
@@ -1168,6 +1192,14 @@ class TestAccountLockoutKey:
         assert resolved.pk == email_owner.pk
         assert account_lockout_key(request, 'shared@example.com') == user_lockout_key(
             request, resolved.pk
+        )
+
+    def test_non_string_identifier_is_normalized_instead_of_crashing(self, rf):
+        request = rf.get('/')
+
+        assert account_lockout_key(request, 12345) == account_lockout_key(request, '12345')
+        assert account_lockout_key(request, ['12345']) == account_lockout_key(
+            request, "['12345']"
         )
 
     def test_exact_match_wins_over_case_variant(self, rf):
