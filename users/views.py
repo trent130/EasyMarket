@@ -861,9 +861,12 @@ class CustomTokenObtainPairView(TokenObtainPairView):
     throttle_classes = [TokenObtainThrottle]
 
     def post(self, request, *args, **kwargs):
+        # Key on the field the serializer authenticates (USERNAME_FIELD), not
+        # on any extra untrusted field: a caller can rotate `username` while
+        # the password being checked belongs to the email account.
         key = account_lockout_key(
             request,
-            request.data.get('username', '') or request.data.get('email', ''),
+            request.data.get(CustomUser.USERNAME_FIELD, ''),
         )
         if is_locked_out(key):
             return Response(

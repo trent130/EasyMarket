@@ -593,6 +593,56 @@ class TestThrottlingAndLockout:
         )
         assert resp.status_code == 429
 
+    def test_token_view_username_rotation_does_not_bypass_lockout(self, client):
+        cache.clear()
+        student = make_student(email='rotate@example.com', username='rotateuser')
+
+        # The token endpoint authenticates on the email field. A rotating
+        # extra `username` must not steer failures to a decoy bucket.
+        for i in range(5):
+            resp = client.post(
+                '/api/users/auth/token/',
+                {
+                    'username': f'decoy-{i}',
+                    'email': student.user.email,
+                    'password': 'wrong-password',
+                },
+                content_type='application/json',
+            )
+            assert resp.status_code == 401
+
+        resp = client.post(
+            '/api/users/auth/token/',
+            {'email': student.user.email, 'password': PASSWORD},
+            content_type='application/json',
+        )
+        assert resp.status_code == 429
+
+    def test_token_view_email_rotation_does_not_lock_the_constant_username(self, client):
+        cache.clear()
+        student = make_student(email='steady@example.com', username='steadyuser')
+
+        # Authentication uses the email; rotating it must not punish the
+        # account named by the constant `username` field.
+        for i in range(5):
+            resp = client.post(
+                '/api/users/auth/token/',
+                {
+                    'username': student.user.username,
+                    'email': f'decoy-{i}@example.com',
+                    'password': 'wrong-password',
+                },
+                content_type='application/json',
+            )
+            assert resp.status_code == 401
+
+        resp = client.post(
+            '/api/users/auth/token/',
+            {'email': student.user.email, 'password': PASSWORD},
+            content_type='application/json',
+        )
+        assert resp.status_code == 200
+
     def test_challenge_failures_lock_signin_for_the_same_account(self, client):
         cache.clear()
         secret = pyotp.random_base32()
