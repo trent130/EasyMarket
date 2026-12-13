@@ -6,6 +6,7 @@ import pytest
 
 from marketplace.models import CartItem
 from orders.models import Order, Refund
+from products.models import Product
 from tests.factories import (
     CartFactory,
     CartItemFactory,
@@ -96,6 +97,44 @@ class TestStockReservation:
         assert product.reserved_stock == 5
         assert order_a.stock_reserved is False
         assert order_b.stock_reserved is True
+
+    def test_release_keeps_flag_when_a_line_cannot_be_released(self):
+        product_a = ProductFactory(stock=10)
+        product_b = ProductFactory(stock=10)
+        order = OrderFactory(stock_reserved=True)
+        OrderItemFactory(order=order, product=product_a, quantity=2)
+        OrderItemFactory(order=order, product=product_b, quantity=2)
+        product_a.reserve_stock(2)
+        product_b.reserve_stock(2)
+        # product_b lost one unit of its reservation elsewhere.
+        Product.objects.filter(pk=product_b.pk).update(reserved_stock=1)
+
+        released = order.release_reserved_stock()
+
+        order.refresh_from_db()
+        product_a.refresh_from_db()
+        product_b.refresh_from_db()
+        assert released == 1
+        assert product_a.reserved_stock == 0
+        # The failed line is neither swallowed nor followed by clearing the
+        # flag: the order keeps it for reconciliation.
+        assert product_b.reserved_stock == 1
+        assert order.stock_reserved is True
+
+    def test_consume_reservation_is_idempotent(self):
+        product = ProductFactory(stock=10)
+        order = OrderFactory(stock_reserved=True)
+        OrderItemFactory(order=order, product=product, quantity=2)
+        product.reserve_stock(2)
+
+        order.consume_reserved_stock()
+        order.consume_reserved_stock()
+
+        product.refresh_from_db()
+        order.refresh_from_db()
+        assert product.stock == 8
+        assert product.reserved_stock == 0
+        assert order.stock_reserved is False
 
 
 class TestShippingAddress:
@@ -275,6 +314,29 @@ class TestOrderAPI:
         assert resp.status_code == 200
         product.refresh_from_db()
         assert product.reserved_stock == 0
+
+    def test_cancel_releases_reservation_without_changing_stock(self, client):
+        user = CustomUserFactory()
+        product = ProductFactory(stock=5)
+        created = self._create_order(client, user, product, quantity=2)
+        assert created.status_code == 201
+        order_id = created.json()['id']
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(user)
+
+        resp = client.post(
+            f"/api/orders/orders/{order_id}/cancel/",
+            {"reason": "Changed my mind"},
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {token}"
+        )
+
+        assert resp.status_code == 200
+        product.refresh_from_db()
+        order = Order.objects.get(id=order_id)
+        assert product.stock == 5
+        assert product.reserved_stock == 0
+        assert order.stock_reserved is False
 
     def test_delete_order_releases_stock(self, client):
         user = CustomUserFactory()

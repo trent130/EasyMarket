@@ -1,3 +1,4 @@
+import logging
 import uuid
 from decimal import Decimal
 
@@ -5,6 +6,10 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
+from django.db.models import F
+from django.utils import timezone
+
+logger = logging.getLogger(__name__)
 
 
 class ShippingAddress(models.Model):
@@ -97,7 +102,9 @@ class Order(models.Model):
 
         Idempotent per order: the ``stock_reserved`` flag is checked and
         cleared while the order row is locked, so calling this twice cannot
-        release another order's reservation.
+        release another order's reservation. The flag is only cleared when
+        every line was released; failures are logged and leave it set so the
+        inconsistency can be reconciled.
         """
         from django.db import transaction as db_transaction
 
@@ -106,18 +113,80 @@ class Order(models.Model):
             if not locked.stock_reserved:
                 return 0
             released = 0
+            failed = []
             # Consistent product order avoids deadlocks with concurrent
             # releases of overlapping orders.
             for item in locked.items.select_related('product').order_by('product_id'):
                 try:
                     if item.product.release_stock(item.quantity):
                         released += 1
+                    else:
+                        failed.append(item.product_id)
                 except ValidationError:
-                    continue
+                    failed.append(item.product_id)
+                    logger.exception(
+                        'Could not release stock for product %s on order %s',
+                        item.product_id,
+                        locked.pk,
+                    )
+            if failed:
+                logger.error(
+                    'Order %s keeps its reservation flag: %s line(s) not '
+                    'released (products %s).',
+                    locked.pk,
+                    len(failed),
+                    failed,
+                )
+                return released
             locked.stock_reserved = False
             locked.save(update_fields=['stock_reserved'])
             self.stock_reserved = False
             return released
+
+    def consume_reserved_stock(self):
+        """Turn this order's reservation into a completed sale.
+
+        For every item both ``stock`` and ``reserved_stock`` drop by the
+        ordered quantity. Idempotent per order through the ``stock_reserved``
+        flag, which is only cleared when every line was consumed.
+        """
+        from django.db import transaction as db_transaction
+
+        from products.models import Product
+
+        with db_transaction.atomic():
+            locked = Order.objects.select_for_update().get(pk=self.pk)
+            if not locked.stock_reserved:
+                return 0
+            consumed = 0
+            failed = []
+            for item in locked.items.order_by('product_id'):
+                updated = Product.objects.filter(
+                    id=item.product_id,
+                    stock__gte=item.quantity,
+                    reserved_stock__gte=item.quantity,
+                ).update(
+                    stock=F('stock') - item.quantity,
+                    reserved_stock=F('reserved_stock') - item.quantity,
+                    last_stock_update=timezone.now(),
+                )
+                if updated:
+                    consumed += 1
+                else:
+                    failed.append(item.product_id)
+            if failed:
+                logger.error(
+                    'Order %s keeps its reservation flag: %s line(s) not '
+                    'consumed (products %s).',
+                    locked.pk,
+                    len(failed),
+                    failed,
+                )
+                return consumed
+            locked.stock_reserved = False
+            locked.save(update_fields=['stock_reserved'])
+            self.stock_reserved = False
+            return consumed
 
 
 class OrderItem(models.Model):
