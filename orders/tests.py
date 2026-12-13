@@ -295,6 +295,18 @@ class TestOrderAPI:
         assert product.reserved_stock == 0
         assert not Order.objects.filter(id=order_id).exists()
 
+    def test_delete_order_with_refund_returns_400(self, client, jwt_client_factory):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user)
+        Refund.objects.create(order=order, reason='Customer request')
+
+        resp = jwt_client_factory(user).delete(f"/api/orders/orders/{order.id}/")
+
+        assert resp.status_code == 400
+        assert 'refund' in resp.json()['error'].lower()
+        assert Order.objects.filter(id=order.id).exists()
+        assert Refund.objects.filter(order=order).exists()
+
     def test_admin_cannot_cancel_order_with_pending_payment(self, client):
         admin = CustomUserFactory(is_staff=True)
         order = OrderFactory(user=admin, status="pending")
@@ -598,6 +610,27 @@ class TestOrderAdminDelete:
         assert not Order.objects.filter(id=order.id).exists()
         product.refresh_from_db()
         assert product.reserved_stock == 0
+
+    def test_bulk_delete_keeps_an_order_with_a_refund(self, client, jwt_client_factory):
+        staff = CustomUserFactory(is_staff=True, is_superuser=True)
+        product = ProductFactory(stock=5)
+        order = self._create_order(jwt_client_factory, staff, product)
+        Refund.objects.create(order=order, reason='Customer request')
+
+        client.force_login(staff)
+        response = client.post(
+            '/admin/orders/order/',
+            {
+                'action': 'delete_selected_orders',
+                '_selected_action': [order.id],
+            },
+        )
+
+        assert response.status_code in (200, 302)
+        assert Order.objects.filter(id=order.id).exists()
+        # The stock release was rolled back together with the failed delete.
+        product.refresh_from_db()
+        assert product.reserved_stock == 2
 
 
 class TestOrderListFilters:

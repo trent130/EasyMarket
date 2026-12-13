@@ -119,6 +119,15 @@ class TestUtilitiesFailClosed:
         with pytest.raises(AuthBackendUnavailable):
             lockout.is_locked_out('auth-lockout:1.2.3.4:user:1')
 
+    def test_programming_errors_are_not_masked_as_503(self, monkeypatch):
+        def broken(*args, **kwargs):
+            raise AttributeError('bug in caller')
+
+        monkeypatch.setattr(caches['security'], 'get', broken)
+
+        with pytest.raises(AttributeError):
+            lockout.is_locked_out('auth-lockout:1.2.3.4:user:1')
+
 
 class TestSessionsSurviveOutage:
     def test_sessions_are_database_backed(self):
