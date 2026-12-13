@@ -71,6 +71,10 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
+        if options['resolve'] and not options['transaction']:
+            # Resolving is a money decision based on evidence checked
+            # elsewhere: never apply one outcome to every stale claim.
+            raise CommandError('--resolve requires --transaction.')
         claims = Transaction.objects.filter(status='refund_pending')
         if options['transaction']:
             claims = claims.filter(transaction_id=options['transaction'])

@@ -27,6 +27,10 @@ from payment.views import (
 )
 
 DEFAULT_TTL_SECONDS = 24 * 60 * 60
+# Space out provider queries for unconfirmed successes and stop after a week:
+# without a bound every run would keep querying Daraja forever.
+UNVERIFIED_RETRY_INTERVAL_SECONDS = 60 * 60
+UNVERIFIED_RETRY_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 
 
 class Command(BaseCommand):
@@ -100,36 +104,65 @@ class Command(BaseCommand):
         """Re-query failed attempts that kept an unconfirmed success callback.
 
         A success callback received while Daraja was unreachable is stored as
-        evidence (receipt + audit row) instead of being dropped. Retry the
-        provider query on every run and only act on a definitive answer;
-        unknown answers are retried again next time.
+        evidence (receipt + audit row) instead of being dropped. The provider
+        query is retried with a minimum interval, gives up after a week and
+        only acts on a definitive answer.
         """
         reconciled = 0
+        now = timezone.now()
+        max_age = getattr(
+            settings,
+            'PAYMENT_UNVERIFIED_RETRY_SECONDS',
+            UNVERIFIED_RETRY_MAX_AGE_SECONDS,
+        )
         candidates = Transaction.objects.filter(
             status='failed', audit_logs__action='unverified_success'
         ).distinct()
         for attempt in candidates.iterator():
-            latest_action = (
-                attempt.audit_logs.order_by('-created_at')
-                .values_list('action', flat=True)
-                .first()
-            )
-            if latest_action != 'unverified_success':
+            success_audit = attempt.audit_logs.filter(
+                action='unverified_success'
+            ).first()
+            if success_audit is None:
+                continue
+            if attempt.audit_logs.filter(
+                action__in=(
+                    'unverified_success_closed',
+                    'unverified_success_expired',
+                ),
+                created_at__gt=success_audit.created_at,
+            ).exists():
+                continue
+            age = (now - success_audit.created_at).total_seconds()
+            if age > max_age:
+                PaymentAuditLog.objects.create(
+                    transaction=attempt,
+                    order=attempt.order,
+                    action='unverified_success_expired',
+                    details={'age_seconds': int(age)},
+                )
+                continue
+            last_retry = attempt.audit_logs.filter(
+                action='unverified_success_retry'
+            ).first()
+            if last_retry is not None and (
+                now - last_retry.created_at
+            ).total_seconds() < UNVERIFIED_RETRY_INTERVAL_SECONDS:
                 continue
             provider_status = _query_provider_status(attempt)
             if provider_status == 'completed':
                 order = _order_for_transaction(attempt)
                 if order is not None:
+                    # Do not hand the unverified receipt back in: the
+                    # stored field is fill-only and already holds it.
                     done = _mark_payment_completed(
                         attempt,
                         order,
                         attempt.user,
-                        mpesa_receipt=attempt.mpesa_receipt or None,
                         reconcile=True,
                     )
                 else:
                     done = _record_refund_required(
-                        attempt, None, attempt.mpesa_receipt, 'order_missing'
+                        attempt, None, '', 'order_missing'
                     )
                 if done:
                     reconciled += 1
@@ -140,6 +173,15 @@ class Command(BaseCommand):
                     transaction=attempt,
                     order=attempt.order,
                     action='unverified_success_closed',
+                    details={'provider_status': provider_status},
+                )
+            else:
+                # Unknown or unreachable: record the retry so the next one is
+                # spaced out.
+                PaymentAuditLog.objects.create(
+                    transaction=attempt,
+                    order=attempt.order,
+                    action='unverified_success_retry',
                     details={'provider_status': provider_status},
                 )
         return reconciled
