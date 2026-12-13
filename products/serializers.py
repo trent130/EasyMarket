@@ -1,7 +1,7 @@
 from decimal import Decimal
 
 from django.core.validators import MaxValueValidator, MinValueValidator
-from django.db.models import Avg, Count
+from django.db.models import Avg, Count, DecimalField, F, Max, Sum
 from rest_framework import serializers
 
 from marketplace.models import Review
@@ -10,6 +10,45 @@ from users.utils.profiles import require_student_profile
 # from django.core.exceptions import ValidationError
 # from django.utils.text import slugify
 from .models import Category, Product, ProductVariant
+
+
+def paid_sale_stats(product):
+    """Return (total_sales, total_revenue, last_sale_date) for a product.
+
+    Prefers the ``with_stats`` annotations; without them (a plain instance)
+    it aggregates paid order items in a single query, memoized on the
+    instance, so detail responses never fall back to the never-written
+    stored columns.
+    """
+    if hasattr(product, '_total_sales'):
+        return (
+            product._total_sales or 0,
+            product._total_revenue or Decimal('0.00'),
+            product._last_sale_date,
+        )
+    cached = getattr(product, '_paid_sale_stats', None)
+    if cached is not None:
+        return cached
+
+    from orders.models import OrderItem
+
+    aggregate = OrderItem.objects.filter(
+        product=product, order__payment_status=True
+    ).aggregate(
+        sales=Sum('quantity'),
+        revenue=Sum(
+            F('quantity') * F('price'),
+            output_field=DecimalField(max_digits=12, decimal_places=2),
+        ),
+        last=Max('order__payment_date'),
+    )
+    result = (
+        aggregate['sales'] or 0,
+        aggregate['revenue'] or Decimal('0.00'),
+        aggregate['last'],
+    )
+    product._paid_sale_stats = result
+    return result
 
 
 class CategorySerializer(serializers.ModelSerializer):
@@ -99,7 +138,7 @@ class ProductListSerializer(serializers.ModelSerializer):
     available_stock = serializers.IntegerField(read_only=True)
     image_url = serializers.SerializerMethodField()
     has_variants = serializers.BooleanField(source='variants.exists', read_only=True)
-    total_sales = serializers.IntegerField(read_only=True)
+    total_sales = serializers.SerializerMethodField()
     is_active = serializers.BooleanField(read_only=True)
     is_draft = serializers.BooleanField(read_only=True)
     status = serializers.SerializerMethodField()
@@ -117,12 +156,19 @@ class ProductListSerializer(serializers.ModelSerializer):
     def get_status(self, obj):
         return product_status(obj)
 
+    def get_total_sales(self, obj):
+        """Paid units sold, from the ``with_stats`` annotation."""
+        return getattr(obj, '_total_sales', None) or 0
+
     def get_is_wishlisted(self, obj):
         """
         Return True if the product is in the current user's wishlist, False otherwise.
 
         This method requires the request object to be passed in the serializer context.
         """
+        annotated = getattr(obj, '_is_wishlisted', None)
+        if annotated is not None:
+            return annotated
         request = self.context.get('request')
         if request and request.user.is_authenticated:
             try:
@@ -155,6 +201,9 @@ class ProductDetailSerializer(serializers.ModelSerializer):
     related_products = serializers.SerializerMethodField()
     variants = ProductVariantSerializer(many=True, read_only=True)
     statistics = serializers.SerializerMethodField()
+    total_sales = serializers.SerializerMethodField()
+    total_revenue = serializers.SerializerMethodField()
+    last_sale_date = serializers.SerializerMethodField()
     is_active = serializers.BooleanField(read_only=True)
     is_draft = serializers.BooleanField(read_only=True)
     status = serializers.SerializerMethodField()
@@ -174,11 +223,21 @@ class ProductDetailSerializer(serializers.ModelSerializer):
     def get_status(self, obj):
         return product_status(obj)
 
+    def get_total_sales(self, obj):
+        return paid_sale_stats(obj)[0]
+
+    def get_total_revenue(self, obj):
+        return paid_sale_stats(obj)[1]
+
+    def get_last_sale_date(self, obj):
+        return paid_sale_stats(obj)[2]
+
     def get_statistics(self, obj):
+        total_sales, total_revenue, last_sale_date = paid_sale_stats(obj)
         return {
-            'total_sales': obj.total_sales,
-            'total_revenue': float(obj.total_revenue),
-            'last_sale_date': obj.last_sale_date,
+            'total_sales': total_sales,
+            'total_revenue': float(total_revenue),
+            'last_sale_date': last_sale_date,
             'average_rating': float(obj.average_rating),
             'review_count': obj.review_count,
             'views_count': obj.views_count
@@ -207,6 +266,9 @@ class ProductDetailSerializer(serializers.ModelSerializer):
         }
 
     def get_is_wishlisted(self, obj):
+        annotated = getattr(obj, '_is_wishlisted', None)
+        if annotated is not None:
+            return annotated
         request = self.context.get('request')
         if request and request.user.is_authenticated:
             try:
@@ -223,10 +285,13 @@ class ProductDetailSerializer(serializers.ModelSerializer):
         return None
 
     def get_related_products(self, obj):
+        request = self.context.get('request')
         related = Product.objects.visible().filter(
             category=obj.category
         ).exclude(
             id=obj.id
+        ).with_stats(
+            request.user if request else None
         ).annotate(
             similarity_score=Count('reviews')
         ).order_by('-created_at')[:4]
