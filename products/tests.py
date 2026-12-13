@@ -569,7 +569,11 @@ class TestProductAPI:
             {"title": "Hacked"},
             content_type="application/json",
         )
-        assert resp.status_code == 400
+        # The owner-only queryset hides the product, so DRF answers 404 rather
+        # than 400 (there is nothing to validate against for a non-owner).
+        assert resp.status_code == 404
+        product.refresh_from_db()
+        assert product.title != "Hacked"
 
     def test_product_with_variants_detail(self, client):
         variant = ProductVariantFactory()
