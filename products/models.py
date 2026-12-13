@@ -4,11 +4,29 @@ from decimal import Decimal
 from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
-from django.db.models import F
+from django.db.models import Avg, Count, DecimalField, Exists, F, IntegerField, Max, OuterRef, Subquery, Sum
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 from django.utils.text import slugify
 
 logger = logging.getLogger(__name__)
+
+
+def paid_sale_aggregates():
+    """Aggregate expressions for a product's paid order items.
+
+    Shared by the ``with_stats`` annotation and the serializer fallback so
+    both derive total_sales, total_revenue and last_sale_date identically
+    (payment date, falling back to the order creation date).
+    """
+    return {
+        'sales': Sum('quantity'),
+        'revenue': Sum(
+            F('quantity') * F('price'),
+            output_field=DecimalField(max_digits=12, decimal_places=2),
+        ),
+        'last': Coalesce(Max('order__payment_date'), Max('order__created_at')),
+    }
 
 
 def validate_image_size(value):
@@ -109,6 +127,54 @@ class ProductQuerySet(models.QuerySet):
     def visible(self):
         """Products that are publicly listed (active and not drafts)."""
         return self.filter(is_active=True, is_draft=False)
+
+    def with_stats(self, user=None):
+        """Annotate the per-product statistics the serializers expose.
+
+        Without this every product in a list re-runs its own rating and
+        wishlist queries (N+1). The annotations are prefixed with ``_`` so the
+        model properties can prefer them; a same-named annotation would be
+        shadowed by the property descriptor.
+
+        Paid-sale totals come from correlated subqueries rather than a join:
+        joining order items and reviews in one query would multiply the rows
+        and inflate the sums.
+        """
+        from orders.models import OrderItem
+
+        queryset = self.annotate(
+            _average_rating=Avg('reviews__rating'),
+            _review_count=Count('reviews'),
+        )
+
+        paid_items = OrderItem.objects.filter(
+            product=OuterRef('pk'), order__payment_status=True
+        )
+        totals = paid_items.values('product').annotate(**paid_sale_aggregates())
+        queryset = queryset.annotate(
+            _total_sales=Coalesce(
+                Subquery(totals.values('sales'), output_field=IntegerField()),
+                0,
+            ),
+            _total_revenue=Coalesce(
+                Subquery(
+                    totals.values('revenue'),
+                    output_field=DecimalField(max_digits=12, decimal_places=2),
+                ),
+                Decimal('0.00'),
+            ),
+            _last_sale_date=Subquery(totals.values('last')),
+        )
+
+        if user is not None and user.is_authenticated:
+            from marketplace.models import WishList
+
+            queryset = queryset.annotate(
+                _is_wishlisted=Exists(
+                    WishList.objects.filter(user=user, products=OuterRef('pk'))
+                )
+            )
+        return queryset
 
 
 class Product(models.Model):
@@ -305,12 +371,16 @@ class Product(models.Model):
 
     @property
     def average_rating(self):
-        """Get average product rating"""
+        """Get average product rating, preferring a ``with_stats`` annotation."""
+        if hasattr(self, '_average_rating'):
+            return self._average_rating or 0
         return self.reviews.aggregate(models.Avg('rating'))['rating__avg'] or 0
 
     @property
     def review_count(self):
-        """Get total number of reviews"""
+        """Get total number of reviews, preferring a ``with_stats`` annotation."""
+        if hasattr(self, '_review_count'):
+            return self._review_count or 0
         return self.reviews.count()
 
     def clean(self):

@@ -103,7 +103,7 @@ class WishListItemSerializer(serializers.ModelSerializer):
     available_stock = serializers.IntegerField(read_only=True)
     image_url = serializers.SerializerMethodField()
     has_variants = serializers.BooleanField(source='variants.exists', read_only=True)
-    total_sales = serializers.IntegerField(read_only=True)
+    total_sales = serializers.SerializerMethodField()
 
     class Meta:
         model = Product
@@ -128,6 +128,10 @@ class WishListItemSerializer(serializers.ModelSerializer):
                 avg_rating=Avg('reviews__rating')
             )['avg_rating'] or 0.0
         }
+
+    def get_total_sales(self, obj):
+        """Paid units sold, from the ``with_stats`` annotation."""
+        return getattr(obj, '_total_sales', None) or 0
 
     def get_image_url(self, obj):
         """Return the absolute URL of the product image"""

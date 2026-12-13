@@ -2,7 +2,7 @@ import logging
 
 from django.conf import settings
 from django.core.cache import cache
-from django.db.models import Avg, Count, F, Prefetch, Q
+from django.db.models import Count, F, Prefetch, Q
 from django.http import Http404
 from django.shortcuts import get_object_or_404
 from django.utils.text import slugify
@@ -92,9 +92,7 @@ class ProductViewSet(viewsets.ModelViewSet):
                 queryset=Review.objects.select_related('reviewer').order_by('-timestamp')
             ),
             'variants'
-        ).annotate(
-            avg_rating=Avg('reviews__rating')
-        )
+        ).with_stats(self.request.user)
 
         owner_only_actions = {
             'create', 'update', 'partial_update', 'destroy', 'my_products',
@@ -110,19 +108,52 @@ class ProductViewSet(viewsets.ModelViewSet):
 
         return queryset
 
-    def increment_views(self, product, request):
-        from django.core.cache import cache
+    def increment_views(self, product_id, request):
+        """Increment a product's view counter, at most once per visitor per hour.
 
+        The cooldown keeps write load bounded on a hot listing; responses
+        always show the live counter, so the cap never makes it stale.
         """
-        Increment product view count with rate limiting
-        """
-        # Check if the view has been recently incremented (e.g., within the last minute)
-        user_id = request.user.id if request.user.is_authenticated else 'anonymous'
-        cache_key = f'product_view_{product.id}_{user_id}'
+        if request.user.is_authenticated:
+            user_key = request.user.id
+        else:
+            user_key = request.META.get('REMOTE_ADDR', 'anonymous')
+        cache_key = f'product_view_{product_id}_{user_key}'
         if not cache.get(cache_key):
-            Product.objects.filter(id=product.id).update(views_count=F('views_count') + 1)
+            Product.objects.filter(id=product_id).update(views_count=F('views_count') + 1)
             # cache to prevent frequent updates
-            cache.set(cache_key, True, 3600)  # 1 hour cooldown per user
+            cache.set(cache_key, True, 3600)  # 1 hour cooldown per visitor
+
+    def _fresh_views_count(self, product_id):
+        """Read the current view counter from the database."""
+        return (
+            Product.objects.filter(pk=product_id)
+            .values_list('views_count', flat=True)
+            .first()
+            or 0
+        )
+
+    def _cacheable_payload(self, data):
+        """Strip the volatile view counter before caching a detail response."""
+        payload = dict(data)
+        payload.pop('views_count', None)
+        statistics = payload.get('statistics')
+        if isinstance(statistics, dict):
+            payload['statistics'] = {
+                key: value for key, value in statistics.items() if key != 'views_count'
+            }
+        return payload
+
+    def _with_fresh_views_count(self, data):
+        """Restore the live view counter on a cached detail payload."""
+        payload = dict(data)
+        product_id = payload.get('id')
+        views_count = self._fresh_views_count(product_id) if product_id else 0
+        payload['views_count'] = views_count
+        statistics = payload.get('statistics')
+        if isinstance(statistics, dict):
+            payload['statistics'] = {**statistics, 'views_count': views_count}
+        return payload
 
     def get_object(self):
         """Get single object with slug support"""
@@ -178,23 +209,31 @@ class ProductViewSet(viewsets.ModelViewSet):
 
             if cached_results is not None:
                 logger.debug(f"Returning cached product data for: {lookup_value}")
-                return Response(cached_results)
+                if cached_results.get('id'):
+                    # The counter is not cached, so keep counting even when
+                    # the rest of the payload is served from cache.
+                    self.increment_views(cached_results['id'], request)
+                return Response(self._with_fresh_views_count(cached_results))
 
             # Get product
             product = self.get_object()
 
-            # Increment views count
-            product.increment_views()
+            # Increment views count (rate limited per visitor) and read the
+            # live value back for the response.
+            self.increment_views(product.pk, request)
+            product.views_count = self._fresh_views_count(product.pk)
 
             # Serialize the product
             serializer = self.get_serializer(product)
+            data = serializer.data
 
-            # Cache the serialized data for 1 hour
+            # Cache the serialized data for 1 hour, without the view counter:
+            # the counter changes on every request and is restored on reads.
             if not request.user.is_authenticated:
                 logger.debug(f"Caching product data for: {lookup_value}")
-                cache.set(cache_key, serializer.data, timeout=3600)
+                cache.set(cache_key, self._cacheable_payload(data), timeout=3600)
 
-            return Response(serializer.data)
+            return Response(data)
 
         except Http404:
             lookup_value = self.kwargs.get(self.lookup_url_kwarg or self.lookup_field, 'unknown')
@@ -220,23 +259,33 @@ class ProductViewSet(viewsets.ModelViewSet):
 
             if cached_results is not None:
                 logger.debug(f"Returning cached product data for slug: {slug}")
-                return Response(cached_results)
+                if cached_results.get('id'):
+                    self.increment_views(cached_results['id'], request)
+                return Response(self._with_fresh_views_count(cached_results))
 
             # Get product by slug
-            product = get_object_or_404(Product, slug=slug, is_active=True, is_draft=False)
+            product = get_object_or_404(
+                Product.objects.with_stats(request.user),
+                slug=slug,
+                is_active=True,
+                is_draft=False,
+            )
 
-            # Increment views count
-            product.increment_views()
+            # Increment views count (rate limited per visitor) and read the
+            # live value back for the response.
+            self.increment_views(product.pk, request)
+            product.views_count = self._fresh_views_count(product.pk)
 
             # Serialize the product
             serializer = ProductDetailSerializer(product, context={'request': request})
+            data = serializer.data
 
-            # Cache the serialized data for 1 hour
+            # Cache the serialized data for 1 hour, without the view counter.
             if not request.user.is_authenticated:
                 logger.debug(f"Caching product data for slug: {slug}")
-                cache.set(cache_key, serializer.data, timeout=3600)
+                cache.set(cache_key, self._cacheable_payload(data), timeout=3600)
 
-            return Response(serializer.data)
+            return Response(data)
 
         except Product.DoesNotExist:
             logger.warning(f"Product not found for slug: {slug}")
@@ -313,7 +362,7 @@ class ProductViewSet(viewsets.ModelViewSet):
                 'sort_by': data.get('sort_by'),
                 'in_stock': data.get('in_stock'),
             }
-        ).filter(is_active=True, is_draft=False)
+        ).filter(is_active=True, is_draft=False).with_stats(request.user)
 
         page = self.paginate_queryset(queryset)
         if page is not None:
@@ -777,7 +826,9 @@ class CategoryViewSet(viewsets.ReadOnlyModelViewSet):
             category=category,
             is_active=True,
             is_draft=False,
-        ).select_related('student', 'student__user').prefetch_related('reviews')
+        ).select_related(
+            'category', 'student', 'student__user'
+        ).prefetch_related('reviews').with_stats(request.user)
 
         page = self.paginate_queryset(products)
         if page is not None:
