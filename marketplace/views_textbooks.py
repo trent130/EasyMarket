@@ -47,6 +47,14 @@ class TextbookViewSet(viewsets.ModelViewSet):
     search_fields = ['title', 'author', 'isbn', 'course_code', 'subject']
     ordering_fields = ['created_at', 'price', 'title']
     ordering = ['-created_at']
+    # Map the frontend's sortBy values onto model ordering.
+    sort_by_ordering = {
+        'date': '-created_at',
+        'price-low': 'price',
+        'price-high': '-price',
+        'condition': 'condition',
+        'title': 'title',
+    }
 
     def get_queryset(self):
         """Get textbooks (products with ISBN).
@@ -154,6 +162,14 @@ class TextbookViewSet(viewsets.ModelViewSet):
     def search(self, request):
         """Search textbooks with filters"""
         queryset = self.filter_queryset(self.get_queryset())
+
+        # `ordering` is handled by OrderingFilter; translate sortBy when it
+        # is not given so the existing frontend keeps working.
+        if 'ordering' not in request.query_params:
+            sort_by = request.query_params.get('sortBy')
+            if sort_by in self.sort_by_ordering:
+                queryset = queryset.order_by(self.sort_by_ordering[sort_by])
+
         page = self.paginate_queryset(queryset)
 
         if page is not None:
