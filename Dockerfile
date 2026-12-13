@@ -40,6 +40,6 @@ EXPOSE 8000
 
 # Migrations are a deploy step, not a container start step. Run them once per
 # release before rolling out the new image, e.g.:
-#   docker run --rm --env-file .env easymarket python manage.py migrate
+#   docker run --rm --env-file .env.production easymarket python manage.py migrate
 # See README.md ("Running with Docker") for details.
 CMD ["daphne", "-b", "0.0.0.0", "-p", "8000", "students.asgi:application"]
