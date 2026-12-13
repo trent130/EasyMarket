@@ -49,3 +49,11 @@ def test_media_not_served_when_debug_disabled(client, tmp_path, settings):
     response = client.get("/media/public.txt", secure=True)
 
     assert response.status_code == 404
+
+
+def test_static_served_by_whitenoise_in_debug(client, settings):
+    settings.DEBUG = True
+
+    response = client.get("/static/admin/css/base.css")
+
+    assert response.status_code == 200

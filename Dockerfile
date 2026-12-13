@@ -26,12 +26,20 @@ RUN SECRET_KEY=build-only-collectstatic \
     ALLOW_IN_MEMORY_CHANNEL_LAYER=1 \
     python manage.py collectstatic --noinput --clear
 
-# Run as an unprivileged user.
+# Run as an unprivileged user. /app/media is the mount point for the
+# persistent media volume; creating it here lets a fresh named volume inherit
+# the runtime user's ownership.
 RUN useradd --create-home --uid 10001 appuser \
+    && mkdir -p /app/media \
     && chown -R appuser:appuser /app
 USER appuser
 
 EXPOSE 8000
+
+# /healthz checks database and cache; it is exempt from the HTTPS redirect so
+# the probe can use plain HTTP on the container network.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4)"
 
 # Migrations are a deploy step, not a container start step. Run them once per
 # release before rolling out the new image, e.g.:
