@@ -16,7 +16,7 @@ ruff check .
 ## Layout
 
 - `conftest.py` holds the shared fixtures: `api_client`, `user`,
-  `auth_client(user)` (a factory returning a JWT-authenticated DRF client),
+  `jwt_client_factory(user)` (a factory returning a JWT-authenticated DRF client),
   `student_client`, `admin_client`, plus `collect_ignore` for
   `users/management/commands/test_fixtures.py` (a database-wiping management
   command that must never be collected as a test).
