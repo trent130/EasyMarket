@@ -1,15 +1,13 @@
-from rest_framework import serializers
-from django.contrib.auth import get_user_model
-from django.db.models import Count, Sum, Avg
-from django.urls import reverse
-from django.utils import timezone
-from datetime import timedelta
 
-from .models import SystemSettings, AuditLog, Report, VerificationRequest
-from users.models import Student
-from products.models import Product
+from django.contrib.auth import get_user_model
+from django.db.models import Sum
+from django.urls import reverse
+from rest_framework import serializers
+
 from orders.models import Order
-from marketplace.models import Review
+from products.models import Product
+
+from .models import AuditLog, Report, SystemSettings, VerificationRequest
 
 CustomUser = get_user_model()
 
@@ -51,7 +49,7 @@ class AdminUserSerializer(serializers.ModelSerializer):
     def get_products_count(self, obj):
         try:
             return obj.student.products.count()
-        except:
+        except Exception:
             return 0
     
     def get_orders_count(self, obj):
@@ -104,7 +102,7 @@ class AdminOrderSerializer(serializers.ModelSerializer):
         ]
     
     def get_items_count(self, obj):
-        return obj.orderitem_set.count()
+        return obj.items.count()
 
 
 class SystemSettingsSerializer(serializers.ModelSerializer):

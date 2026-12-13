@@ -28,14 +28,14 @@ class TestStaticPageAPI:
 
         assert resp.status_code == 404
 
-    def test_authenticated_non_admin_cannot_mutate_static_pages(self, auth_client):
+    def test_authenticated_non_admin_cannot_mutate_static_pages(self, jwt_client_factory):
         user = CustomUser.objects.create_user(
             email="static-page-user@example.com",
             username="static-page-user",
             first_name="Regular",
             password="StrongPass1!",
         )
-        client = auth_client(user)
+        client = jwt_client_factory(user)
 
         resp = client.post(
             "/api/pages/",

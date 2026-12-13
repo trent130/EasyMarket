@@ -2,7 +2,9 @@
 from channels.routing import ProtocolTypeRouter, URLRouter
 from channels.security.websocket import AllowedHostsOriginValidator
 from django.urls import re_path
+
 from students.authentication import JWTAuthMiddleware
+
 from . import consumers
 
 # WebSocket URL patterns

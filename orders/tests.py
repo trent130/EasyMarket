@@ -425,11 +425,11 @@ class TestOrderAPI:
         )
         assert resp.status_code == 200
 
-    def test_staff_update_cannot_change_payment_status(self, client, auth_client):
+    def test_staff_update_cannot_change_payment_status(self, client, jwt_client_factory):
         staff = CustomUserFactory(is_staff=True)
         order = OrderFactory(user=staff, payment_status=False)
 
-        response = auth_client(staff).patch(
+        response = jwt_client_factory(staff).patch(
             f"/api/orders/orders/{order.id}/",
             {
                 "payment_status": True,
@@ -519,8 +519,8 @@ class TestOrderAdminGuards:
 class TestOrderAdminDelete:
     """Admin deletes must follow the same payment rules as the API."""
 
-    def _create_order(self, auth_client, staff, product, quantity=2):
-        created = auth_client(staff).post(
+    def _create_order(self, jwt_client_factory, staff, product, quantity=2):
+        created = jwt_client_factory(staff).post(
             '/api/orders/orders/',
             {
                 'items': [{'product_id': product.id, 'quantity': quantity}],
@@ -532,11 +532,11 @@ class TestOrderAdminDelete:
         return Order.objects.get(id=created.json()['id'])
 
     def test_bulk_delete_keeps_an_order_with_a_live_attempt(
-        self, client, auth_client
+        self, client, jwt_client_factory
     ):
         staff = CustomUserFactory(is_staff=True, is_superuser=True)
         product = ProductFactory(stock=5)
-        order = self._create_order(auth_client, staff, product)
+        order = self._create_order(jwt_client_factory, staff, product)
         TransactionFactory(user=staff, order=order, status='pending')
 
         client.force_login(staff)
@@ -553,10 +553,10 @@ class TestOrderAdminDelete:
         product.refresh_from_db()
         assert product.reserved_stock == 2
 
-    def test_bulk_delete_releases_stock(self, client, auth_client):
+    def test_bulk_delete_releases_stock(self, client, jwt_client_factory):
         staff = CustomUserFactory(is_staff=True, is_superuser=True)
         product = ProductFactory(stock=5)
-        order = self._create_order(auth_client, staff, product)
+        order = self._create_order(jwt_client_factory, staff, product)
 
         client.force_login(staff)
         response = client.post(

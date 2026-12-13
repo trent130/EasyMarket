@@ -1,9 +1,11 @@
-import requests
 import base64
-from datetime import datetime
-from requests.auth import HTTPBasicAuth
-from django.conf import settings
 import logging
+from datetime import datetime
+
+import requests
+from django.conf import settings
+from requests.auth import HTTPBasicAuth
+
 from .config import (
     MPESA_AUTH_URL,
     MPESA_QUERY_URL,

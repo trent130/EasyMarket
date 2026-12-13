@@ -7,7 +7,7 @@ The backend test suite runs on pytest + pytest-django.
 SECRET_KEY=test DEBUG=True python -m pytest
 
 # With coverage (threshold enforced in CI)
-SECRET_KEY=test DEBUG=True python -m pytest --cov --cov-fail-under=80
+SECRET_KEY=test DEBUG=True python -m pytest --cov --cov-fail-under=87
 
 # Lint (ruff, configured in ruff.toml)
 ruff check .
@@ -15,9 +15,9 @@ ruff check .
 
 ## Layout
 
-- `conftest.py` holds the shared fixtures: `api_client`, `user`,
-  `auth_client(user)` (a factory returning a JWT-authenticated DRF client),
-  `student_client`, `admin_client`, plus `collect_ignore` for
+- `conftest.py` holds the shared fixtures: `api_client` and
+  `jwt_client_factory(user)` (a factory returning a JWT-authenticated DRF
+  client), plus `collect_ignore` for
   `users/management/commands/test_fixtures.py` (a database-wiping management
   command that must never be collected as a test).
 - `tests/factories.py` contains the factory-boy model factories.

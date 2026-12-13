@@ -1,1 +1,1 @@
-from . import custom_filters
+from . import custom_filters as custom_filters

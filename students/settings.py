@@ -1,9 +1,9 @@
 import os
-from pathlib import Path
-from dotenv import load_dotenv
 from datetime import timedelta
+from pathlib import Path
+
 from django.core.exceptions import ImproperlyConfigured
-import sys
+from dotenv import load_dotenv
 
 load_dotenv()
 

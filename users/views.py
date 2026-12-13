@@ -4,7 +4,8 @@ import secrets
 import pyotp
 from django.conf import settings
 from django.contrib.auth import logout
-from django.contrib.auth.hashers import check_password as check_hash, make_password
+from django.contrib.auth.hashers import check_password as check_hash
+from django.contrib.auth.hashers import make_password
 from django.contrib.auth.models import update_last_login
 from django.contrib.auth.password_validation import validate_password
 from django.core.cache import cache
@@ -22,9 +23,9 @@ from rest_framework.decorators import (
     permission_classes,
     throttle_classes,
 )
+from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import AllowAny, IsAuthenticated
-from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.response import Response
 from rest_framework_simplejwt.serializers import (
     TokenObtainPairSerializer,
@@ -35,22 +36,22 @@ from rest_framework_simplejwt.settings import api_settings as jwt_settings
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
-from .models import Student, CustomUser, UserProfile, UserPreferences, UserSession
+from .models import CustomUser, Student, UserPreferences, UserProfile, UserSession
 from .permissions import TwoFactorVerified
 from .serializers import (
-    CustomUserSerializer,
-    CurrentUserSerializer,
-    TwoFactorVerifySerializer,
-    TwoFactorStatusSerializer,
-    TwoFactorDisableSerializer,
-    TwoFactorChallengeSerializer,
+    AvatarUploadSerializer,
     BackupCodesSerializer,
-    ValidateBackupCodeSerializer,
+    CurrentUserSerializer,
+    CustomUserSerializer,
     SignInSerializer,
     SignUpSerializer,
     StudentProfileSerializer,
+    TwoFactorChallengeSerializer,
+    TwoFactorDisableSerializer,
+    TwoFactorStatusSerializer,
+    TwoFactorVerifySerializer,
     UserProfileSerializer,
-    AvatarUploadSerializer,
+    ValidateBackupCodeSerializer,
     save_avatar,
 )
 from .throttles import (
@@ -62,11 +63,12 @@ from .throttles import (
     TwoFactorManageThrottle,
 )
 from .utils.lockout import (
+    account_lockout_key,
     clear_failures,
     client_ip,
     is_locked_out,
-    lockout_key,
     record_failure,
+    user_lockout_key,
 )
 from .utils.sessions import blacklist_jti, revoke_user_tokens
 from .utils.two_factor import (
@@ -77,7 +79,6 @@ from .utils.two_factor import (
     get_challenge_user,
     get_student,
     requires_2fa,
-    verify_student_totp,
 )
 
 RATE_LIMIT_WINDOW = 60 * 60
@@ -204,7 +205,7 @@ def signin(request):
     if not isinstance(data, dict):
         return Response({'error': 'Invalid JSON data'}, status=status.HTTP_400_BAD_REQUEST)
 
-    key = lockout_key(request, data.get('username_or_email', ''))
+    key = account_lockout_key(request, data.get('username_or_email', ''))
     if is_locked_out(key):
         return Response(
             {'error': 'Too many failed attempts. Try again later.'},
@@ -217,13 +218,18 @@ def signin(request):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
     user = serializer.validated_data['user']
-    clear_failures(key)
 
     if requires_2fa(user):
+        # Do not clear the shared lockout bucket here: the password is only
+        # half of the authentication, and clearing would reset the 2FA
+        # challenge budget on every password success. The challenge endpoint
+        # clears it once the second factor is verified.
         return Response(
             {'requires_2fa': True, 'challenge_token': create_challenge_token(user)},
             status=status.HTTP_200_OK,
         )
+
+    clear_failures(key)
 
     refresh = _issue_tokens(user)
     _record_session(request, user, refresh)
@@ -692,7 +698,18 @@ def change_password(request):
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def validate_backup_code(request):
-    """Validate a backup code for 2FA recovery"""
+    """Validate a backup code for 2FA recovery.
+
+    Backup codes can complete a login challenge, so only a token that already
+    passed a 2FA challenge may consume one. An unverified access token (stolen
+    before the challenge) must not be able to burn the account's codes.
+    """
+    auth = getattr(request, 'auth', None)
+    if not (auth and auth.get('2fa') is True):
+        return Response(
+            {'error': 'Two-factor authentication required', 'code': '2FA_REQUIRED'},
+            status=status.HTTP_403_FORBIDDEN,
+        )
     student = get_object_or_404(Student, user=request.user)
     if not student.two_factor_enabled:
         return Response({'error': '2FA is not enabled'}, status=status.HTTP_400_BAD_REQUEST)
@@ -844,7 +861,7 @@ class CustomTokenObtainPairView(TokenObtainPairView):
     throttle_classes = [TokenObtainThrottle]
 
     def post(self, request, *args, **kwargs):
-        key = lockout_key(
+        key = account_lockout_key(
             request,
             request.data.get('username', '') or request.data.get('email', ''),
         )
@@ -862,7 +879,10 @@ class CustomTokenObtainPairView(TokenObtainPairView):
                 {'error': 'Invalid credentials'},
                 status=status.HTTP_401_UNAUTHORIZED,
             )
-        clear_failures(key)
+        if not serializer.validated_data.get('requires_2fa'):
+            # Password-only success must not reset the 2FA challenge budget;
+            # the challenge endpoint clears the shared bucket after 2FA.
+            clear_failures(key)
         return Response(serializer.validated_data)
 
 
@@ -913,7 +933,7 @@ def two_factor_challenge(request):
     if user is None:
         return Response({'error': 'Invalid or expired challenge'}, status=status.HTTP_401_UNAUTHORIZED)
 
-    key = lockout_key(request, str(user.pk))
+    key = user_lockout_key(request, user.pk)
     if is_locked_out(key):
         return Response(
             {'error': 'Too many failed attempts. Try again later.'},

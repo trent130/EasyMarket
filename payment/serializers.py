@@ -1,8 +1,11 @@
 from decimal import Decimal
+
+from django.core.validators import MaxValueValidator, MinValueValidator
 from rest_framework import serializers
-from .models import Transaction
+
 from orders.models import Order
-from django.core.validators import MinValueValidator, MaxValueValidator
+
+from .models import Transaction
 
 
 class PaymentMethodSerializer(serializers.Serializer):

@@ -1,10 +1,10 @@
 import posixpath
 import re
 
-from django.contrib import admin
-from django.urls import path, include, re_path
 from django.conf import settings
+from django.contrib import admin
 from django.http import Http404
+from django.urls import include, path, re_path
 from django.views.static import serve
 
 # Only the public part of MEDIA_ROOT is ever served, and only in DEBUG.
