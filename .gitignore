@@ -9,3 +9,5 @@ __pycache__/
 *.pyc
 staticfiles
 django_debug.log
+.coverage
+.coverage.*
