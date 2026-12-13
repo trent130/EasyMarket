@@ -38,6 +38,9 @@ These instructions will get you a copy of the project up and running on your loc
    cp .env.example .env
    python -c "import secrets; print(secrets.token_urlsafe(50))"
    ```
+   The example ships `DEBUG=True`, which boots with SQLite and in-memory
+   fallbacks. A `DEBUG=False` boot requires the full production configuration
+   described in [Running with Docker](#running-with-docker).
 
 ## Usage
 
