@@ -6,8 +6,8 @@ from django.urls import reverse
 from adminapp.models import AuditLog
 from orders.models import Order, Refund
 from payment.models import PaymentAuditLog, Transaction
-from tests.factories import OrderFactory, TransactionFactory
-from users.models import CustomUser
+from tests.factories import OrderFactory, OrderItemFactory, ProductFactory, TransactionFactory
+from users.models import CustomUser, Student
 from users.services import (
     ProtectedUserError,
     anonymize_user,
@@ -24,6 +24,15 @@ def make_user(email='member@example.com', username='member'):
     return CustomUser.objects.create_user(
         email=email, username=username, password='StrongPass1!', user_type='student'
     )
+
+
+def make_seller_with_sold_product():
+    """A seller whose product is referenced by an order item (PROTECT)."""
+    seller = make_user(email='seller@example.com', username='seller')
+    student = Student.objects.get(user=seller)
+    product = ProductFactory(student=student)
+    OrderItemFactory(order=OrderFactory(), product=product)
+    return seller
 
 
 @pytest.fixture
@@ -62,6 +71,14 @@ class TestDeleteUserService:
         delete_user(user)
 
         assert not CustomUser.objects.filter(pk=user.pk).exists()
+
+    def test_seller_with_sold_products_is_protected(self):
+        seller = make_seller_with_sold_product()
+
+        with pytest.raises(ProtectedUserError):
+            delete_user(seller)
+
+        assert CustomUser.objects.filter(pk=seller.pk).exists()
 
     def test_financial_history_counts_records(self):
         user = make_user()
@@ -212,3 +229,42 @@ class TestAdminDeletion:
 
         assert CustomUser.objects.filter(pk=protected.pk).exists()
         assert not CustomUser.objects.filter(pk=plain.pk).exists()
+
+    def test_delete_page_warns_without_success_message(self, superuser_client):
+        user = make_user()
+        OrderFactory(user=user)
+
+        resp = superuser_client.post(
+            reverse('admin:users_customuser_delete', args=[user.pk]),
+            {'post': 'yes'},
+            follow=True,
+        )
+
+        assert CustomUser.objects.filter(pk=user.pk).exists()
+        content = resp.content.decode()
+        assert 'cannot be deleted' in content
+        assert 'deleted successfully' not in content
+
+    def test_delete_page_blocks_a_seller_with_protected_products(self, superuser_client):
+        seller = make_seller_with_sold_product()
+
+        resp = superuser_client.post(
+            reverse('admin:users_customuser_delete', args=[seller.pk]),
+            {'post': 'yes'},
+        )
+
+        assert resp.status_code == 200
+        assert 'Cannot delete' in resp.content.decode()
+        assert CustomUser.objects.filter(pk=seller.pk).exists()
+
+    def test_delete_action_reports_protected_seller(self, superuser_client):
+        seller = make_seller_with_sold_product()
+
+        resp = superuser_client.post(
+            reverse('admin:users_customuser_changelist'),
+            {'action': 'delete_users', '_selected_action': [str(seller.pk)]},
+            follow=True,
+        )
+
+        assert CustomUser.objects.filter(pk=seller.pk).exists()
+        assert 'kept' in resp.content.decode()

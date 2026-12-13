@@ -10,6 +10,27 @@ Policy and trade-offs: docs/operations.md ("Redis outage").
 from contextlib import contextmanager
 
 from django.core.cache import caches
+from django.core.cache.backends.base import InvalidCacheBackendError
+
+try:  # Only importable when the Redis cache backend is installed.
+    from django_redis.exceptions import ConnectionInterrupted
+except ImportError:  # pragma: no cover
+    ConnectionInterrupted = None
+
+try:  # redis is a dependency of django-redis.
+    from redis.exceptions import RedisError
+except ImportError:  # pragma: no cover
+    RedisError = None
+
+# Errors that mean "the cache backend is unreachable or misconfigured".
+# OSError covers socket errors, builtin ConnectionError and TimeoutError.
+# Anything else (AttributeError, TypeError, ...) is a programming error and
+# must surface as a 500 instead of being disguised as a 503.
+_CACHE_ERRORS = tuple(
+    error
+    for error in (ConnectionInterrupted, RedisError, InvalidCacheBackendError, OSError)
+    if error is not None
+)
 
 
 class AuthBackendUnavailable(Exception):
@@ -30,18 +51,16 @@ def security_cache():
 
 @contextmanager
 def security_cache_operation():
-    """Translate any cache error into ``AuthBackendUnavailable`` (HTTP 503).
+    """Translate cache backend errors into ``AuthBackendUnavailable`` (503).
 
-    The catch is intentionally broad: a Redis error, a socket error and a
-    timeout all mean the same thing here - we cannot know whether the account
-    is locked or a challenge was already redeemed - so the request must be
-    refused rather than allowed as if the state were clean.
+    A Redis error, a socket error and a timeout all mean the same thing here:
+    we cannot know whether the account is locked or a challenge was already
+    redeemed, so the request must be refused rather than allowed as if the
+    state were clean.
     """
     try:
         yield
-    except AuthBackendUnavailable:
-        raise
-    except Exception as exc:
+    except _CACHE_ERRORS as exc:
         raise AuthBackendUnavailable(
             'Authentication is temporarily unavailable'
         ) from exc
