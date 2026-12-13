@@ -1,4 +1,5 @@
 import pytest
+from django.core.cache import cache
 
 from staticpages.models import StaticPage
 from users.models import CustomUser
@@ -44,3 +45,39 @@ class TestStaticPageAPI:
 
         assert resp.status_code == 403
         assert not StaticPage.objects.filter(slug="injected").exists()
+
+
+class TestSiteSettingsAPI:
+    def test_settings_endpoint_returns_configured_values(self, client, settings):
+        settings.SITE_NAME = 'Probe Market'
+        settings.CONTACT_EMAIL = 'support@example.com'
+        cache.delete('site_settings')
+
+        resp = client.get('/api/settings/')
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body['site_name'] == 'Probe Market'
+        assert body['contact_email'] == 'support@example.com'
+        assert body['maintenance_mode'] is False
+
+
+class TestContactMessageAPI:
+    def test_contact_message_sends_notification(
+        self, client, mailoutbox, settings
+    ):
+        settings.CONTACT_EMAIL = 'inbox@example.com'
+
+        resp = client.post(
+            '/api/contact/',
+            {
+                'name': 'Ada',
+                'email': 'ada@example.com',
+                'message': 'Is this still available?',
+            },
+        )
+
+        assert resp.status_code == 201
+        assert len(mailoutbox) == 1
+        assert mailoutbox[0].to == ['inbox@example.com']
+        assert 'Ada' in mailoutbox[0].subject
