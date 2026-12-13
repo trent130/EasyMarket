@@ -6,6 +6,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from django.db.models import Count, Avg, Q, Prefetch
 from django.shortcuts import get_object_or_404
+from decimal import Decimal, InvalidOperation
 from .models import Cart, CartItem, WishList, Review
 from products.models import Product, Category
 from .serializers_marketplace import (
@@ -668,9 +669,18 @@ class WishListViewSet(viewsets.ModelViewSet):
             )
 
 
+class IsReviewAuthorOrReadOnly(permissions.BasePermission):
+    """Only the review's author may modify or delete it."""
+
+    def has_object_permission(self, request, view, obj):
+        if request.method in permissions.SAFE_METHODS:
+            return True
+        return obj.reviewer_id == request.user.id
+
+
 class ReviewViewSet(viewsets.ModelViewSet):
     serializer_class = ReviewSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsReviewAuthorOrReadOnly]
 
     def get_queryset(self):
         return Review.objects.filter(
@@ -690,8 +700,8 @@ class SearchView(APIView):
         max_price = request.query_params.get('max_price')
         sort_by = request.query_params.get('sort_by', 'relevance')
 
-        # Base query
-        products = Product.objects.all()
+        # Only publicly visible listings are searchable
+        products = Product.objects.visible()
 
         # Apply filters
         if query:
@@ -701,13 +711,44 @@ class SearchView(APIView):
             )
 
         if category:
-            products = products.filter(category=category)
+            try:
+                category_id = int(category)
+            except (TypeError, ValueError):
+                return Response(
+                    {'error': 'category must be an integer id'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            products = products.filter(category_id=category_id)
 
         if min_price:
-            products = products.filter(price__gte=min_price)
+            try:
+                min_price_value = Decimal(min_price)
+            except (InvalidOperation, TypeError, ValueError):
+                return Response(
+                    {'error': 'min_price must be a number'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            if not min_price_value.is_finite():
+                return Response(
+                    {'error': 'min_price must be a finite number'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            products = products.filter(price__gte=min_price_value)
 
         if max_price:
-            products = products.filter(price__lte=max_price)
+            try:
+                max_price_value = Decimal(max_price)
+            except (InvalidOperation, TypeError, ValueError):
+                return Response(
+                    {'error': 'max_price must be a number'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            if not max_price_value.is_finite():
+                return Response(
+                    {'error': 'max_price must be a finite number'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            products = products.filter(price__lte=max_price_value)
 
         # Apply sorting
         if sort_by == 'price_asc':
@@ -758,7 +799,7 @@ def get_recommendations(request):
     )
 
     # Get recommended products
-    recommended = Product.objects.filter(
+    recommended = Product.objects.visible().filter(
         category__in=user_categories
     ).exclude(
         cartitem__cart__user=request.user

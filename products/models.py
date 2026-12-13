@@ -102,6 +102,14 @@ class ProductVariant(models.Model):
         ordering = ['name']
 
 
+class ProductQuerySet(models.QuerySet):
+    """QuerySet for products with public-visibility helpers."""
+
+    def visible(self):
+        """Products that are publicly listed (active and not drafts)."""
+        return self.filter(is_active=True, is_draft=False)
+
+
 class Product(models.Model):
     CONDITION_CHOICES = [
         ('new', 'New'),
@@ -182,6 +190,9 @@ class Product(models.Model):
     # Draft functionality
     is_draft = models.BooleanField(default=False)
     last_sale_date = models.DateTimeField(null=True, blank=True)
+
+    objects = ProductQuerySet.as_manager()
+
     # average_rating = models.DecimalField(
     #     max_digits=3,
     #     decimal_places=2,
