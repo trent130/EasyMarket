@@ -17,16 +17,18 @@ websocket_urlpatterns = [
 ]
 
 urlpatterns = [
-     # Router URLs
-     path('', include(router.urls)),
-
-     # Simple cart operations (no cart ID required)
+     # Simple cart operations (no cart ID required). These must come before
+     # the router: its `cart/<pk>/` detail route would otherwise swallow
+     # `cart/update-quantity/` and answer POST with 405.
      path('cart/add/',
           views_marketplace.CartViewSet.as_view({'post': 'add'}),
           name='cart-add'),
      path('cart/update-quantity/',
           views_marketplace.CartViewSet.as_view({'post': 'update_quantity'}),
           name='cart-update-quantity'),
+
+     # Router URLs
+     path('', include(router.urls)),
 
 
      # Cart operations
