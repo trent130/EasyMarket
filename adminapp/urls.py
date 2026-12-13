@@ -33,6 +33,7 @@ urlpatterns = [
 
     # Verification requests API endpoints
     path('verifications/', views.verification_requests_list, name='admin_verifications_api'),
+    path('verifications/<int:request_id>/document/', views.download_verification_document, name='admin_verification_document'),
     path('verifications/<int:request_id>/<str:action>/', views.handle_verification_request, name='admin_handle_verification'),
 
     # Reports management API endpoints

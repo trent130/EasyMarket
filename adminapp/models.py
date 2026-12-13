@@ -1,8 +1,24 @@
+import uuid
+from pathlib import Path
+
 from django.db import models
 from django.conf import settings
 from django.utils import timezone
 
 # Create your models here.
+
+VERIFICATION_DOCUMENT_EXTENSIONS = {'.pdf', '.jpg', '.jpeg', '.png'}
+
+
+def verification_document_path(instance, filename):
+    """Randomized filename under the private (never publicly served) media prefix."""
+    extension = Path(filename).suffix.lower()
+    if extension not in VERIFICATION_DOCUMENT_EXTENSIONS:
+        extension = ''
+    return (
+        f"{settings.MEDIA_PRIVATE_PREFIX}/verification_documents/"
+        f"{uuid.uuid4().hex}{extension}"
+    )
 
 class SystemSettings(models.Model):
     """System-wide settings"""
@@ -118,7 +134,7 @@ class VerificationRequest(models.Model):
 
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
     document_type = models.CharField(max_length=50)
-    document_file = models.FileField(upload_to='verification_documents/')
+    document_file = models.FileField(upload_to=verification_document_path)
     additional_info = models.TextField(blank=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
     admin_notes = models.TextField(blank=True)

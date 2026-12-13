@@ -10,7 +10,8 @@ from django.db.models import Count, Sum, Avg, Q
 from django.utils import timezone
 from datetime import timedelta, datetime
 from django.core.paginator import Paginator
-from django.http import JsonResponse
+from django.http import FileResponse, Http404, JsonResponse
+from pathlib import Path
 import json
 import psutil
 import os
@@ -529,6 +530,29 @@ def verification_requests_list(request):
             {'error': str(e)},
             status=status.HTTP_500_INTERNAL_SERVER_ERROR
         )
+
+
+@api_view(['GET'])
+@permission_classes([IsAdminUser])
+def download_verification_document(request, request_id):
+    """Staff-only download of a verification document.
+
+    Verification documents live under the private media prefix, which is
+    never served directly; this view is the only way to read them.
+    """
+    verification_request = get_object_or_404(VerificationRequest, id=request_id)
+    document = verification_request.document_file
+    if not document:
+        raise Http404
+    try:
+        document.open('rb')
+    except OSError:
+        # Missing file or unreadable storage: don't leak details, 404.
+        raise Http404
+    filename = f"verification-{verification_request.id}{Path(document.name).suffix.lower()}"
+    response = FileResponse(document, as_attachment=True, filename=filename)
+    response['X-Content-Type-Options'] = 'nosniff'
+    return response
 
 
 @api_view(['POST'])
