@@ -263,6 +263,37 @@ def _record_refund_required(transaction, order, mpesa_receipt, reason):
     return True
 
 
+def _record_unverified_success(transaction, callback_data):
+    """Keep a success callback Daraja could not confirm yet.
+
+    The receipt is stored as unverified evidence (never overwriting one) and
+    an audit row marks the attempt so a later provider query - verify_payment
+    or expire_stale_payments - can complete or close it. It never completes
+    the order on its own.
+    """
+    receipt = _callback_receipt(callback_data)
+    stored = False
+    if receipt:
+        stored = bool(
+            Transaction.objects.filter(
+                pk=transaction.pk, mpesa_receipt=''
+            ).update(mpesa_receipt=receipt)
+        )
+        if stored:
+            transaction.mpesa_receipt = receipt
+    PaymentAuditLog.objects.create(
+        transaction=transaction,
+        order=transaction.order,
+        action='unverified_success',
+        details={
+            'mpesa_receipt': receipt or '',
+            'callback_amount': str(_callback_amount(callback_data)),
+            'raw_body': callback_data,
+        },
+    )
+    return stored
+
+
 def _query_provider_status(transaction):
     """Ask Daraja for the real status; None when it cannot be determined."""
     try:
@@ -300,7 +331,8 @@ def _store_verified_receipt(transaction, callback_data):
     to a race) would block them forever.
     """
     receipt = _callback_receipt(callback_data)
-    if not receipt:
+    if not receipt or transaction.mpesa_receipt == receipt:
+        # Nothing to store: a replay must not call the provider again.
         return False
     if not _amount_matches(transaction.amount, _callback_amount(callback_data)):
         return False
@@ -310,6 +342,7 @@ def _store_verified_receipt(transaction, callback_data):
         locked = Transaction.objects.select_for_update().get(pk=transaction.pk)
         previous = locked.mpesa_receipt
         if previous == receipt:
+            # Another request stored it while this one was verifying.
             return False
         locked.mpesa_receipt = receipt
         locked.save(update_fields=['mpesa_receipt', 'updated_at'])
@@ -483,7 +516,15 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
                     'message': 'Unable to confirm payment status with the provider',
                 }, status=status.HTTP_502_BAD_GATEWAY)
             if payment_status == 'completed':
-                _mark_payment_completed(transaction, order, request.user)
+                # A failed attempt may still have taken the money (an earlier
+                # ambiguous or forged failure): let the provider's answer
+                # reconcile it.
+                _mark_payment_completed(
+                    transaction,
+                    order,
+                    request.user,
+                    reconcile=transaction.status == 'failed',
+                )
                 transaction.refresh_from_db(fields=['status'])
                 return Response({
                     'status': _normalise_payment_status(transaction.status),
@@ -783,6 +824,10 @@ def mpesa_callback(request):
                     _record_refund_required(
                         transaction, None, receipt, 'order_missing'
                     )
+            elif provider_status in (None, 'pending'):
+                # Daraja is unreachable or undecided: keep the success
+                # evidence instead of dropping it, and reconcile it later.
+                _record_unverified_success(transaction, callback_data)
         return Response(status=status.HTTP_200_OK)
 
     # From here the attempt is pending.

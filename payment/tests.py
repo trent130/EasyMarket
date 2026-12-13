@@ -352,6 +352,35 @@ class TestPaymentAPI:
         resp = client.get("/api/payment/transactions/1/receipt/")
         assert resp.status_code == 401
 
+    def test_verify_payment_reconciles_a_failed_transaction(self, client, jwt_client_factory):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='VERIFY-FAILED',
+            status='failed',
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            response = jwt_client_factory(user).post(
+                '/api/payment/verify/',
+                {
+                    'transaction_id': transaction.transaction_id,
+                    'order_id': order.id,
+                },
+                content_type='application/json',
+            )
+
+        assert response.status_code == 200
+        assert response.data['status'] == 'completed'
+        transaction.refresh_from_db()
+        order.refresh_from_db()
+        assert transaction.status == 'completed'
+        assert order.payment_status is True
+
     def test_verify_payment_validation(self, client, jwt_client_factory):
         user = CustomUserFactory()
         client = jwt_client_factory(user)
@@ -1937,6 +1966,102 @@ class TestStrandedPayments:
         assert order.payment_status is True
         assert order.status == 'pending'
 
+
+    def test_unverifiable_late_success_keeps_the_receipt_for_retry(self, client):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='R2-UNVERIFIED',
+            status='failed',
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.side_effect = Exception('down')
+            response = client.post(
+                '/api/payment/mpesa-callback/',
+                self._success_payload(
+                    'R2-UNVERIFIED', transaction.amount, 'R-UNVERIFIED'
+                ),
+                content_type='application/json',
+            )
+
+        assert response.status_code == 200
+        transaction.refresh_from_db()
+        order.refresh_from_db()
+        # Not applied without provider confirmation, but not dropped either.
+        assert transaction.status == 'failed'
+        assert transaction.mpesa_receipt == 'R-UNVERIFIED'
+        assert order.payment_status is False
+        audit = PaymentAuditLog.objects.get(
+            transaction=transaction, action='unverified_success'
+        )
+        assert audit.details['raw_body']['CheckoutRequestID'] == 'R2-UNVERIFIED'
+        assert audit.details['mpesa_receipt'] == 'R-UNVERIFIED'
+
+    def test_unconfirmed_success_is_retried_by_the_maintenance_command(self):
+        from django.core.management import call_command
+
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='CR-RETRY-UNVERIFIED',
+            status='failed',
+            mpesa_receipt='R-RETRY',
+        )
+        PaymentAuditLog.objects.create(
+            transaction=transaction,
+            order=order,
+            action='unverified_success',
+            details={},
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            call_command('expire_stale_payments')
+
+        transaction.refresh_from_db()
+        order.refresh_from_db()
+        assert transaction.status == 'completed'
+        assert order.payment_status is True
+
+    def test_confirmed_failure_closes_the_unverified_success_retry(self):
+        from django.core.management import call_command
+
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='CR-RETRY-CLOSED',
+            status='failed',
+        )
+        PaymentAuditLog.objects.create(
+            transaction=transaction,
+            order=order,
+            action='unverified_success',
+            details={},
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.return_value = 'failed'
+            call_command('expire_stale_payments')
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            call_command('expire_stale_payments')
+
+        transaction.refresh_from_db()
+        assert transaction.status == 'failed'
+        assert PaymentAuditLog.objects.filter(
+            transaction=transaction, action='unverified_success_closed'
+        ).exists()
+        # The definitive answer closes the retry: no further provider call.
+        mpesa_client.assert_not_called()
 
     def test_success_callback_with_a_missing_order_is_recorded(self, client):
         user = CustomUserFactory()
