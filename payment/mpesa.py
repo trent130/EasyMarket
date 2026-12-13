@@ -44,6 +44,23 @@ def map_result_code(result_code):
     return 'unknown'
 
 
+def _result_receipt(result):
+    """Extract the provider's own receipt number from a Daraja answer."""
+    if not isinstance(result, dict):
+        return None
+    params = result.get('ResultParameters')
+    items = params.get('ResultParameter') if isinstance(params, dict) else None
+    if not isinstance(items, list):
+        return None
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if item.get('Key') in {'ReceiptNo', 'MpesaReceiptNumber'}:
+            value = item.get('Value')
+            return str(value) if value else None
+    return None
+
+
 def reversal_status_from_result(result):
     """Extract a definitive reversal status from a Daraja answer, if any.
 
@@ -171,8 +188,13 @@ class MpesaClient:
             logger.error(f"STK push error: {str(e)}")
             raise
 
-    def check_payment_status(self, checkout_request_id):
-        """Check status of STK push payment"""
+    def query_payment_status(self, checkout_request_id):
+        """Query an STK push: mapped status plus the provider's receipt.
+
+        Daraja's query answer usually carries no receipt number; it is None
+        when absent. Callers must not treat a callback-body receipt as
+        confirmed unless it matches this provider-side value.
+        """
         try:
             password, timestamp = self._generate_password()
             headers = {
@@ -193,10 +215,17 @@ class MpesaClient:
             )
             response.raise_for_status()
             result = response.json()
-            return map_result_code(result.get('ResultCode'))
+            return {
+                'status': map_result_code(result.get('ResultCode')),
+                'receipt': _result_receipt(result),
+            }
         except requests.exceptions.RequestException as e:
             logger.error(f"Payment status check error: {str(e)}")
             raise
+
+    def check_payment_status(self, checkout_request_id):
+        """Check status of STK push payment"""
+        return self.query_payment_status(checkout_request_id)['status']
 
     def process_refund(self, transaction_id, amount, remarks):
         """Process M-Pesa refund"""
