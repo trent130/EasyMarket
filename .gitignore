@@ -11,3 +11,4 @@ staticfiles
 django_debug.log
 .coverage
 .coverage.*
+worktrees/
