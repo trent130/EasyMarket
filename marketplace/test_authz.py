@@ -148,6 +148,7 @@ class TestTextbookViewSetAuthorization:
         assert resp.status_code == 401
 
 
+@pytest.mark.django_db(transaction=True)
 class TestJWTAuthMiddleware:
     def _resolve_user(self, query_string):
         captured = []
@@ -575,6 +576,43 @@ class TestChatConsumer:
                 await communicator.disconnect()
 
         assert async_to_sync(scenario)()['type'] == 'ERROR'
+
+    def test_message_is_persisted_and_broadcast_to_both_participants(self):
+        from chat.models import Message
+
+        sender_user = CustomUserFactory()
+        receiver_user = CustomUserFactory()
+        conversation = self._conversation(sender_user, receiver_user)
+
+        async def scenario():
+            sender = WebsocketCommunicator(
+                _ws_app(), _chat_path(conversation, sender_user)
+            )
+            receiver = WebsocketCommunicator(
+                _ws_app(), _chat_path(conversation, receiver_user)
+            )
+            try:
+                assert (await sender.connect())[0] is True
+                assert (await receiver.connect())[0] is True
+                await sender.send_to(text_data=json.dumps({'message': 'hi both'}))
+                return (
+                    json.loads(await sender.receive_from()),
+                    json.loads(await receiver.receive_from()),
+                )
+            finally:
+                await sender.disconnect()
+                await receiver.disconnect()
+
+        from_sender, from_receiver = async_to_sync(scenario)()
+
+        assert from_sender['payload']['content'] == 'hi both'
+        assert from_receiver['payload']['content'] == 'hi both'
+        assert from_receiver['payload']['sender_id'] == str(sender_user.id)
+        assert Message.objects.filter(
+            conversation=conversation,
+            sender=sender_user,
+            content='hi both',
+        ).exists()
 
 
 @pytest.mark.django_db(transaction=True)
