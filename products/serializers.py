@@ -1,7 +1,7 @@
 from decimal import Decimal
 
 from django.core.validators import MaxValueValidator, MinValueValidator
-from django.db.models import Avg, Count, DecimalField, F, Max, Sum
+from django.db.models import Avg, Count
 from rest_framework import serializers
 
 from marketplace.models import Review
@@ -9,7 +9,7 @@ from users.utils.profiles import require_student_profile
 
 # from django.core.exceptions import ValidationError
 # from django.utils.text import slugify
-from .models import Category, Product, ProductVariant
+from .models import Category, Product, ProductVariant, paid_sale_aggregates
 
 
 def paid_sale_stats(product):
@@ -34,14 +34,7 @@ def paid_sale_stats(product):
 
     aggregate = OrderItem.objects.filter(
         product=product, order__payment_status=True
-    ).aggregate(
-        sales=Sum('quantity'),
-        revenue=Sum(
-            F('quantity') * F('price'),
-            output_field=DecimalField(max_digits=12, decimal_places=2),
-        ),
-        last=Max('order__payment_date'),
-    )
+    ).aggregate(**paid_sale_aggregates())
     result = (
         aggregate['sales'] or 0,
         aggregate['revenue'] or Decimal('0.00'),
