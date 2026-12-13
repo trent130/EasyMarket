@@ -471,3 +471,58 @@ class TestWishlistAddRemoveBySlug:
             HTTP_AUTHORIZATION=f"Bearer {token}"
         )
         assert resp.status_code == 204
+
+
+class TestTextbookSearchOrdering:
+    """The textbooks dashboard sends sortBy; the contract also allows ordering."""
+
+    URL = '/api/marketplace/textbooks/search/'
+
+    def _textbook(self, **kwargs):
+        return ProductFactory(isbn='9780000000099', is_active=True, is_draft=False, **kwargs)
+
+    def _titles(self, response):
+        return [row['title'] for row in response.json()['results']]
+
+    def test_ordering_param_sorts_by_price(self, client):
+        self._textbook(title='Expensive', price=Decimal('90.00'))
+        self._textbook(title='Cheap', price=Decimal('10.00'))
+
+        resp = client.get(self.URL, {'ordering': 'price'})
+
+        assert resp.status_code == 200
+        assert self._titles(resp) == ['Cheap', 'Expensive']
+
+    def test_ordering_param_desc(self, client):
+        self._textbook(title='Expensive', price=Decimal('90.00'))
+        self._textbook(title='Cheap', price=Decimal('10.00'))
+
+        resp = client.get(self.URL, {'ordering': '-price'})
+
+        assert self._titles(resp) == ['Expensive', 'Cheap']
+
+    def test_sort_by_frontend_values_are_mapped(self, client):
+        self._textbook(title='Expensive', price=Decimal('90.00'))
+        self._textbook(title='Cheap', price=Decimal('10.00'))
+
+        low = client.get(self.URL, {'sortBy': 'price-low'})
+        high = client.get(self.URL, {'sortBy': 'price-high'})
+
+        assert self._titles(low) == ['Cheap', 'Expensive']
+        assert self._titles(high) == ['Expensive', 'Cheap']
+
+    def test_explicit_ordering_wins_over_sort_by(self, client):
+        self._textbook(title='Expensive', price=Decimal('90.00'))
+        self._textbook(title='Cheap', price=Decimal('10.00'))
+
+        resp = client.get(self.URL, {'sortBy': 'price-low', 'ordering': '-price'})
+
+        assert self._titles(resp) == ['Expensive', 'Cheap']
+
+    def test_invalid_ordering_is_safe(self, client):
+        self._textbook(title='One')
+
+        resp = client.get(self.URL, {'ordering': 'student__password'})
+
+        assert resp.status_code == 200
+        assert self._titles(resp) == ['One']
