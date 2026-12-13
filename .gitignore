@@ -12,3 +12,6 @@ django_debug.log
 .coverage
 .coverage.*
 worktrees/
+media/
+users/management/commands/seed_existing_users.py
+users/tests/test_seed_existing_users.py
