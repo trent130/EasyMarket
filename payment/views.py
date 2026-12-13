@@ -126,6 +126,10 @@ def _mark_payment_completed(
         if order_updates:
             order_updates.append('updated_at')
             locked_order.save(update_fields=order_updates)
+
+        # The sale is now real: the reservation is consumed (stock and
+        # reserved_stock both drop) so it can never be released later.
+        _consume_order_stock(locked_order)
         return True
 
 
@@ -194,6 +198,17 @@ def _release_order_stock(order):
         order.release_reserved_stock()
     except Exception:  # never let stock cleanup break payment bookkeeping
         logger.exception('Could not release reserved stock for order %s', order.pk)
+
+
+def _consume_order_stock(order):
+    """Turn a paid order's reservation into a sale.
+
+    Never raises: a stock problem must not roll back the payment record.
+    """
+    try:
+        order.consume_reserved_stock()
+    except Exception:
+        logger.exception('Could not consume reserved stock for order %s', order.pk)
 
 
 def _fail_pending_transaction(transaction):
