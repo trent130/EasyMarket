@@ -9,7 +9,6 @@ challenge single-use are only enforced within a worker.
 """
 from django.conf import settings
 from django.core.cache import cache
-from django.db.models import Q
 
 MAX_FAILURES = 5
 FAILURE_WINDOW = 15 * 60  # seconds
@@ -53,6 +52,15 @@ def lockout_key(request, identifier):
     return f"auth-lockout:{client_ip(request)}:{(identifier or '').strip().lower()}"
 
 
+def user_lockout_key(request, user_id):
+    """Lockout key for an already-resolved account id.
+
+    Every endpoint that locks an account (sign-in, token obtain, 2FA
+    challenge) must use this so failures share one budget.
+    """
+    return lockout_key(request, f'user:{user_id}')
+
+
 def account_lockout_key(request, identifier):
     """Lockout key that maps every identifier of one account to one bucket.
 
@@ -61,19 +69,23 @@ def account_lockout_key(request, identifier):
     budgets per account. Resolve the identifier to the account's primary key
     instead; unknown identifiers fall back to the normalized string so they
     still share one bucket per spelling.
+
+    A string can collide with one account's username and another's email.
+    The tie-break is deterministic: an email match (``USERNAME_FIELD``) wins
+    over a username match. Both fields are unique, so each lookup returns at
+    most one row.
     """
     from django.contrib.auth import get_user_model
 
     normalized = (identifier or '').strip().lower()
     if normalized:
+        users = get_user_model().objects
         user_id = (
-            get_user_model().objects
-            .filter(Q(username__iexact=normalized) | Q(email__iexact=normalized))
-            .values_list('pk', flat=True)
-            .first()
+            users.filter(email__iexact=normalized).values_list('pk', flat=True).first()
+            or users.filter(username__iexact=normalized).values_list('pk', flat=True).first()
         )
         if user_id is not None:
-            return lockout_key(request, f'user:{user_id}')
+            return user_lockout_key(request, user_id)
     return lockout_key(request, f'identifier:{normalized}')
 
 

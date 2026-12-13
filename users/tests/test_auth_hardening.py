@@ -18,7 +18,7 @@ from users import views as user_views
 from users.authentication import EmailOrUsernameModelBackend
 from users.models import CustomUser, Student, UserSession
 from users.utils import two_factor as tf_utils
-from users.utils.lockout import client_ip
+from users.utils.lockout import account_lockout_key, client_ip, lockout_key
 
 pytestmark = pytest.mark.django_db
 
@@ -593,6 +593,30 @@ class TestThrottlingAndLockout:
         )
         assert resp.status_code == 429
 
+    def test_challenge_failures_lock_signin_for_the_same_account(self, client):
+        cache.clear()
+        secret = pyotp.random_base32()
+        student = make_student(
+            email='share2fa@example.com', username='share2fa',
+            enable_2fa=True, secret=secret,
+        )
+        challenge = challenge_for(client, student)
+
+        for _ in range(5):
+            resp = client.post(
+                '/api/users/auth/2fa/challenge/',
+                {'challenge_token': challenge, 'token': wrong_totp(secret)},
+                content_type='application/json',
+            )
+            assert resp.status_code == 401
+
+        resp = client.post(
+            '/api/users/auth/signin/',
+            {'username_or_email': student.user.email, 'password': PASSWORD},
+            content_type='application/json',
+        )
+        assert resp.status_code == 429
+
     def test_signin_is_throttled_per_ip(self, client):
         for i in range(10):
             resp = client.post(
@@ -842,6 +866,25 @@ class TestRegenerateBackupCodesProof:
 
 
 # --- Round 2: client IP must not be spoofable via X-Forwarded-For ----------
+
+class TestAccountLockoutKey:
+    def test_username_and_email_resolve_to_the_same_bucket(self, rf):
+        make_student(email='Mixed@Example.com', username='mixeduser')
+        request = rf.get('/')
+
+        assert account_lockout_key(request, 'MIXEDUSER') == account_lockout_key(
+            request, 'mixed@example.com'
+        )
+
+    def test_email_match_wins_a_username_email_collision(self, rf):
+        CustomUserFactory(username='collision@example.com', email='first@example.com')
+        second = CustomUserFactory(username='second', email='collision@example.com')
+        request = rf.get('/')
+
+        assert account_lockout_key(request, 'collision@example.com') == lockout_key(
+            request, f'user:{second.pk}'
+        )
+
 
 class TestClientIpTrust:
     def test_default_ignores_forwarded_for(self, rf):
