@@ -29,7 +29,6 @@ def serve_media(request, path):
 
 
 urlpatterns = [
-    re_path(r"^static/(?P<path>.*)", serve, {'document_root': settings.STATIC_ROOT}),
     re_path(
         rf'^{_media_url_prefix}(?!{re.escape(_private_media_prefix)}/)(?P<path>.*)$',
         serve_media,
