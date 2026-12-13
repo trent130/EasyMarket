@@ -745,6 +745,79 @@ class TestThrottlingAndLockout:
         )
         assert resp.status_code == 429
 
+    def test_challenge_clears_failures_only_after_it_is_consumed(self, client, monkeypatch):
+        cache.clear()
+        secret = pyotp.random_base32()
+        student = make_student(
+            email='order@example.com', username='orderuser',
+            enable_2fa=True, secret=secret,
+        )
+        challenge = challenge_for(client, student)
+        for _ in range(4):
+            resp = client.post(
+                '/api/users/auth/2fa/challenge/',
+                {'challenge_token': challenge, 'token': wrong_totp(secret)},
+                content_type='application/json',
+            )
+            assert resp.status_code == 401
+
+        # Simulate losing the single-use race: the code verifies but the
+        # challenge cannot be claimed.
+        with monkeypatch.context() as m:
+            m.setattr(user_views, 'consume_challenge_token', lambda jti: False)
+            resp = client.post(
+                '/api/users/auth/2fa/challenge/',
+                {'challenge_token': challenge, 'token': pyotp.TOTP(secret).now()},
+                content_type='application/json',
+            )
+        assert resp.status_code == 401
+        assert resp.json()['error'] == 'Challenge already used'
+
+        # The four earlier failures survived: the fifth one locks the account.
+        resp = client.post(
+            '/api/users/auth/2fa/challenge/',
+            {'challenge_token': challenge, 'token': wrong_totp(secret)},
+            content_type='application/json',
+        )
+        assert resp.status_code == 401
+        resp = client.post(
+            '/api/users/auth/2fa/challenge/',
+            {'challenge_token': challenge, 'token': wrong_totp(secret)},
+            content_type='application/json',
+        )
+        assert resp.status_code == 429
+
+    def test_challenge_success_clears_the_shared_bucket(self, client):
+        cache.clear()
+        secret = pyotp.random_base32()
+        student = make_student(
+            email='cleared@example.com', username='cleareduser',
+            enable_2fa=True, secret=secret,
+        )
+        challenge = challenge_for(client, student)
+        for _ in range(4):
+            resp = client.post(
+                '/api/users/auth/2fa/challenge/',
+                {'challenge_token': challenge, 'token': wrong_totp(secret)},
+                content_type='application/json',
+            )
+            assert resp.status_code == 401
+
+        resp = client.post(
+            '/api/users/auth/2fa/challenge/',
+            {'challenge_token': challenge, 'token': pyotp.TOTP(secret).now()},
+            content_type='application/json',
+        )
+        assert resp.status_code == 200
+
+        # Count restarted at 1, so this is a 400, not a lockout.
+        resp = client.post(
+            '/api/users/auth/signin/',
+            {'username_or_email': student.user.email, 'password': 'wrong-password'},
+            content_type='application/json',
+        )
+        assert resp.status_code == 400
+
     def test_password_success_clears_when_2fa_is_disabled(self, client):
         cache.clear()
         student = make_student(email='clear@example.com', username='clearuser')
