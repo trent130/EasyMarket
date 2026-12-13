@@ -1,6 +1,8 @@
 """API behaviour of the admin dashboard endpoints."""
+import json
 import uuid
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 from django.contrib.auth.hashers import check_password
@@ -9,6 +11,7 @@ from django.utils import timezone
 
 from adminapp.models import AuditLog, Report, SystemSettings, VerificationRequest
 from orders.models import Order
+from products.models import Product
 from tests.factories import (
     CategoryFactory,
     CustomUserFactory,
@@ -818,6 +821,49 @@ class TestSystemAPI:
 
         assert resp.status_code == 200
         assert AuditLog.objects.filter(object_id=backup_id).count() == 2
+
+    def test_backup_writes_a_real_dump_under_private_media(self, admin_client, settings):
+        product = ProductFactory(title='Backup probe')
+
+        resp = admin_client.post(f'{ADMIN}/system/backup/', {}, format='json')
+
+        assert resp.status_code == 200
+        body = resp.json()
+        path = (
+            Path(settings.MEDIA_ROOT)
+            / settings.MEDIA_PRIVATE_PREFIX
+            / 'backups'
+            / f"{body['backup_id']}.json"
+        )
+        assert path.is_file()
+        assert body['size'] == path.stat().st_size
+        records = json.loads(path.read_text(encoding='utf-8'))
+        assert any(
+            record['model'] == 'products.product' and record['pk'] == product.pk
+            for record in records
+        )
+
+    def test_restore_recovers_deleted_data(self, admin_client):
+        product = ProductFactory(title='Restore probe')
+        backup_id = admin_client.post(
+            f'{ADMIN}/system/backup/', {}, format='json'
+        ).json()['backup_id']
+        Product.objects.filter(pk=product.pk).delete()
+
+        resp = admin_client.post(
+            f'{ADMIN}/system/restore/{backup_id}/', {}, format='json'
+        )
+
+        assert resp.status_code == 200
+        assert Product.objects.filter(pk=product.pk, title='Restore probe').exists()
+
+    @pytest.mark.parametrize('backup_id', ['does_not_exist', '..'])
+    def test_restore_rejects_unknown_or_unsafe_ids(self, admin_client, backup_id):
+        resp = admin_client.post(
+            f'{ADMIN}/system/restore/{backup_id}/', {}, format='json'
+        )
+
+        assert resp.status_code == 404
 
 
 class TestUsersListFilteringAndSorting:
