@@ -777,6 +777,68 @@ class TestPaymentAPI:
             checkout_request_id='UNKNOWN-1'
         ).exists() is False
 
+    def test_mpesa_callback_without_checkout_request_id_is_rejected(self, client):
+        response = client.post(
+            '/api/payment/mpesa-callback/',
+            {'Body': {'stkCallback': {'ResultCode': 0, 'ResultDesc': 'Success'}}},
+            content_type='application/json',
+        )
+
+        assert response.status_code == 400
+
+    def test_mpesa_callback_ignores_a_refunded_transaction(self, client):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='CALLBACK-REFUNDED',
+            status='refunded',
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            response = client.post(
+                '/api/payment/mpesa-callback/',
+                self._callback_payload('CALLBACK-REFUNDED', amount=transaction.amount),
+                content_type='application/json',
+            )
+
+        assert response.status_code == 200
+        # A refunded charge must never be completed again (or re-receipted).
+        mpesa_client.assert_not_called()
+        transaction.refresh_from_db()
+        assert transaction.status == 'refunded'
+        order.refresh_from_db()
+        assert order.payment_status is False
+
+    def test_c2b_confirmation_is_acknowledged_without_creating_transactions(self, client):
+        before = Transaction.objects.count()
+        response = client.post(
+            '/api/payment/mpesa-callback/',
+            {'TransID': 'C2B-123', 'TransAmount': '250.00', 'BillRefNumber': 'Order-1'},
+            content_type='application/json',
+        )
+
+        assert response.status_code == 200
+        assert Transaction.objects.count() == before
+
+    @override_settings(MPESA_CALLBACK_IP_ALLOWLIST=['10.0.0.1'])
+    def test_validation_and_reversal_callbacks_reject_untrusted_ip(self, client):
+        validation = client.post(
+            '/api/payment/webhooks/mpesa/validation/',
+            {'TransID': 'TXN-1', 'TransAmount': '100.00'},
+            content_type='application/json',
+        )
+        reversal = client.post(
+            '/api/payment/webhooks/mpesa/reversal/',
+            {'Result': {'ResultCode': 0, 'TransactionID': 'TXN-1'}},
+            content_type='application/json',
+        )
+
+        assert validation.status_code == 403
+        assert reversal.status_code == 403
+
     def test_mpesa_callback_rejects_amount_mismatch(self, client):
         user = CustomUserFactory()
         order = OrderFactory(user=user, payment_method='MPESA')
