@@ -22,6 +22,11 @@ RUN SECRET_KEY=build-only-collectstatic \
     ALLOWED_HOSTS=localhost \
     FRONTEND_URL=http://localhost \
     CORS_ALLOWED_ORIGINS=http://localhost \
+    PAYMENT_HOST=https://localhost \
+    MPESA_ENVIRONMENT=sandbox \
+    MPESA_CONSUMER_KEY=build-only \
+    MPESA_CONSUMER_SECRET=build-only \
+    MPESA_PASSKEY=build-only \
     ALLOW_SQLITE=1 \
     ALLOW_IN_MEMORY_CHANNEL_LAYER=1 \
     python manage.py collectstatic --noinput --clear
@@ -43,6 +48,6 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
 
 # Migrations are a deploy step, not a container start step. Run them once per
 # release before rolling out the new image, e.g.:
-#   docker run --rm --env-file .env easymarket python manage.py migrate
+#   docker run --rm --env-file .env.production easymarket python manage.py migrate
 # See README.md ("Running with Docker") for details.
 CMD ["daphne", "-b", "0.0.0.0", "-p", "8000", "students.asgi:application"]

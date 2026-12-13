@@ -228,8 +228,12 @@ class SystemSettingsSerializer(serializers.ModelSerializer):
 
 class AuditLogSerializer(serializers.ModelSerializer):
     """Serializer for audit logs"""
-    user_name = serializers.CharField(source='user.username', read_only=True)
-    
+    user_name = serializers.SerializerMethodField()
+
+    def get_user_name(self, obj):
+        # Audit logs outlive their user (SET_NULL on delete).
+        return obj.user.username if obj.user else None
+
     class Meta:
         model = AuditLog
         fields = [

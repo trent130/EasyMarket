@@ -40,7 +40,10 @@ class Order(models.Model):
         ('CASH', 'Cash on Delivery'),
     ]
 
-    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, null=True)
+    # Financial record: deleting the account must not delete its orders.
+    # Account deletion is blocked while orders exist (users.services); this
+    # SET_NULL is the defense in depth if a row is deleted anyway.
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True)
     reference = models.CharField(max_length=20, unique=True, blank=True)
     shipping_address = models.ForeignKey(ShippingAddress, on_delete=models.PROTECT, null=True)
     total_amount = models.DecimalField(
@@ -136,7 +139,8 @@ class Refund(models.Model):
         ('approved', 'Approved'),
         ('rejected', 'Rejected'),
     ]
-    order = models.ForeignKey(Order, on_delete=models.CASCADE)
+    # Refunds are money evidence: never delete them by deleting their order.
+    order = models.ForeignKey(Order, on_delete=models.PROTECT)
     reason = models.TextField()
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
     created_at = models.DateTimeField(auto_now_add=True)
