@@ -1,8 +1,8 @@
-import os
-import time
 import subprocess
-from watchdog.observers import Observer
+import time
+
 from watchdog.events import FileSystemEventHandler
+from watchdog.observers import Observer
 
 DAPHNE_CMD = ['daphne', '-b', '0.0.0.0', '-p', '8000', 'students.asgi:application']
 

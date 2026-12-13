@@ -1,27 +1,25 @@
-from rest_framework import status, viewsets
-from rest_framework.decorators import api_view, action
+import logging
+from decimal import Decimal, InvalidOperation
+
+from django.db.models import Avg, Count, Prefetch, Q
+from django.shortcuts import get_object_or_404
+from rest_framework import permissions, status, viewsets
+from rest_framework.decorators import action, api_view
 from rest_framework.permissions import IsAuthenticated
-from rest_framework import permissions
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from django.db.models import Count, Avg, Q, Prefetch
-from django.shortcuts import get_object_or_404
-from decimal import Decimal, InvalidOperation
-from .models import Cart, CartItem, WishList, Review
-from products.models import Product, Category
-from .serializers_marketplace import (
-    CartSerializer,
-    CartItemSerializer,
-    WishListSerializer,
-    ReviewSerializer,
-    CategorySerializer,
-    SearchResultSerializer
-)
+
+from products.models import Category, Product
 from products.serializers import ProductSerializer
-import logging
-from rest_framework.parsers import MultiPartParser, FormParser
-from django.dispatch import receiver
-from users.models import CustomUser
+
+from .models import Cart, CartItem, Review, WishList
+from .serializers_marketplace import (
+    CartItemSerializer,
+    CartSerializer,
+    ReviewSerializer,
+    SearchResultSerializer,
+    WishListSerializer,
+)
 
 logger = logging.getLogger(__name__)
 

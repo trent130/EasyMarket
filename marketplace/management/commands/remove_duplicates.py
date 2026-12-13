@@ -1,6 +1,7 @@
 from django.core.management.base import BaseCommand
-from users.model import CustomUser
+
 from marketplace.models import WishList
+from users.model import CustomUser
 
 
 class Command(BaseCommand):

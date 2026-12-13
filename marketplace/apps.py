@@ -6,5 +6,7 @@ class MarketplaceConfig(AppConfig):
     name = 'marketplace'
 
     def ready(self):
-        import marketplace.models  # This ensures signals are loaded
+        # Signals are declared in models.py, which Django imports while
+        # populating the app registry; nothing extra is needed here.
+        pass
 
