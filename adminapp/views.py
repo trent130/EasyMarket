@@ -237,9 +237,38 @@ def admin_users_list(request):
         if is_active is not None:
             queryset = queryset.filter(is_active=is_active.lower() == 'true')
 
+        status_filter = request.GET.get('status')
+        if status_filter:
+            status_map = {'active': True, 'suspended': False, 'inactive': False}
+            if status_filter.lower() in status_map:
+                queryset = queryset.filter(is_active=status_map[status_filter.lower()])
+
+        # Sorting: only whitelisted fields reach order_by.
+        sort_fields = {
+            'username': 'username',
+            'name': 'username',
+            'email': 'email',
+            'date_joined': 'date_joined',
+            'created_at': 'date_joined',
+            'user_type': 'user_type',
+        }
+        sort_by = request.GET.get('sort_by')
+        if sort_by in sort_fields:
+            sort_order = request.GET.get('sort_order', 'desc').lower()
+            prefix = '-' if sort_order == 'desc' else ''
+            queryset = queryset.order_by(f'{prefix}{sort_fields[sort_by]}', 'id')
+
         # Pagination
-        page = int(request.GET.get('page', 1))
-        page_size = int(request.GET.get('page_size', 20))
+        try:
+            page = int(request.GET.get('page', 1))
+        except (TypeError, ValueError):
+            page = 1
+        try:
+            page_size = int(request.GET.get('page_size', 20))
+        except (TypeError, ValueError):
+            page_size = 20
+        page = max(page, 1)
+        page_size = max(page_size, 1)
 
         paginator = Paginator(queryset, page_size)
         users_page = paginator.get_page(page)
