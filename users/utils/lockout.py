@@ -66,29 +66,20 @@ def account_lockout_key(request, identifier):
 
     A user can sign in with either the username or the email, so keying on the
     submitted string alone would give an attacker two independent attempt
-    budgets per account. Resolve the identifier to the account's primary key
-    instead; unknown identifiers fall back to the normalized string so they
-    still share one bucket per spelling.
+    budgets per account. Resolve the identifier with the same lookup
+    authentication uses (``users.authentication.resolve_identifier``) and key
+    on the account's primary key instead; unknown identifiers fall back to the
+    normalized string so they still share one bucket per spelling.
 
-    A string can collide with one account's username and another's email.
-    The tie-break is deterministic and matches
-    ``EmailOrUsernameModelBackend.authenticate``: lowest primary key wins, so
-    the bucket always belongs to the account whose password is checked.
+    Because both sides run the same query with the same tie-break and casing
+    rules, the bucket always belongs to the account whose password is checked.
     """
-    from django.contrib.auth import get_user_model
-    from django.db.models import Q
+    from users.authentication import resolve_identifier
 
+    user = resolve_identifier(identifier)
+    if user is not None:
+        return user_lockout_key(request, user.pk)
     normalized = (identifier or '').strip().lower()
-    if normalized:
-        user_id = (
-            get_user_model().objects
-            .filter(Q(username__iexact=normalized) | Q(email__iexact=normalized))
-            .order_by('pk')
-            .values_list('pk', flat=True)
-            .first()
-        )
-        if user_id is not None:
-            return user_lockout_key(request, user_id)
     return lockout_key(request, f'identifier:{normalized}')
 
 
