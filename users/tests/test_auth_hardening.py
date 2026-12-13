@@ -5,7 +5,7 @@ import pyotp
 import pytest
 from django.contrib.auth.hashers import identify_hasher
 from django.core import signing
-from django.core.cache import cache
+from django.core.cache import cache, caches
 from django.utils import timezone
 from rest_framework_simplejwt.token_blacklist.models import (
     BlacklistedToken,
@@ -343,7 +343,7 @@ class TestTwoFactorChallenge:
         challenge = challenge_for(client, student)
         payload = signing.loads(challenge, salt=tf_utils.CHALLENGE_SALT)
         # Simulate a cache entry pointing at a different user.
-        cache.set(
+        caches['security'].set(
             f'{tf_utils.CHALLENGE_CACHE_PREFIX}{payload["jti"]}',
             str(other.user.pk),
             tf_utils.CHALLENGE_MAX_AGE,

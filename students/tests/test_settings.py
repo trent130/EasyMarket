@@ -28,6 +28,13 @@ _SETTINGS_ENV = {
     'ALLOW_SQLITE',
     'ALLOW_IN_MEMORY_CHANNEL_LAYER',
     'TRUSTED_PROXY_COUNT',
+    'PAYMENT_HOST',
+    'PAYMENT_ATTEMPT_TTL_SECONDS',
+    'MPESA_ENVIRONMENT',
+    'MPESA_CONSUMER_KEY',
+    'MPESA_CONSUMER_SECRET',
+    'MPESA_PASSKEY',
+    'TWO_FACTOR_ENCRYPTION_KEY',
 }
 
 _PRODUCTION_ENV = {
@@ -38,22 +45,31 @@ _PRODUCTION_ENV = {
     'CORS_ALLOWED_ORIGINS': 'https://frontend.example.com',
     'DB_NAME': 'easymarket',
     'REDIS_HOST': 'redis',
+    'PAYMENT_HOST': 'https://easymarket.example.com',
+    'MPESA_ENVIRONMENT': 'sandbox',
+    'MPESA_CONSUMER_KEY': 'test-consumer-key',
+    'MPESA_CONSUMER_SECRET': 'test-consumer-secret',
+    'MPESA_PASSKEY': 'test-passkey',
 }
 
 
-def _run_settings(tmp_path, overrides):
+def _run_settings_code(tmp_path, overrides, code):
     env = {key: value for key, value in os.environ.items() if key not in _SETTINGS_ENV}
     env.update(overrides)
     env['PYTHONPATH'] = str(BASE_DIR)
     # Run outside the repo so load_dotenv() cannot pick up a developer .env.
     return subprocess.run(
-        [sys.executable, '-c', 'import students.settings'],
+        [sys.executable, '-c', code],
         cwd=tmp_path,
         env=env,
         capture_output=True,
         text=True,
         timeout=60,
     )
+
+
+def _run_settings(tmp_path, overrides):
+    return _run_settings_code(tmp_path, overrides, 'import students.settings')
 
 
 def _assert_boots(tmp_path, overrides):
@@ -84,11 +100,56 @@ def test_production_boots_with_full_env(tmp_path):
         ('CORS_ALLOWED_ORIGINS', 'CORS_ALLOWED_ORIGINS must be set'),
         ('DB_NAME', 'DB_NAME must be set'),
         ('REDIS_HOST', 'REDIS_HOST must be set'),
+        ('PAYMENT_HOST', 'PAYMENT_HOST must be set'),
+        ('MPESA_CONSUMER_KEY', 'M-Pesa is not configured'),
+        ('MPESA_CONSUMER_SECRET', 'M-Pesa is not configured'),
+        ('MPESA_PASSKEY', 'M-Pesa is not configured'),
+        ('MPESA_ENVIRONMENT', "MPESA_ENVIRONMENT must be explicitly 'sandbox' or 'production'"),
     ],
 )
 def test_production_requires_env(tmp_path, missing, message):
     overrides = dict(_PRODUCTION_ENV)
     del overrides[missing]
+    _assert_fails(tmp_path, overrides, message)
+
+
+def test_production_requires_https_payment_host(tmp_path):
+    overrides = {**_PRODUCTION_ENV, 'PAYMENT_HOST': 'http://easymarket.example.com'}
+    _assert_fails(tmp_path, overrides, 'PAYMENT_HOST must use HTTPS')
+
+
+@pytest.mark.parametrize('environment', ['', 'staging', 'prod'])
+def test_mpesa_environment_must_be_explicit(tmp_path, environment):
+    overrides = {**_PRODUCTION_ENV, 'MPESA_ENVIRONMENT': environment}
+    _assert_fails(
+        tmp_path,
+        overrides,
+        "MPESA_ENVIRONMENT must be explicitly 'sandbox' or 'production'",
+    )
+
+
+def test_empty_mpesa_environment_fails_even_in_debug(tmp_path):
+    # Empty used to mean production endpoints; it is now rejected.
+    _assert_fails(
+        tmp_path,
+        {'SECRET_KEY': 'test', 'DEBUG': 'True', 'MPESA_ENVIRONMENT': ''},
+        "MPESA_ENVIRONMENT must be explicitly 'sandbox' or 'production'",
+    )
+
+
+@pytest.mark.parametrize(
+    'name, value, message',
+    [
+        ('PAYMENT_ATTEMPT_TTL_SECONDS', '0', 'PAYMENT_ATTEMPT_TTL_SECONDS must be >= 1'),
+        ('PAYMENT_ATTEMPT_TTL_SECONDS', 'soon', 'PAYMENT_ATTEMPT_TTL_SECONDS must be an integer'),
+        ('REDIS_PORT', '70000', 'REDIS_PORT must be <= 65535'),
+        ('REDIS_PORT', '0', 'REDIS_PORT must be >= 1'),
+        ('REDIS_DB', '-1', 'REDIS_DB must be >= 0'),
+        ('TRUSTED_PROXY_COUNT', '-1', 'TRUSTED_PROXY_COUNT must be >= 0'),
+    ],
+)
+def test_numeric_env_values_are_validated(tmp_path, name, value, message):
+    overrides = {**_PRODUCTION_ENV, name: value}
     _assert_fails(tmp_path, overrides, message)
 
 
@@ -102,3 +163,47 @@ def test_in_memory_channel_layer_requires_explicit_opt_in(tmp_path):
     overrides = {**_PRODUCTION_ENV, 'ALLOW_IN_MEMORY_CHANNEL_LAYER': '1'}
     del overrides['REDIS_HOST']
     _assert_boots(tmp_path, overrides)
+
+
+def test_redis_is_best_effort_but_auth_cache_fails_closed(tmp_path):
+    code = (
+        'import students.settings as s\n'
+        'assert s.CACHES["default"]["OPTIONS"]["IGNORE_EXCEPTIONS"] is True\n'
+        'assert "IGNORE_EXCEPTIONS" not in s.CACHES["security"]["OPTIONS"]\n'
+        'assert s.SESSION_ENGINE == "django.contrib.sessions.backends.db"\n'
+    )
+    result = _run_settings_code(tmp_path, _PRODUCTION_ENV, code)
+    assert result.returncode == 0, result.stderr
+
+
+def _parse_env_file(path):
+    values = {}
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        key, _, value = line.partition('=')
+        values[key.strip()] = value.strip()
+    return values
+
+
+def test_dev_env_example_stays_bootable(tmp_path):
+    # README step: copy .env.example and replace the SECRET_KEY placeholder.
+    values = _parse_env_file(BASE_DIR / '.env.example')
+    values['SECRET_KEY'] = 'dev-secret'
+    assert values['DEBUG'] == 'True'
+    _assert_boots(tmp_path, values)
+
+
+def test_production_env_example_is_complete(tmp_path):
+    # Fill the secrets an operator must provide; everything else must already
+    # be present in the template for a production boot to succeed.
+    values = _parse_env_file(BASE_DIR / '.env.production.example')
+    values.update({
+        'SECRET_KEY': 'prod-secret',
+        'MPESA_CONSUMER_KEY': 'prod-consumer-key',
+        'MPESA_CONSUMER_SECRET': 'prod-consumer-secret',
+        'MPESA_PASSKEY': 'prod-passkey',
+    })
+    assert values['DEBUG'] == 'False'
+    _assert_boots(tmp_path, values)

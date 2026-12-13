@@ -7,7 +7,6 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-PAYMENT_HOST = os.getenv('PAYMENT_HOST', 'http://localhost:8000')
 PAYMENT_MODEL = 'students.Payment'
 PAYMENT_VARIANTS = {
     'default': ('payments.dummy.DummyProvider', {
@@ -19,6 +18,37 @@ PAYMENT_VARIANTS = {
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 DEBUG = os.getenv('DEBUG', 'False').strip().lower() in {'1', 'true', 'yes', 'on'}
+
+
+def _env_int(name, default, minimum=None, maximum=None):
+    """Read an integer env var and enforce its range at boot."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        value = default
+    else:
+        try:
+            value = int(raw)
+        except ValueError:
+            raise ImproperlyConfigured(
+                f'{name} must be an integer, got {raw!r}'
+            ) from None
+    if minimum is not None and value < minimum:
+        raise ImproperlyConfigured(f'{name} must be >= {minimum}, got {value}')
+    if maximum is not None and value > maximum:
+        raise ImproperlyConfigured(f'{name} must be <= {maximum}, got {value}')
+    return value
+
+
+# Public origin the app is reachable at. Payment providers call back to it,
+# so in production it must be set and must be HTTPS.
+PAYMENT_HOST = os.getenv(
+    'PAYMENT_HOST', 'http://localhost:8000' if DEBUG else ''
+).strip()
+if not DEBUG:
+    if not PAYMENT_HOST:
+        raise ImproperlyConfigured('PAYMENT_HOST must be set when DEBUG=False')
+    if not PAYMENT_HOST.startswith('https://'):
+        raise ImproperlyConfigured('PAYMENT_HOST must use HTTPS when DEBUG=False')
 
 # Log to stdout only: containers ship logs off the machine, and nothing should
 # write log files into the source tree. Production runs at INFO.
@@ -59,7 +89,16 @@ LOGGING = {
 }
 
 MPESA_CALLBACK_URL = os.getenv('MPESA_CALLBACK_URL', 'mpesa_callback')
-MPESA_ENVIRONMENT = os.getenv('MPESA_ENVIRONMENT', 'sandbox')
+# Empty used to fall through to production endpoints in payment/config.py.
+# Require sandbox|production explicitly: unset defaults to sandbox in dev,
+# and production must state which environment it talks to.
+MPESA_ENVIRONMENT = os.getenv(
+    'MPESA_ENVIRONMENT', 'sandbox' if DEBUG else ''
+).strip().lower()
+if MPESA_ENVIRONMENT not in {'sandbox', 'production'}:
+    raise ImproperlyConfigured(
+        "MPESA_ENVIRONMENT must be explicitly 'sandbox' or 'production'"
+    )
 MPESA_CONSUMER_KEY = os.getenv('MPESA_CONSUMER_KEY')
 MPESA_CONSUMER_SECRET = os.getenv('MPESA_CONSUMER_SECRET')
 MPESA_SHORTCODE = os.getenv('MPESA_SHORTCODE', '174379')
@@ -68,6 +107,18 @@ MPESA_SHORTCODE_TYPE = os.getenv('MPESA_SHORTCODE_TYPE', 'paybill')
 MPESA_PASSKEY = os.getenv('MPESA_PASSKEY')
 MPESA_INITIATOR_USERNAME = os.getenv('MPESA_INITIATOR_USERNAME')
 MPESA_INITIATOR_SECURITY_CREDENTIALS = os.getenv('MPESA_INITIATOR_SECURITY_CREDENTIALS')
+if not DEBUG:
+    _missing_mpesa = [
+        name
+        for name in ('MPESA_CONSUMER_KEY', 'MPESA_CONSUMER_SECRET', 'MPESA_PASSKEY')
+        if not os.getenv(name, '').strip()
+    ]
+    if _missing_mpesa:
+        raise ImproperlyConfigured(
+            'M-Pesa is not configured: '
+            + ', '.join(_missing_mpesa)
+            + ' must be set when DEBUG=False'
+        )
 # Optional comma-separated allowlist of source IPs for M-Pesa callbacks.
 # When empty the allowlist check is disabled (e.g. local development).
 MPESA_CALLBACK_IP_ALLOWLIST = [
@@ -78,8 +129,8 @@ MPESA_CALLBACK_IP_ALLOWLIST = [
 
 # A pending payment attempt older than this is stale: `expire_stale_payments`
 # resolves it with the provider and cancels unpaid orders, releasing stock.
-PAYMENT_ATTEMPT_TTL_SECONDS = int(
-    os.getenv('PAYMENT_ATTEMPT_TTL_SECONDS', 24 * 60 * 60)
+PAYMENT_ATTEMPT_TTL_SECONDS = _env_int(
+    'PAYMENT_ATTEMPT_TTL_SECONDS', 24 * 60 * 60, minimum=1
 )
 
 TIME_ZONE = 'UTC'
@@ -102,6 +153,14 @@ def _env_flag(name):
     return os.getenv(name, '').strip().lower() in {'1', 'true', 'yes', 'on'}
 
 
+# Key material for encrypting 2FA secrets at rest (users.utils.crypto).
+# Comma-separated list: the first key encrypts new values, every key is tried
+# when decrypting, so a key can be rotated by prepending the new one. When
+# unset, a SECRET_KEY-derived key is used (existing data keeps decrypting
+# either way). See docs/operations.md for the rotation procedure.
+TWO_FACTOR_ENCRYPTION_KEYS = _env_list('TWO_FACTOR_ENCRYPTION_KEY')
+
+
 # Explicit escape hatches for production. Without them, DEBUG=False refuses to
 # fall back silently to SQLite or in-memory channel layers/cache.
 ALLOW_SQLITE = _env_flag('ALLOW_SQLITE')
@@ -121,11 +180,11 @@ AUTHENTICATION_BACKENDS = [
 CRISPY_TEMPLATE_PACK = 'bootstrap4'
 
 REDIS_HOST = os.getenv('REDIS_HOST', '').strip()
-REDIS_PORT = int(os.getenv('REDIS_PORT', '6379'))
-REDIS_DB = int(os.getenv('REDIS_DB', '0'))
+REDIS_PORT = _env_int('REDIS_PORT', 6379, minimum=1, maximum=65535)
+REDIS_DB = _env_int('REDIS_DB', 0, minimum=0)
 # Number of reverse proxies in front of the app. 0 means X-Forwarded-For is
 # untrusted and the client IP comes from REMOTE_ADDR.
-TRUSTED_PROXY_COUNT = int(os.getenv('TRUSTED_PROXY_COUNT', '0'))
+TRUSTED_PROXY_COUNT = _env_int('TRUSTED_PROXY_COUNT', 0, minimum=0)
 
 if not REDIS_HOST and not DEBUG and not ALLOW_IN_MEMORY_CHANNEL_LAYER:
     raise ImproperlyConfigured(
@@ -183,13 +242,27 @@ if REDIS_HOST:
         },
     }
     CACHES = {
+        # Best-effort caches (throttles, listings, M-Pesa tokens): a Redis
+        # outage degrades them, it must not take the site down.
         'default': {
             'BACKEND': 'django_redis.cache.RedisCache',
             'LOCATION': f'redis://{REDIS_HOST}:{REDIS_PORT}/{REDIS_DB}',
             'OPTIONS': {
                 'CLIENT_CLASS': 'django_redis.client.DefaultClient',
+                'IGNORE_EXCEPTIONS': True,
             }
-        }
+        },
+        # Auth-critical state (lockout counters, 2FA challenges, TOTP replay
+        # guard): errors propagate so the code can fail closed with a 503.
+        # Do not add IGNORE_EXCEPTIONS here - a silent miss would be read as
+        # "no failures recorded" and disable the lockout.
+        'security': {
+            'BACKEND': 'django_redis.cache.RedisCache',
+            'LOCATION': f'redis://{REDIS_HOST}:{REDIS_PORT}/{REDIS_DB}',
+            'OPTIONS': {
+                'CLIENT_CLASS': 'django_redis.client.DefaultClient',
+            }
+        },
     }
 else:
     CHANNEL_LAYERS = {
@@ -200,7 +273,11 @@ else:
     CACHES = {
         'default': {
             'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
-        }
+        },
+        'security': {
+            'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+            'LOCATION': 'security',
+        },
     }
 
 # CORS settings
@@ -250,6 +327,8 @@ REST_FRAMEWORK = {
     ],
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
     'PAGE_SIZE': 10,
+    # Auth cache outages are reported as 503 instead of 500 (fail closed).
+    'EXCEPTION_HANDLER': 'users.exceptions.api_exception_handler',
     # Same trust decision as users.utils.lockout.client_ip: never read
     # X-Forwarded-For unless proxies are explicitly configured.
     'NUM_PROXIES': TRUSTED_PROXY_COUNT,
@@ -441,10 +520,9 @@ AUTH_USER_MODEL = "users.CustomUser"
 USE_I18N = True
 USE_TZ = True
 
-if REDIS_HOST:
-    SESSION_ENGINE = 'django.contrib.sessions.backends.cache'
-    SESSION_CACHE_ALIAS = 'default'
-else:
-    SESSION_ENGINE = 'django.contrib.sessions.backends.db'
+# Sessions live in the database, not in the cache: a Redis outage must not
+# sign every user out or make session lookups fail. The cache stays a
+# best-effort layer for everything that can be recomputed.
+SESSION_ENGINE = 'django.contrib.sessions.backends.db'
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
