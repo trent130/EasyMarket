@@ -1,0 +1,837 @@
+import json
+from datetime import timedelta
+
+import pytest
+from asgiref.sync import async_to_sync
+from channels.layers import get_channel_layer
+from channels.routing import URLRouter
+from channels.security.websocket import AllowedHostsOriginValidator
+from channels.testing import WebsocketCommunicator
+from django.conf import settings
+from django.utils import timezone
+from rest_framework_simplejwt.tokens import AccessToken
+
+from chat.models import Conversation
+from marketplace.models import Review
+from marketplace.routing import websocket_urlpatterns
+from products.models import Product
+from students.authentication import JWTAuthMiddleware
+from tests.factories import (
+    CartFactory,
+    CartItemFactory,
+    CategoryFactory,
+    CustomUserFactory,
+    ProductFactory,
+    ReviewFactory,
+)
+
+pytestmark = pytest.mark.django_db
+
+
+def _token(user):
+    return str(AccessToken.for_user(user))
+
+
+def _auth(user):
+    return {'HTTP_AUTHORIZATION': f'Bearer {_token(user)}'}
+
+
+def _ws_app():
+    return JWTAuthMiddleware(URLRouter(websocket_urlpatterns))
+
+
+def _marketplace_path(user=None):
+    query = f'?token={_token(user)}' if user else ''
+    return f'/ws/marketplace/{query}'
+
+
+def _chat_path(conversation, user=None):
+    query = f'?token={_token(user)}' if user else ''
+    return f'/ws/chat/{conversation.id}/{query}'
+
+
+def _seller():
+    user = CustomUserFactory(user_type='student')
+    return user, user.student_profile
+
+
+class TestTextbookViewSetAuthorization:
+    def _textbook(self, seller, isbn='9780000000001', **kwargs):
+        return ProductFactory(student=seller, isbn=isbn, **kwargs)
+
+    def test_detail_resolves_by_isbn(self, client):
+        user, seller = _seller()
+        textbook = self._textbook(seller)
+        resp = client.get(
+            f'/api/marketplace/textbooks/{textbook.isbn}/', **_auth(user)
+        )
+        assert resp.status_code == 200
+        assert resp.json()['id'] == textbook.id
+
+    def test_owner_can_update_by_isbn(self, client):
+        user, seller = _seller()
+        textbook = self._textbook(seller)
+        resp = client.patch(
+            f'/api/marketplace/textbooks/{textbook.isbn}/',
+            {'title': 'Updated title'},
+            content_type='application/json',
+            **_auth(user),
+        )
+        assert resp.status_code == 200
+        textbook.refresh_from_db()
+        assert textbook.title == 'Updated title'
+
+    def test_other_seller_cannot_update(self, client):
+        _, owner = _seller()
+        other_user, _ = _seller()
+        textbook = self._textbook(owner)
+        resp = client.patch(
+            f'/api/marketplace/textbooks/{textbook.isbn}/',
+            {'title': 'Hijacked'},
+            content_type='application/json',
+            **_auth(other_user),
+        )
+        assert resp.status_code == 404
+        textbook.refresh_from_db()
+        assert textbook.title != 'Hijacked'
+
+    def test_other_seller_cannot_delete(self, client):
+        _, owner = _seller()
+        other_user, _ = _seller()
+        textbook = self._textbook(owner)
+        resp = client.delete(
+            f'/api/marketplace/textbooks/{textbook.isbn}/', **_auth(other_user)
+        )
+        assert resp.status_code == 404
+        assert Product.objects.filter(pk=textbook.pk).exists()
+
+    def test_owner_can_delete(self, client):
+        user, seller = _seller()
+        textbook = self._textbook(seller)
+        resp = client.delete(
+            f'/api/marketplace/textbooks/{textbook.isbn}/', **_auth(user)
+        )
+        assert resp.status_code == 204
+        assert not Product.objects.filter(pk=textbook.pk).exists()
+
+    def test_student_field_is_not_writable(self, client):
+        user, seller = _seller()
+        _, other_seller = _seller()
+        textbook = self._textbook(seller)
+        resp = client.patch(
+            f'/api/marketplace/textbooks/{textbook.isbn}/',
+            {'student': other_seller.id},
+            content_type='application/json',
+            **_auth(user),
+        )
+        assert resp.status_code == 200
+        textbook.refresh_from_db()
+        assert textbook.student_id == seller.id
+
+    def test_anonymous_cannot_write(self, client):
+        _, seller = _seller()
+        textbook = self._textbook(seller)
+        resp = client.patch(
+            f'/api/marketplace/textbooks/{textbook.isbn}/',
+            {'title': 'Anon'},
+            content_type='application/json',
+        )
+        assert resp.status_code == 401
+
+
+class TestJWTAuthMiddleware:
+    def _resolve_user(self, query_string):
+        captured = []
+
+        async def app(scope, receive, send):
+            captured.append(scope['user'])
+
+        scope = {'type': 'websocket', 'query_string': query_string}
+        async_to_sync(JWTAuthMiddleware(app))(scope, None, None)
+        return captured[0]
+
+    def test_valid_token_authenticates(self):
+        user = CustomUserFactory()
+        resolved = self._resolve_user(f'token={_token(user)}'.encode())
+        assert resolved.pk == user.pk
+
+    def test_missing_token_is_anonymous(self):
+        resolved = self._resolve_user(b'')
+        assert resolved.is_authenticated is False
+
+    def test_invalid_token_is_anonymous(self):
+        resolved = self._resolve_user(b'token=not-a-jwt')
+        assert resolved.is_authenticated is False
+
+    def test_inactive_user_is_anonymous(self):
+        user = CustomUserFactory()
+        token = _token(user)
+        user.is_active = False
+        user.save(update_fields=['is_active'])
+        resolved = self._resolve_user(f'token={token}'.encode())
+        assert resolved.is_authenticated is False
+
+
+class TestWebsocketOriginValidator:
+    @staticmethod
+    async def _accepting_app(scope, receive, send):
+        await receive()
+        await send({'type': 'websocket.accept'})
+
+    def _connect(self, headers):
+        communicator = WebsocketCommunicator(
+            AllowedHostsOriginValidator(self._accepting_app),
+            '/ws/',
+            headers=headers,
+        )
+        return async_to_sync(communicator.connect)()
+
+    def test_allowed_origin_passes(self):
+        assert self._connect([(b'origin', b'http://localhost')]) == (True, None)
+
+    def test_foreign_origin_rejected(self):
+        connected, _ = self._connect([(b'origin', b'http://evil.example.com')])
+        assert connected is False
+
+    def test_missing_origin_rejected(self):
+        connected, _ = self._connect([])
+        assert connected is False
+
+
+@pytest.mark.django_db(transaction=True)
+class TestMarketplaceConsumer:
+    def test_anonymous_connection_rejected(self):
+        async def scenario():
+            communicator = WebsocketCommunicator(_ws_app(), _marketplace_path())
+            try:
+                return await communicator.connect()
+            finally:
+                await communicator.disconnect()
+
+        connected, code = async_to_sync(scenario)()
+        assert connected is False
+        assert code == 4403
+
+    def test_authenticated_connection_accepted(self):
+        user = CustomUserFactory()
+
+        async def scenario():
+            communicator = WebsocketCommunicator(_ws_app(), _marketplace_path(user))
+            try:
+                return await communicator.connect()
+            finally:
+                await communicator.disconnect()
+
+        connected, _ = async_to_sync(scenario)()
+        assert connected is True
+
+    def test_heartbeat_acknowledged(self):
+        user = CustomUserFactory()
+
+        async def scenario():
+            communicator = WebsocketCommunicator(_ws_app(), _marketplace_path(user))
+            try:
+                assert (await communicator.connect())[0] is True
+                await communicator.send_to(text_data=json.dumps({'type': 'HEARTBEAT'}))
+                return json.loads(await communicator.receive_from())
+            finally:
+                await communicator.disconnect()
+
+        assert async_to_sync(scenario)() == {'type': 'HEARTBEAT_ACK'}
+
+    def test_client_product_update_is_not_rebroadcast(self):
+        user = CustomUserFactory()
+
+        async def scenario():
+            communicator = WebsocketCommunicator(_ws_app(), _marketplace_path(user))
+            try:
+                assert (await communicator.connect())[0] is True
+                await communicator.send_to(text_data=json.dumps({
+                    'type': 'product_update',
+                    'product_id': 1,
+                    'action': 'delete',
+                    'data': {'title': 'spoofed'},
+                }))
+                return json.loads(await communicator.receive_from())
+            finally:
+                await communicator.disconnect()
+
+        response = async_to_sync(scenario)()
+        assert response['type'] == 'ERROR'
+
+    def test_batch_payload_must_be_a_list(self):
+        user = CustomUserFactory()
+
+        async def scenario():
+            communicator = WebsocketCommunicator(_ws_app(), _marketplace_path(user))
+            try:
+                assert (await communicator.connect())[0] is True
+                await communicator.send_to(text_data=json.dumps({
+                    'type': 'BATCH',
+                    'payload': {'not': 'a list'},
+                }))
+                return json.loads(await communicator.receive_from())
+            finally:
+                await communicator.disconnect()
+
+        assert async_to_sync(scenario)()['type'] == 'ERROR'
+
+    def test_invalid_json_is_rejected(self):
+        user = CustomUserFactory()
+
+        async def scenario():
+            communicator = WebsocketCommunicator(_ws_app(), _marketplace_path(user))
+            try:
+                assert (await communicator.connect())[0] is True
+                await communicator.send_to(text_data='not json')
+                return json.loads(await communicator.receive_from())
+            finally:
+                await communicator.disconnect()
+
+        assert async_to_sync(scenario)()['type'] == 'ERROR'
+
+    def test_binary_frame_returns_error(self):
+        user = CustomUserFactory()
+
+        async def scenario():
+            communicator = WebsocketCommunicator(_ws_app(), _marketplace_path(user))
+            try:
+                assert (await communicator.connect())[0] is True
+                await communicator.send_to(bytes_data=b'\x00\x01')
+                return json.loads(await communicator.receive_from())
+            finally:
+                await communicator.disconnect()
+
+        response = async_to_sync(scenario)()
+        assert response['type'] == 'ERROR'
+
+    def test_server_side_product_update_is_pushed(self):
+        user = CustomUserFactory()
+
+        async def scenario():
+            communicator = WebsocketCommunicator(_ws_app(), _marketplace_path(user))
+            try:
+                assert (await communicator.connect())[0] is True
+                await get_channel_layer().group_send(
+                    'marketplace_updates',
+                    {
+                        'type': 'product_update',
+                        'payload': {'products': [{'id': 42, 'title': 'Pushed'}]},
+                    },
+                )
+                return json.loads(await communicator.receive_from())
+            finally:
+                await communicator.disconnect()
+
+        assert async_to_sync(scenario)() == {
+            'type': 'PRODUCT_UPDATE',
+            'payload': {'products': [{'id': 42, 'title': 'Pushed'}]},
+        }
+
+
+@pytest.mark.django_db(transaction=True)
+class TestChatConsumer:
+    def _conversation(self, *participants):
+        conversation = Conversation.objects.create()
+        conversation.participants.add(*participants)
+        return conversation
+
+    def test_anonymous_connection_rejected(self):
+        member = CustomUserFactory()
+        conversation = self._conversation(member)
+
+        async def scenario():
+            communicator = WebsocketCommunicator(_ws_app(), _chat_path(conversation))
+            try:
+                return await communicator.connect()
+            finally:
+                await communicator.disconnect()
+
+        connected, code = async_to_sync(scenario)()
+        assert connected is False
+        assert code == 4403
+
+    def test_non_member_connection_rejected(self):
+        member = CustomUserFactory()
+        outsider = CustomUserFactory()
+        conversation = self._conversation(member)
+
+        async def scenario():
+            communicator = WebsocketCommunicator(
+                _ws_app(), _chat_path(conversation, outsider)
+            )
+            try:
+                return await communicator.connect()
+            finally:
+                await communicator.disconnect()
+
+        connected, code = async_to_sync(scenario)()
+        assert connected is False
+        assert code == 4403
+
+    def test_member_connection_accepted_and_message_broadcast(self):
+        member = CustomUserFactory()
+        other = CustomUserFactory()
+        conversation = self._conversation(member, other)
+
+        async def scenario():
+            communicator = WebsocketCommunicator(
+                _ws_app(), _chat_path(conversation, member)
+            )
+            try:
+                assert (await communicator.connect())[0] is True
+                await communicator.send_to(text_data=json.dumps({'message': 'hello'}))
+                return json.loads(await communicator.receive_from())
+            finally:
+                await communicator.disconnect()
+
+        response = async_to_sync(scenario)()
+        assert response['type'] == 'CHAT_MESSAGE'
+        assert response['payload']['content'] == 'hello'
+        assert response['payload']['sender_id'] == str(member.id)
+
+    def test_heartbeat_acknowledged(self):
+        member = CustomUserFactory()
+        conversation = self._conversation(member)
+
+        async def scenario():
+            communicator = WebsocketCommunicator(
+                _ws_app(), _chat_path(conversation, member)
+            )
+            try:
+                assert (await communicator.connect())[0] is True
+                await communicator.send_to(text_data=json.dumps({'type': 'HEARTBEAT'}))
+                return json.loads(await communicator.receive_from())
+            finally:
+                await communicator.disconnect()
+
+        assert async_to_sync(scenario)() == {'type': 'HEARTBEAT_ACK'}
+
+    def test_unknown_message_type_returns_error(self):
+        member = CustomUserFactory()
+        conversation = self._conversation(member)
+
+        async def scenario():
+            communicator = WebsocketCommunicator(
+                _ws_app(), _chat_path(conversation, member)
+            )
+            try:
+                assert (await communicator.connect())[0] is True
+                await communicator.send_to(text_data=json.dumps({'type': 'NOPE'}))
+                return json.loads(await communicator.receive_from())
+            finally:
+                await communicator.disconnect()
+
+        assert async_to_sync(scenario)()['type'] == 'ERROR'
+
+    def test_payload_envelope_message_is_broadcast(self):
+        member = CustomUserFactory()
+        conversation = self._conversation(member)
+
+        async def scenario():
+            communicator = WebsocketCommunicator(
+                _ws_app(), _chat_path(conversation, member)
+            )
+            try:
+                assert (await communicator.connect())[0] is True
+                await communicator.send_to(text_data=json.dumps({
+                    'type': 'CHAT_MESSAGE',
+                    'payload': {'message': 'enveloped'},
+                }))
+                return json.loads(await communicator.receive_from())
+            finally:
+                await communicator.disconnect()
+
+        response = async_to_sync(scenario)()
+        assert response['type'] == 'CHAT_MESSAGE'
+        assert response['payload']['content'] == 'enveloped'
+
+    def test_non_string_chat_message_returns_error(self):
+        member = CustomUserFactory()
+        conversation = self._conversation(member)
+
+        async def scenario():
+            communicator = WebsocketCommunicator(
+                _ws_app(), _chat_path(conversation, member)
+            )
+            try:
+                assert (await communicator.connect())[0] is True
+                await communicator.send_to(text_data=json.dumps({
+                    'type': 'CHAT_MESSAGE',
+                    'payload': {'message': 123},
+                }))
+                return json.loads(await communicator.receive_from())
+            finally:
+                await communicator.disconnect()
+
+        assert async_to_sync(scenario)()['type'] == 'ERROR'
+
+
+@pytest.mark.django_db(transaction=True)
+class TestAsgiWebsocketStack:
+    def _connect(self, user, origin):
+        from students.asgi import application
+
+        headers = [(b'origin', origin)] if origin else []
+        communicator = WebsocketCommunicator(
+            application, _marketplace_path(user), headers=headers
+        )
+
+        async def scenario():
+            try:
+                return await communicator.connect()
+            finally:
+                await communicator.disconnect()
+
+        return async_to_sync(scenario)()
+
+    def test_foreign_origin_rejected(self):
+        user = CustomUserFactory()
+        connected, _ = self._connect(user, b'http://evil.example.com')
+        assert connected is False
+
+    def test_allowed_origin_with_token_accepted(self):
+        user = CustomUserFactory()
+        allowed_origin = f'http://{settings.ALLOWED_HOSTS[0]}'.encode()
+        connected, _ = self._connect(user, allowed_origin)
+        assert connected is True
+
+
+class TestReviewViewSetAuthorization:
+    def _review(self):
+        seller_user, seller = _seller()
+        reviewer = CustomUserFactory()
+        product = ProductFactory(student=seller)
+        return ReviewFactory(product=product, reviewer=reviewer), reviewer, seller_user
+
+    def test_author_can_update(self, client):
+        review, reviewer, _ = self._review()
+        resp = client.patch(
+            f'/api/marketplace/reviews/{review.pk}/',
+            {'comment': 'Updated'},
+            content_type='application/json',
+            **_auth(reviewer),
+        )
+        assert resp.status_code == 200
+        review.refresh_from_db()
+        assert review.comment == 'Updated'
+
+    def test_author_can_delete(self, client):
+        review, reviewer, _ = self._review()
+        resp = client.delete(
+            f'/api/marketplace/reviews/{review.pk}/', **_auth(reviewer)
+        )
+        assert resp.status_code == 204
+        assert not Review.objects.filter(pk=review.pk).exists()
+
+    def test_product_seller_cannot_update_review(self, client):
+        review, _, seller_user = self._review()
+        resp = client.patch(
+            f'/api/marketplace/reviews/{review.pk}/',
+            {'comment': 'Seller edit'},
+            content_type='application/json',
+            **_auth(seller_user),
+        )
+        assert resp.status_code == 403
+        review.refresh_from_db()
+        assert review.comment != 'Seller edit'
+
+    def test_product_seller_cannot_delete_review(self, client):
+        review, _, seller_user = self._review()
+        resp = client.delete(
+            f'/api/marketplace/reviews/{review.pk}/', **_auth(seller_user)
+        )
+        assert resp.status_code == 403
+        assert Review.objects.filter(pk=review.pk).exists()
+
+    def test_unrelated_user_gets_not_found(self, client):
+        review, _, _ = self._review()
+        outsider = CustomUserFactory()
+        resp = client.patch(
+            f'/api/marketplace/reviews/{review.pk}/',
+            {'comment': 'Outsider edit'},
+            content_type='application/json',
+            **_auth(outsider),
+        )
+        assert resp.status_code == 404
+
+
+class TestSearchVisibilityAndValidation:
+    def test_search_hides_inactive_and_draft_products(self, client):
+        user = CustomUserFactory()
+        ProductFactory(title='Widget Visible')
+        ProductFactory(title='Widget Inactive', is_active=False)
+        ProductFactory(title='Widget Draft', is_draft=True)
+
+        resp = client.get(
+            '/api/marketplace/search/', {'q': 'Widget'}, **_auth(user)
+        )
+        assert resp.status_code == 200
+        titles = [p['title'] for p in resp.json()['products']]
+        assert titles == ['Widget Visible']
+
+    def test_invalid_category_returns_400(self, client):
+        user = CustomUserFactory()
+        resp = client.get(
+            '/api/marketplace/search/', {'category': 'not-an-id'}, **_auth(user)
+        )
+        assert resp.status_code == 400
+
+    def test_invalid_min_price_returns_400(self, client):
+        user = CustomUserFactory()
+        resp = client.get(
+            '/api/marketplace/search/', {'min_price': 'abc'}, **_auth(user)
+        )
+        assert resp.status_code == 400
+
+    def test_invalid_max_price_returns_400(self, client):
+        user = CustomUserFactory()
+        resp = client.get(
+            '/api/marketplace/search/', {'max_price': 'abc'}, **_auth(user)
+        )
+        assert resp.status_code == 400
+
+    def test_valid_category_filter(self, client):
+        user = CustomUserFactory()
+        category = CategoryFactory()
+        ProductFactory(title='In category', category=category)
+
+        resp = client.get(
+            '/api/marketplace/search/',
+            {'category': str(category.id)},
+            **_auth(user),
+        )
+        assert resp.status_code == 200
+        assert [p['title'] for p in resp.json()['products']] == ['In category']
+
+
+class TestRelatedProductsVisibility:
+    def test_related_products_hide_inactive_and_draft(self, client):
+        category = CategoryFactory()
+        target = ProductFactory(category=category, title='Target')
+        ProductFactory(category=category, title='Visible related')
+        ProductFactory(category=category, title='Draft related', is_draft=True)
+        ProductFactory(category=category, title='Inactive related', is_active=False)
+
+        resp = client.get(f'/api/products/products/{target.slug}/')
+        assert resp.status_code == 200
+        titles = [p['title'] for p in resp.json()['related_products']]
+        assert 'Visible related' in titles
+        assert 'Draft related' not in titles
+        assert 'Inactive related' not in titles
+
+
+class TestTextbookDuplicateIsbnResolution:
+    ISBN = '9780000000099'
+
+    def _listing(self, seller, **kwargs):
+        return ProductFactory(student=seller, isbn=self.ISBN, **kwargs)
+
+    def test_lookup_action_resolves_without_500(self, client):
+        user, seller = _seller()
+        self._listing(seller, title='First')
+        self._listing(seller, title='Second')
+
+        resp = client.get(
+            f'/api/marketplace/textbooks/{self.ISBN}/lookup/', **_auth(user)
+        )
+        assert resp.status_code == 200
+
+    def test_lookup_action_unknown_isbn_returns_404(self, client):
+        user, _ = _seller()
+        resp = client.get(
+            '/api/marketplace/textbooks/9780000000000/lookup/', **_auth(user)
+        )
+        assert resp.status_code == 404
+
+    def test_detail_read_with_duplicate_isbn_returns_a_visible_listing(self, client):
+        user, seller = _seller()
+        first = self._listing(seller, title='Visible one')
+        second = self._listing(seller, title='Visible two')
+        self._listing(seller, title='Draft one', is_draft=True)
+
+        resp = client.get(f'/api/marketplace/textbooks/{self.ISBN}/', **_auth(user))
+        assert resp.status_code == 200
+        assert resp.json()['id'] in {first.id, second.id}
+
+    def test_detail_read_returns_newest_visible_listing(self, client):
+        user, seller = _seller()
+        self._listing(
+            seller,
+            title='Older',
+            created_at=timezone.now() - timedelta(days=1),
+        )
+        newest = self._listing(seller, title='Newest', created_at=timezone.now())
+
+        resp = client.get(f'/api/marketplace/textbooks/{self.ISBN}/', **_auth(user))
+        assert resp.status_code == 200
+        assert resp.json()['id'] == newest.id
+
+    def test_owner_patch_targets_own_listing(self, client):
+        owner_user, owner = _seller()
+        _, other = _seller()
+        own = self._listing(owner, title='Mine')
+        other_listing = self._listing(other, title='Theirs')
+
+        resp = client.patch(
+            f'/api/marketplace/textbooks/{self.ISBN}/',
+            {'title': 'Mine updated'},
+            content_type='application/json',
+            **_auth(owner_user),
+        )
+        assert resp.status_code == 200
+        own.refresh_from_db()
+        other_listing.refresh_from_db()
+        assert own.title == 'Mine updated'
+        assert other_listing.title == 'Theirs'
+
+    def test_owner_delete_targets_own_listing(self, client):
+        owner_user, owner = _seller()
+        _, other = _seller()
+        own = self._listing(owner)
+        other_listing = self._listing(other)
+
+        resp = client.delete(
+            f'/api/marketplace/textbooks/{self.ISBN}/', **_auth(owner_user)
+        )
+        assert resp.status_code == 204
+        assert not Product.objects.filter(pk=own.pk).exists()
+        assert Product.objects.filter(pk=other_listing.pk).exists()
+
+    def test_seller_without_listing_gets_404(self, client):
+        _, seller = _seller()
+        outsider_user, _ = _seller()
+        listing = self._listing(seller, title='Not theirs')
+
+        resp = client.patch(
+            f'/api/marketplace/textbooks/{self.ISBN}/',
+            {'title': 'Hijacked'},
+            content_type='application/json',
+            **_auth(outsider_user),
+        )
+        assert resp.status_code == 404
+        listing.refresh_from_db()
+        assert listing.title == 'Not theirs'
+
+    def test_owner_with_two_listings_same_isbn_gets_409(self, client):
+        owner_user, owner = _seller()
+        self._listing(owner, title='One')
+        self._listing(owner, title='Two')
+
+        resp = client.patch(
+            f'/api/marketplace/textbooks/{self.ISBN}/',
+            {'title': 'Ambiguous'},
+            content_type='application/json',
+            **_auth(owner_user),
+        )
+        assert resp.status_code == 409
+
+
+class TestSearchNonFinitePrices:
+    @pytest.mark.parametrize('value', ['NaN', 'Infinity', '-Infinity'])
+    def test_min_price_must_be_finite(self, client, value):
+        user = CustomUserFactory()
+        resp = client.get(
+            '/api/marketplace/search/', {'min_price': value}, **_auth(user)
+        )
+        assert resp.status_code == 400
+
+    @pytest.mark.parametrize('value', ['NaN', 'Infinity', '-Infinity'])
+    def test_max_price_must_be_finite(self, client, value):
+        user = CustomUserFactory()
+        resp = client.get(
+            '/api/marketplace/search/', {'max_price': value}, **_auth(user)
+        )
+        assert resp.status_code == 400
+
+
+class TestRecommendationsVisibility:
+    def test_recommendations_hide_inactive_and_draft(self, client):
+        user = CustomUserFactory()
+        category = CategoryFactory()
+        purchased = ProductFactory(category=category)
+        CartItemFactory(cart=CartFactory(user=user), product=purchased)
+        ProductFactory(category=category, title='Visible recommendation')
+        ProductFactory(category=category, title='Draft recommendation', is_draft=True)
+        ProductFactory(category=category, title='Inactive recommendation', is_active=False)
+
+        resp = client.get('/api/marketplace/recommendations/', **_auth(user))
+        assert resp.status_code == 200
+        titles = [p['title'] for p in resp.json()]
+        assert 'Visible recommendation' in titles
+        assert 'Draft recommendation' not in titles
+        assert 'Inactive recommendation' not in titles
+
+
+class TestTextbookAdminAccess:
+    ISBN = '9780000000100'
+
+    def _admin(self):
+        # Admins do not get a Student profile from the post_save signal.
+        return CustomUserFactory(user_type='admin')
+
+    def test_admin_without_seller_profile_can_patch(self, client):
+        admin = self._admin()
+        _, seller = _seller()
+        textbook = ProductFactory(student=seller, isbn=self.ISBN, title='Before')
+
+        resp = client.patch(
+            f'/api/marketplace/textbooks/{self.ISBN}/',
+            {'title': 'Admin edited'},
+            content_type='application/json',
+            **_auth(admin),
+        )
+        assert resp.status_code == 200
+        textbook.refresh_from_db()
+        assert textbook.title == 'Admin edited'
+
+    def test_admin_without_seller_profile_can_delete(self, client):
+        admin = self._admin()
+        _, seller = _seller()
+        textbook = ProductFactory(student=seller, isbn=self.ISBN)
+
+        resp = client.delete(
+            f'/api/marketplace/textbooks/{self.ISBN}/', **_auth(admin)
+        )
+        assert resp.status_code == 204
+        assert not Product.objects.filter(pk=textbook.pk).exists()
+
+    def test_admin_can_create_for_a_named_seller(self, client):
+        admin = self._admin()
+        _, seller = _seller()
+
+        resp = client.post(
+            '/api/marketplace/textbooks/',
+            {'title': 'Admin created', 'price': '12.50', 'student': seller.id},
+            content_type='application/json',
+            **_auth(admin),
+        )
+        assert resp.status_code == 201
+        created = Product.objects.get(pk=resp.json()['id'])
+        assert created.student_id == seller.id
+
+    def test_admin_create_without_seller_returns_400(self, client):
+        admin = self._admin()
+
+        resp = client.post(
+            '/api/marketplace/textbooks/',
+            {'title': 'No seller', 'price': '12.50'},
+            content_type='application/json',
+            **_auth(admin),
+        )
+        assert resp.status_code == 400
+
+    def test_admin_patch_ambiguous_isbn_returns_409(self, client):
+        admin = self._admin()
+        _, seller_a = _seller()
+        _, seller_b = _seller()
+        ProductFactory(student=seller_a, isbn=self.ISBN)
+        ProductFactory(student=seller_b, isbn=self.ISBN)
+
+        resp = client.patch(
+            f'/api/marketplace/textbooks/{self.ISBN}/',
+            {'title': 'Ambiguous'},
+            content_type='application/json',
+            **_auth(admin),
+        )
+        assert resp.status_code == 409
