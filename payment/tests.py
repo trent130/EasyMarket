@@ -1249,6 +1249,29 @@ class TestPaymentAPI:
         assert response.status_code == 400
         assert Order.objects.filter(id=order.id).exists()
 
+    def test_cancel_between_lookup_and_attempt_creation_is_rejected(
+        self, client, auth_client
+    ):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            def cancel_before_create(*args, **kwargs):
+                # Simulates a cancel that slipped in after the unlocked
+                # lookup but before the attempt row was created.
+                Order.objects.filter(pk=order.pk).update(status='canceled')
+                return mpesa_client.return_value
+            mpesa_client.side_effect = cancel_before_create
+            response = auth_client(user).post(
+                '/api/payment/mpesa/',
+                {'phone_number': '254700000000', 'order_id': order.id},
+                content_type='application/json',
+            )
+
+        assert response.status_code == 400
+        mpesa_client.return_value.stk_push.assert_not_called()
+        assert not Transaction.objects.filter(order=order).exists()
+
     def test_second_payment_attempt_for_the_same_order_is_allowed(self, client, auth_client):
         user = CustomUserFactory()
         order = OrderFactory(user=user, payment_method='MPESA')
