@@ -21,7 +21,7 @@ def api_client():
 
 
 def test_review_payload_has_minimal_reviewer(api_client):
-    review = ReviewFactory(reviewer=api_client.user)
+    ReviewFactory(reviewer=api_client.user)
 
     response = api_client.get("/api/marketplace/reviews/")
 

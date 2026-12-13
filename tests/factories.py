@@ -1,10 +1,10 @@
 import factory
-from django.conf import settings
-from users.models import CustomUser, Student, UserProfile
-from products.models import Product, Category, ProductVariant
-from orders.models import Order, OrderItem, ShippingAddress, Refund
+
+from marketplace.models import Cart, CartItem, Message, Reaction, Review, WishList
+from orders.models import Order, OrderItem, Refund, ShippingAddress
 from payment.models import Transaction
-from marketplace.models import Message, Reaction, Review, Cart, CartItem, WishList
+from products.models import Category, Product, ProductVariant
+from users.models import CustomUser, Student, UserProfile
 
 
 class CustomUserFactory(factory.django.DjangoModelFactory):

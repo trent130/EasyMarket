@@ -1,8 +1,8 @@
 import pytest
-from users.models import CustomUser, UserProfile, Student
-from users.authentication import EmailOrUsernameModelBackend
-from tests.factories import StudentFactory
 
+from tests.factories import StudentFactory
+from users.authentication import EmailOrUsernameModelBackend
+from users.models import CustomUser, Student, UserProfile
 
 pytestmark = pytest.mark.django_db
 

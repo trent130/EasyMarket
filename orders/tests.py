@@ -1,8 +1,16 @@
-import pytest
 from decimal import Decimal
-from orders.models import Order, Refund
-from tests.factories import OrderFactory, OrderItemFactory, ShippingAddressFactory, CustomUserFactory, ProductFactory, TransactionFactory
 
+import pytest
+
+from orders.models import Order, Refund
+from tests.factories import (
+    CustomUserFactory,
+    OrderFactory,
+    OrderItemFactory,
+    ProductFactory,
+    ShippingAddressFactory,
+    TransactionFactory,
+)
 
 pytestmark = pytest.mark.django_db
 

@@ -981,6 +981,7 @@ class TestRefreshTokenVersion:
 class TestSecretDecryption:
     def test_ciphertext_with_wrong_key_is_not_treated_as_plaintext(self, settings):
         from cryptography.fernet import InvalidToken
+
         from users.utils.crypto import decrypt_secret, encrypt_secret
 
         encrypted = encrypt_secret('ABC123')
