@@ -44,6 +44,9 @@ urlpatterns = [
     path('webhooks/mpesa/reversal/',
          views.mpesa_reversal_callback,
          name='mpesa-reversal'),
+    path('webhooks/mpesa/status/',
+         views.mpesa_status_result,
+         name='mpesa-status-result'),
     # Aliases kept for the URLs configured in payment/mpesa.py.
     path('reversal-callback/',
          views.mpesa_reversal_callback,
