@@ -12,7 +12,7 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
 from marketplace.models import Review
-from users.models import Student
+from users.utils.profiles import require_student_profile
 
 from .models import Category, Product
 from .search import search_products
@@ -269,7 +269,7 @@ class ProductViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         """Create product with inventory tracking"""
-        student = Student.objects.get(user=self.request.user)
+        student = require_student_profile(self.request.user)
         product = serializer.save(student=student)
         product.total_sales = 0
         product.total_revenue = 0
@@ -477,71 +477,65 @@ class ProductViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['get'])
     def my_products(self, request):
         """Get current user's products including drafts"""
-        try:
-            student = Student.objects.get(user=request.user)
-            queryset = self.get_queryset().filter(student=student)
-            params = request.query_params
+        student = require_student_profile(request.user)
+        queryset = self.get_queryset().filter(student=student)
+        params = request.query_params
 
-            # Filter by draft status if specified
-            is_draft = params.get('is_draft')
-            if is_draft is not None:
-                queryset = queryset.filter(is_draft=is_draft.lower() == 'true')
+        # Filter by draft status if specified
+        is_draft = params.get('is_draft')
+        if is_draft is not None:
+            queryset = queryset.filter(is_draft=is_draft.lower() == 'true')
 
-            # Status buckets used by the seller dashboard (draft/active/sold).
-            status_filter = params.get('status')
-            if status_filter and status_filter != 'all':
-                if status_filter == 'draft':
-                    queryset = queryset.filter(is_draft=True)
-                elif status_filter == 'active':
-                    queryset = queryset.filter(
-                        is_draft=False, is_active=True, stock__gt=0
-                    )
-                elif status_filter == 'sold':
-                    queryset = queryset.filter(is_draft=False, stock=0)
-
-            search = params.get('search')
-            if search:
+        # Status buckets used by the seller dashboard (draft/active/sold).
+        status_filter = params.get('status')
+        if status_filter and status_filter != 'all':
+            if status_filter == 'draft':
+                queryset = queryset.filter(is_draft=True)
+            elif status_filter == 'active':
                 queryset = queryset.filter(
-                    Q(title__icontains=search) | Q(description__icontains=search)
+                    is_draft=False, is_active=True, stock__gt=0
                 )
+            elif status_filter == 'sold':
+                queryset = queryset.filter(is_draft=False, stock=0)
 
-            category = params.get('category')
-            if category and category != 'all':
-                if category.isdigit():
-                    queryset = queryset.filter(category_id=category)
-                else:
-                    queryset = queryset.filter(category__slug=category)
+        search = params.get('search')
+        if search:
+            queryset = queryset.filter(
+                Q(title__icontains=search) | Q(description__icontains=search)
+            )
 
-            # Honour the dashboard's page size (page_size or its limit alias).
-            page_size = params.get('page_size') or params.get('limit')
-            if page_size is not None:
-                try:
-                    page_size = int(page_size)
-                except (TypeError, ValueError):
-                    page_size = None
-                if page_size and page_size > 0 and self.paginator is not None:
-                    self.paginator.page_size = page_size
+        category = params.get('category')
+        if category and category != 'all':
+            if category.isdigit():
+                queryset = queryset.filter(category_id=category)
+            else:
+                queryset = queryset.filter(category__slug=category)
 
-            page = self.paginate_queryset(queryset)
-            if page is not None:
-                serializer = ProductListSerializer(
-                    page,
-                    many=True,
-                    context={'request': request}
-                )
-                return self.get_paginated_response(serializer.data)
+        # Honour the dashboard's page size (page_size or its limit alias).
+        page_size = params.get('page_size') or params.get('limit')
+        if page_size is not None:
+            try:
+                page_size = int(page_size)
+            except (TypeError, ValueError):
+                page_size = None
+            if page_size and page_size > 0 and self.paginator is not None:
+                self.paginator.page_size = page_size
 
+        page = self.paginate_queryset(queryset)
+        if page is not None:
             serializer = ProductListSerializer(
-                queryset,
+                page,
                 many=True,
                 context={'request': request}
             )
-            return Response(serializer.data)
-        except Student.DoesNotExist:
-            return Response(
-                {'error': 'Student profile not found'},
-                status=status.HTTP_404_NOT_FOUND
-            )
+            return self.get_paginated_response(serializer.data)
+
+        serializer = ProductListSerializer(
+            queryset,
+            many=True,
+            context={'request': request}
+        )
+        return Response(serializer.data)
 
     @action(detail=False, methods=['post'])
     def validate_product(self, request):
@@ -576,101 +570,89 @@ class ProductViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['get', 'patch', 'delete'], url_path='draft')
     def manage_draft(self, request, pk=None, slug=None):
         """Get, update, or delete a draft"""
-        try:
-            student = Student.objects.get(user=request.user)
-            product_lookup = {'id': pk} if pk is not None else {'slug': slug}
-            product = get_object_or_404(
-                Product,
-                **product_lookup,
-                student=student,
-                is_draft=True
+        student = require_student_profile(request.user)
+        product_lookup = {'id': pk} if pk is not None else {'slug': slug}
+        product = get_object_or_404(
+            Product,
+            **product_lookup,
+            student=student,
+            is_draft=True
+        )
+
+        if request.method == 'GET':
+            serializer = ProductDraftSerializer(
+                product,
+                context={'request': request}
             )
+            return Response(serializer.data)
 
-            if request.method == 'GET':
-                serializer = ProductDraftSerializer(
-                    product,
-                    context={'request': request}
-                )
-                return Response(serializer.data)
-
-            elif request.method == 'PATCH':
-                serializer = ProductDraftSerializer(
-                    product,
-                    data=request.data,
-                    partial=True,
-                    context={'request': request}
-                )
-                if serializer.is_valid():
-                    product = serializer.save()
-                    return Response(
-                        ProductDraftSerializer(product, context={'request': request}).data
-                    )
-                return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-
-            elif request.method == 'DELETE':
-                product.delete()
-                return Response(status=status.HTTP_204_NO_CONTENT)
-
-        except Student.DoesNotExist:
-            return Response(
-                {'error': 'Student profile not found'},
-                status=status.HTTP_404_NOT_FOUND
+        elif request.method == 'PATCH':
+            serializer = ProductDraftSerializer(
+                product,
+                data=request.data,
+                partial=True,
+                context={'request': request}
             )
+            if serializer.is_valid():
+                product = serializer.save()
+                return Response(
+                    ProductDraftSerializer(product, context={'request': request}).data
+                )
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        elif request.method == 'DELETE':
+            product.delete()
+            return Response(status=status.HTTP_204_NO_CONTENT)
+
 
     @action(detail=True, methods=['post'], url_path='draft/publish')
     def publish_draft(self, request, pk=None, slug=None):
         """Publish a draft product"""
-        try:
-            student = Student.objects.get(user=request.user)
-            product_lookup = {'id': pk} if pk is not None else {'slug': slug}
-            product = get_object_or_404(
-                Product,
-                **product_lookup,
-                student=student,
-                is_draft=True
-            )
+        student = require_student_profile(request.user)
+        product_lookup = {'id': pk} if pk is not None else {'slug': slug}
+        product = get_object_or_404(
+            Product,
+            **product_lookup,
+            student=student,
+            is_draft=True
+        )
 
-            # Validate that the product has all required fields for publishing
-            validation_data = {
-                'title': product.title,
-                'description': product.description,
-                'price': product.price,
-                'category': product.category.id if product.category else None,
-                'condition': product.condition,
-                'stock': product.stock
-            }
+        # Validate that the product has all required fields for publishing
+        validation_data = {
+            'title': product.title,
+            'description': product.description,
+            'price': product.price,
+            'category': product.category.id if product.category else None,
+            'condition': product.condition,
+            'stock': product.stock
+        }
 
-            validator = ProductValidationSerializer(data=validation_data)
-            if validator.is_valid():
-                validation_result = validator.validated_data
-                if validation_result['is_valid']:
-                    # Publish the product
-                    product.is_draft = False
-                    product.save()
+        validator = ProductValidationSerializer(data=validation_data)
+        if validator.is_valid():
+            validation_result = validator.validated_data
+            if validation_result['is_valid']:
+                # Publish the product
+                product.is_draft = False
+                product.save()
 
-                    # Clear caches
-                    invalidate_product_cache()
+                # Clear caches
+                invalidate_product_cache()
 
-                    return Response(
-                        ProductDetailSerializer(product, context={'request': request}).data,
-                        status=status.HTTP_200_OK
-                    )
-                else:
-                    return Response({
-                        'error': 'Product validation failed',
-                        'validation_errors': validation_result['errors']
-                    }, status=status.HTTP_400_BAD_REQUEST)
+                return Response(
+                    ProductDetailSerializer(product, context={'request': request}).data,
+                    status=status.HTTP_200_OK
+                )
             else:
                 return Response({
                     'error': 'Product validation failed',
-                    'validation_errors': validator.errors
+                    'validation_errors': validation_result['errors']
                 }, status=status.HTTP_400_BAD_REQUEST)
+        else:
+            return Response({
+                'error': 'Product validation failed',
+                'validation_errors': validator.errors
+            }, status=status.HTTP_400_BAD_REQUEST)
 
-        except Student.DoesNotExist:
-            return Response(
-                {'error': 'Student profile not found'},
-                status=status.HTTP_404_NOT_FOUND
-            )
 
     @action(detail=False, methods=['post'], url_path='upload-image')
     def upload_image(self, request):
@@ -680,35 +662,29 @@ class ProductViewSet(viewsets.ModelViewSet):
             image = serializer.validated_data['image']
 
             # Create a temporary product to save the image
-            try:
-                # Resolve the profile first: a missing Student row is a 404.
-                Student.objects.get(user=request.user)
+            # Resolve the profile first: a missing Student row is a 403.
+            require_student_profile(request.user)
 
-                # Save the image to media directory
-                import os
-                import uuid
+            # Save the image to media directory
+            import os
+            import uuid
 
-                from django.core.files.base import ContentFile
-                from django.core.files.storage import default_storage
+            from django.core.files.base import ContentFile
+            from django.core.files.storage import default_storage
 
-                # Generate unique filename
-                file_extension = os.path.splitext(image.name)[1]
-                unique_filename = f"product_images/{uuid.uuid4()}{file_extension}"
+            # Generate unique filename
+            file_extension = os.path.splitext(image.name)[1]
+            unique_filename = f"product_images/{uuid.uuid4()}{file_extension}"
 
-                # Save the file
-                file_path = default_storage.save(unique_filename, ContentFile(image.read()))
-                file_url = default_storage.url(file_path)
+            # Save the file
+            file_path = default_storage.save(unique_filename, ContentFile(image.read()))
+            file_url = default_storage.url(file_path)
 
-                # Return the URL
-                return Response({
-                    'url': request.build_absolute_uri(file_url)
-                }, status=status.HTTP_201_CREATED)
+            # Return the URL
+            return Response({
+                'url': request.build_absolute_uri(file_url)
+            }, status=status.HTTP_201_CREATED)
 
-            except Student.DoesNotExist:
-                return Response(
-                    {'error': 'Student profile not found'},
-                    status=status.HTTP_404_NOT_FOUND
-                )
 
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
