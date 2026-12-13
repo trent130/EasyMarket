@@ -66,7 +66,8 @@ class MpesaClient:
                 "Password": password,
                 "Timestamp": timestamp,
                 "TransactionType": "CustomerPayBillOnline",
-                "Amount": int(amount),
+                # Daraja expects a decimal string; int() would truncate cents.
+                "Amount": str(amount),
                 "PartyA": phone_number,
                 "PartyB": self.business_shortcode,
                 "PhoneNumber": phone_number,
@@ -136,8 +137,10 @@ class MpesaClient:
                 "Amount": str(amount),
                 "ReceiverParty": self.business_shortcode,
                 "RecieverIdentifierType": "11",
-                "ResultURL": f"{settings.PAYMENT_HOST}/api/payment/reversal-callback/",
-                "QueueTimeOutURL": f"{settings.PAYMENT_HOST}/api/payment/reversal-timeout/",
+                # Must match a routed URL: the reversal result is what
+                # finalises a refund, not the initial API response.
+                "ResultURL": f"{settings.PAYMENT_HOST}/api/payment/webhooks/mpesa/reversal/",
+                "QueueTimeOutURL": f"{settings.PAYMENT_HOST}/api/payment/timeout-callback/",
                 "Remarks": remarks,
                 "Occasion": ""
             }
@@ -152,7 +155,9 @@ class MpesaClient:
             return {
                 'success': str(result.get('ResponseCode')) == "0",
                 'message': result.get('ResponseDescription'),
-                'refund_id': result.get('RefundRequestID')
+                'refund_id': result.get('ConversationID'),
+                'conversation_id': result.get('ConversationID'),
+                'originator_conversation_id': result.get('OriginatorConversationID'),
             }
         except requests.exceptions.RequestException as e:
             logger.error(f"Refund processing error: {str(e)}")

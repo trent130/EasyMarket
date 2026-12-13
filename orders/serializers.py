@@ -1,4 +1,6 @@
 from decimal import Decimal
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction as db_transaction
 from rest_framework import serializers
 from .models import Order, OrderItem, ShippingAddress, Refund
 from products.models import Product
@@ -26,6 +28,7 @@ class ShippingAddressSerializer(serializers.ModelSerializer):
 
 class OrderItemSerializer(serializers.ModelSerializer):
     product_id = serializers.IntegerField(write_only=True)
+    quantity = serializers.IntegerField(min_value=1)
     product_name = serializers.CharField(source='product.title', read_only=True)
     product_image = serializers.SerializerMethodField()
     total = serializers.SerializerMethodField()
@@ -46,8 +49,10 @@ class OrderItemSerializer(serializers.ModelSerializer):
         return str(Decimal(str(obj.price)) * obj.quantity)
 
     def validate_product_id(self, value):
-        if not Product.objects.filter(id=value).exists():
-            raise serializers.ValidationError('Product not found.')
+        if not Product.objects.filter(
+            id=value, is_active=True, is_draft=False
+        ).exists():
+            raise serializers.ValidationError('Product not found or unavailable.')
         return value
 
 
@@ -59,33 +64,72 @@ class OrderCreateSerializer(serializers.ModelSerializer):
         model = Order
         fields = ['items', 'shipping_address', 'payment_method', 'notes']
 
+    def validate_items(self, value):
+        if not value:
+            raise serializers.ValidationError('At least one item is required.')
+        return value
+
     def create(self, validated_data):
         items_data = validated_data.pop('items')
         shipping_data = validated_data.pop('shipping_address', None)
 
-        shipping_address = None
-        if shipping_data:
-            shipping_address = ShippingAddress.objects.create(
-                user=validated_data['user'],
-                **shipping_data,
+        # If any line fails (unavailable product, missing stock) the whole
+        # order, its items and its stock reservations are rolled back.
+        with db_transaction.atomic():
+            shipping_address = None
+            if shipping_data:
+                shipping_address = ShippingAddress.objects.create(
+                    user=validated_data['user'],
+                    **shipping_data,
+                )
+
+            order = Order.objects.create(
+                **validated_data,
+                shipping_address=shipping_address,
+                total_amount=Decimal('0.00'),
             )
 
-        order = Order.objects.create(
-            **validated_data,
-            shipping_address=shipping_address,
-            total_amount=Decimal('0.00'),
-        )
+            # Lock every product once, in a deterministic order, so two
+            # concurrent orders with overlapping items cannot deadlock.
+            product_ids = sorted({item['product_id'] for item in items_data})
+            locked_products = {
+                product.id: product
+                for product in Product.objects.select_for_update()
+                .filter(id__in=product_ids)
+                .order_by('id')
+            }
 
-        total = Decimal('0.00')
-        for item_data in items_data:
-            product = Product.objects.get(id=item_data['product_id'])
-            price = product.price
-            qty = item_data['quantity']
-            total += Decimal(str(price)) * qty
-            OrderItem.objects.create(order=order, product=product, quantity=qty, price=price)
+            total = Decimal('0.00')
+            for item_data in items_data:
+                product = locked_products.get(item_data['product_id'])
+                if product is None:
+                    raise serializers.ValidationError({
+                        'items': 'Product not found.'
+                    })
+                if not product.is_active or product.is_draft:
+                    raise serializers.ValidationError({
+                        'items': f'Product {product.id} is not available.'
+                    })
+                qty = item_data['quantity']
+                try:
+                    reserved = product.reserve_stock(qty)
+                except DjangoValidationError as exc:
+                    raise serializers.ValidationError({
+                        'items': str(exc)
+                    }) from exc
+                if not reserved:
+                    raise serializers.ValidationError({
+                        'items': f'Not enough stock for product {product.id}.'
+                    })
+                price = product.price
+                total += Decimal(str(price)) * qty
+                OrderItem.objects.create(
+                    order=order, product=product, quantity=qty, price=price
+                )
 
-        order.total_amount = total
-        order.save(update_fields=['total_amount'])
+            order.total_amount = total
+            order.stock_reserved = True
+            order.save(update_fields=['total_amount', 'stock_reserved'])
         return order
 
 

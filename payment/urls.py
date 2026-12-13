@@ -38,10 +38,17 @@ urlpatterns = [
          views.mpesa_callback,
          name='mpesa-confirmation'),
     path('webhooks/mpesa/validation/',
-         views.mpesa_callback,
+         views.mpesa_validation,
          name='mpesa-validation'),
     path('webhooks/mpesa/reversal/',
-         views.mpesa_callback,
+         views.mpesa_reversal_callback,
          name='mpesa-reversal'),
+    # Aliases kept for the URLs configured in payment/mpesa.py.
+    path('reversal-callback/',
+         views.mpesa_reversal_callback,
+         name='reversal-callback'),
+    path('timeout-callback/',
+         views.mpesa_reversal_callback,
+         name='reversal-timeout'),
 
 ]
