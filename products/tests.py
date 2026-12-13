@@ -259,6 +259,18 @@ class TestProductStatusFields:
         assert by_title['Unpublished']['is_draft'] is True
 
 
+class TestSellerUserIdField:
+    """seller_user_id exposes the seller's CustomUser id, not the Student id."""
+
+    def test_list_exposes_seller_user_id(self):
+        product = ProductFactory()
+        assert ProductListSerializer(product).data['seller_user_id'] == str(product.student.user_id)
+
+    def test_detail_exposes_seller_user_id(self):
+        product = ProductFactory()
+        assert ProductDetailSerializer(product).data['seller_user_id'] == str(product.student.user_id)
+
+
 class TestProductAPI:
     def test_category_list(self, client):
         CategoryFactory(name="Books")
