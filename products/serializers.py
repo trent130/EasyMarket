@@ -5,7 +5,7 @@ from django.db.models import Avg, Count
 from rest_framework import serializers
 
 from marketplace.models import Review
-from users.models import Student
+from users.utils.profiles import require_student_profile
 
 # from django.core.exceptions import ValidationError
 # from django.utils.text import slugify
@@ -439,7 +439,7 @@ class ProductDraftSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         variants_data = validated_data.pop('variants', [])
         validated_data['is_draft'] = True
-        student = Student.objects.get(user=self.context['request'].user)
+        student = require_student_profile(self.context['request'].user)
         product = Product.objects.create(student=student, **validated_data)
 
         # Create variants if provided
