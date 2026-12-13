@@ -276,12 +276,31 @@ class Product(models.Model):
             models.Index(fields=['stock']),
         ]
 
+    @classmethod
+    def from_db(cls, db, field_names, values, **kwargs):
+        instance = super().from_db(db, field_names, values, **kwargs)
+        if 'reserved_stock' in field_names:
+            instance._reserved_stock_at_load = instance.reserved_stock
+        return instance
+
+    def refresh_from_db(self, *args, **kwargs):
+        super().refresh_from_db(*args, **kwargs)
+        fields = kwargs.get('fields', args[1] if len(args) > 1 else None)
+        if fields is None or 'reserved_stock' in fields:
+            # Keep the "written only when changed" baseline in sync.
+            self._reserved_stock_at_load = self.reserved_stock
+
     def save(self, *args, **kwargs):
-        # Generate slug if not provided
         """
         Save the product instance. If the slug is not set, it
         is automatically generated from the title. Also validates
         that reserved stock does not exceed total stock.
+
+        ``reserved_stock`` is only mutated by the reservation primitives
+        (``reserve_stock``/``release_stock``) with targeted ``UPDATE``s, so a
+        save never writes back the value loaded earlier in memory: a
+        reservation may have happened since. It is written only when it was
+        explicitly changed on this instance.
 
         Raises:
             ValidationError: If reserved stock exceeds total stock.
@@ -299,7 +318,35 @@ class Product(models.Model):
         if self.reserved_stock > self.stock:
             raise ValidationError("Reserved stock cannot exceed total stock")
 
+        adding = self._state.adding
+        if not adding:
+            update_fields = kwargs.get('update_fields')
+            reserved_untouched = (
+                getattr(self, '_reserved_stock_at_load', None)
+                == self.reserved_stock
+            )
+            if reserved_untouched:
+                if update_fields is None:
+                    kwargs['update_fields'] = [
+                        field.name
+                        for field in self._meta.concrete_fields
+                        if field.name != 'reserved_stock'
+                        and not field.primary_key
+                    ]
+                else:
+                    update_fields = [
+                        name for name in update_fields
+                        if name != 'reserved_stock'
+                    ]
+                    if not update_fields:
+                        return
+                    kwargs['update_fields'] = update_fields
+
         super().save(*args, **kwargs)
+        if adding:
+            # Behave like a freshly loaded instance from now on: a later save
+            # must not write back this (possibly stale) reserved_stock.
+            self._reserved_stock_at_load = self.reserved_stock
 
     def __str__(self):
         """
@@ -355,12 +402,27 @@ class Product(models.Model):
         return False
 
     def update_stock(self, quantity):
-        """Update total stock with validation"""
-        if quantity < self.reserved_stock:
+        """Update total stock with validation.
+
+        The check against ``reserved_stock`` runs in the database, so a
+        stale in-memory copy can neither bypass it nor overwrite a
+        concurrent reservation.
+        """
+        if quantity < 0:
+            raise ValidationError("Stock cannot be negative")
+        updated = Product.objects.filter(
+            id=self.id,
+            reserved_stock__lte=quantity,
+        ).update(
+            stock=quantity,
+            last_stock_update=timezone.now(),
+        )
+        if not updated:
             raise ValidationError("New stock level cannot be less than reserved stock")
         self.stock = quantity
-        self.last_stock_update = timezone.now()
-        self.save()
+        self.refresh_from_db(
+            fields=['stock', 'reserved_stock', 'last_stock_update']
+        )
         logger.info(f"Updated stock to {quantity} for product {self.id}")
 
     def increment_views(self):

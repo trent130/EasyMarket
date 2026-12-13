@@ -702,6 +702,43 @@ class TestPaymentAPI:
         assert order.payment_status is True
         assert order.payment_date is not None
 
+    def test_paid_order_consumes_the_stock_reservation(self, client, jwt_client_factory):
+        user = CustomUserFactory()
+        product = ProductFactory(stock=5)
+        created = jwt_client_factory(user).post(
+            '/api/orders/orders/',
+            {
+                'items': [{'product_id': product.id, 'quantity': 2}],
+                'payment_method': 'MPESA',
+            },
+            content_type='application/json',
+        )
+        assert created.status_code == 201
+        order = Order.objects.get(id=created.json()['id'])
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='CALLBACK-CONSUME',
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            response = client.post(
+                '/api/payment/mpesa-callback/',
+                self._callback_payload('CALLBACK-CONSUME', amount=transaction.amount),
+                content_type='application/json',
+            )
+
+        assert response.status_code == 200
+        order.refresh_from_db()
+        product.refresh_from_db()
+        assert order.payment_status is True
+        assert order.stock_reserved is False
+        # The reservation became a sale: both counters drop by the quantity.
+        assert product.stock == 3
+        assert product.reserved_stock == 0
+
     def test_mpesa_callback_is_unauthenticated(self, client):
         user = CustomUserFactory()
         order = OrderFactory(user=user, payment_method='MPESA')
