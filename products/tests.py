@@ -1,14 +1,11 @@
-import pytest
 from decimal import Decimal
-from django.core.exceptions import ValidationError
-from django.db import transaction
-from products.models import Product, Category, ProductVariant
-from products.serializers import ProductVariantSerializer
-from tests.factories import (
-    ProductFactory, CategoryFactory, ProductVariantFactory, StudentFactory,
-    ReviewFactory
-)
 
+import pytest
+from django.core.exceptions import ValidationError
+
+from products.models import Product
+from products.serializers import ProductVariantSerializer
+from tests.factories import CategoryFactory, ProductFactory, ProductVariantFactory, StudentFactory
 
 pytestmark = pytest.mark.django_db
 
@@ -265,14 +262,13 @@ class TestProductAPI:
     def test_my_products_authenticated(self, client, auth_client):
         student = StudentFactory()
         ProductFactory(student=student)
-        product2 = ProductFactory(student=student)
+        ProductFactory(student=student)
         client = auth_client(student.user)
         resp = client.get(
-            f"/api/products/products/my-products/",
+            "/api/products/products/my-products/",
         )
         assert resp.status_code == 200
         assert resp.json()["count"] >= 2
-        assert resp.json()["count"] >= 1
 
     def test_create_product_invalid_price(self, client, auth_client):
         student = StudentFactory()
@@ -316,8 +312,8 @@ class TestProductAPI:
         assert product.title == "Original"
 
     def test_delete_product_image_requires_ownership(self, client, auth_client):
-        from django.core.files.uploadedfile import SimpleUploadedFile
         from django.core.files.storage import default_storage
+        from django.core.files.uploadedfile import SimpleUploadedFile
 
         owner = StudentFactory()
         other_student = StudentFactory()

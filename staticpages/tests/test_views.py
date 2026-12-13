@@ -1,7 +1,7 @@
 import pytest
+
 from staticpages.models import StaticPage
 from users.models import CustomUser
-
 
 pytestmark = pytest.mark.django_db
 
