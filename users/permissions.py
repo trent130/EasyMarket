@@ -39,3 +39,29 @@ class IsOwnerOrAdmin(permissions.BasePermission):
         if hasattr(obj, 'student') and hasattr(request.user, 'student'):
             return obj.student == request.user.student
         return False
+
+
+class TwoFactorVerified(permissions.BasePermission):
+    """Require a per-login 2FA-verified token for accounts with 2FA enabled.
+
+    The verified state lives in the access token's ``2fa`` claim (set only by
+    the 2FA challenge endpoint), not in a global user flag. Management
+    endpoints under /api/users/auth/2fa/ stay reachable so a user can finish
+    setup, verify or disable 2FA.
+    """
+    message = {'error': 'Two-factor authentication required', 'code': '2FA_REQUIRED'}
+    exempt_prefixes = ('/api/users/auth/2fa/',)
+
+    def has_permission(self, request, view):
+        user = getattr(request, 'user', None)
+        if user is None or not user.is_authenticated:
+            # Leave anonymous handling to IsAuthenticated.
+            return True
+        path = getattr(request, 'path_info', '') or ''
+        if path.startswith(self.exempt_prefixes):
+            return True
+        student = getattr(user, 'student_profile', None)
+        if student is None or not student.two_factor_enabled:
+            return True
+        auth = getattr(request, 'auth', None)
+        return bool(auth) and auth.get('2fa') is True

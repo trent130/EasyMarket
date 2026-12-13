@@ -1,13 +1,14 @@
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
+from users.permissions import TwoFactorVerified
 from rest_framework.response import Response
 from django.shortcuts import get_object_or_404
 from .models import Transaction
 
 
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, TwoFactorVerified])
 def check_payment_status(request, transaction_id):
     """API endpoint to check payment status."""
     try:

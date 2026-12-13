@@ -1,10 +1,14 @@
 from django.db import models
 from django.contrib.auth.models import AbstractBaseUser, BaseUserManager, PermissionsMixin
+import secrets
+import string
 import uuid
+from django.contrib.auth.hashers import check_password, make_password
 from django.db.models.signals import post_save
 from django.dispatch import receiver
 from django.conf import settings
 from django.utils import timezone
+from .utils.crypto import decrypt_secret, encrypt_secret
 
 # Custom user manager
 class CustomUserManager(BaseUserManager):
@@ -43,6 +47,9 @@ class CustomUser(AbstractBaseUser, PermissionsMixin):
     reset_token_expiry = models.DateTimeField(null=True, blank=True)
     email_verified = models.BooleanField(default=False)
     email_verification_token = models.CharField(max_length=100, blank=True, default='')
+    # Incremented whenever every outstanding JWT for the user must be revoked
+    # (password reset/change). Tokens carry this value as a claim.
+    token_version = models.PositiveIntegerField(default=0)
 
     objects = CustomUserManager()
 
@@ -89,8 +96,9 @@ class Student(models.Model):
     
     # Two-factor authentication fields
     two_factor_enabled = models.BooleanField(default=False, db_index=True)
-    two_factor_verified = models.BooleanField(default=False)
-    two_factor_secret = models.CharField(max_length=32, blank=True, null=True)
+    # Encrypted at rest (see users.utils.crypto); 255 chars fits a Fernet token.
+    two_factor_secret = models.CharField(max_length=255, blank=True, null=True)
+    # List of Django password-hasher digests, one per unused backup code.
     backup_codes = models.JSONField(default=list, blank=True)
     
     # Timestamps
@@ -119,28 +127,55 @@ class Student(models.Model):
         return self.user.email
     
     def generate_backup_codes(self, count=8):
-        """Generate backup codes for 2FA recovery"""
-        import random
-        import string
-        codes = []
-        for _ in range(count):
-            code = ''.join(random.choices(string.ascii_uppercase + string.digits, k=8))
-            codes.append(code)
-        self.backup_codes = codes
-        self.save()
+        """Generate one-time backup codes, storing only their hashes.
+
+        Returns the plaintext codes so they can be shown to the user once.
+        """
+        alphabet = string.ascii_uppercase + string.digits
+        codes = [
+            ''.join(secrets.choice(alphabet) for _ in range(8))
+            for _ in range(count)
+        ]
+        self.backup_codes = [make_password(code) for code in codes]
+        self.save(update_fields=['backup_codes'])
         return codes
-    
+
     def verify_backup_code(self, code):
-        """Verify and consume a backup code"""
-        if code in self.backup_codes:
-            self.backup_codes.remove(code)
-            self.save()
-            return True
+        """Verify and consume a backup code (single use, constant-time compare)."""
+        if not code:
+            return False
+        from django.db import transaction
+
+        with transaction.atomic():
+            # Row lock makes the consume atomic: two concurrent requests with
+            # the same code cannot both succeed.
+            student = Student.objects.select_for_update().get(pk=self.pk)
+            for hashed in list(student.backup_codes):
+                try:
+                    matches = check_password(code, hashed)
+                except ValueError:
+                    # Legacy plaintext entry that is not a valid hash.
+                    matches = False
+                if matches:
+                    student.backup_codes = [
+                        h for h in student.backup_codes if h != hashed
+                    ]
+                    student.save(update_fields=['backup_codes'])
+                    self.backup_codes = student.backup_codes
+                    return True
         return False
-    
+
+    def set_totp_secret(self, secret):
+        """Store the TOTP secret encrypted at rest."""
+        self.two_factor_secret = encrypt_secret(secret)
+
+    def get_totp_secret(self):
+        """Return the decrypted TOTP secret (or None when unset)."""
+        return decrypt_secret(self.two_factor_secret)
+
     def is_2fa_enabled(self):
-        """Check if 2FA is enabled and verified"""
-        return self.two_factor_enabled and self.two_factor_verified
+        """Check if 2FA is enabled for this account."""
+        return self.two_factor_enabled
 
 # User notification and display preferences
 class UserPreferences(models.Model):
