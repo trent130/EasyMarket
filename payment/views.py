@@ -3,6 +3,7 @@ from rest_framework.decorators import api_view, action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.decorators import permission_classes
 from rest_framework.response import Response
+from users.permissions import TwoFactorVerified
 from django.db import transaction as db_transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -78,7 +79,7 @@ def _order_for_transaction(transaction):
 
 
 class PaymentViewSet(viewsets.ModelViewSet):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, TwoFactorVerified]
     serializer_class = TransactionSerializer
     lookup_field = 'transaction_id'
 
