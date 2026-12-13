@@ -779,11 +779,25 @@ def mpesa_callback(request):
         return Response(status=status.HTTP_200_OK)
 
     if not _amount_matches(transaction.amount, callback_amount):
+        # Never apply this callback, but do not silently drop it either: the
+        # customer may have paid a different amount, so keep the raw body for
+        # reconciliation (an operator can refund or correct the order).
         logger.error(
             'M-Pesa callback amount %r does not match transaction %s amount %s',
             callback_amount,
             transaction.transaction_id,
             transaction.amount,
+        )
+        PaymentAuditLog.objects.create(
+            transaction=transaction,
+            order=transaction.order,
+            action='amount_mismatch',
+            details={
+                'expected_amount': str(transaction.amount),
+                'callback_amount': str(callback_amount),
+                'mpesa_receipt': _callback_receipt(callback_data) or '',
+                'raw_body': callback_data,
+            },
         )
         return Response(status=status.HTTP_200_OK)
 

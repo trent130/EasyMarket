@@ -916,6 +916,14 @@ class TestPaymentAPI:
         order.refresh_from_db()
         assert transaction.status == 'pending'
         assert order.payment_status is False
+        # The mismatch is not applied, but it is kept for reconciliation.
+        audit = PaymentAuditLog.objects.get(
+            transaction=transaction, action='amount_mismatch'
+        )
+        assert audit.details['expected_amount'] == '100.00'
+        assert audit.details['callback_amount'] == '50.00'
+        assert audit.details['mpesa_receipt'] == 'RECEIPT-1'
+        assert audit.details['raw_body']['CheckoutRequestID'] == 'CALLBACK-AMOUNT'
 
     def test_mpesa_callback_requires_provider_confirmation(self, client):
         user = CustomUserFactory()
