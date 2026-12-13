@@ -1,3 +1,4 @@
+import uuid
 from datetime import date, timedelta
 
 from django.conf import settings
@@ -12,6 +13,7 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+from users.pagination import StandardPagination
 from users.permissions import TwoFactorVerified
 
 from .models import Order, Refund
@@ -105,16 +107,33 @@ def _expire_stale_attempts(order):
 
 class OrderViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated, TwoFactorVerified]
+    pagination_class = StandardPagination
 
     def get_queryset(self):
         queryset = (
             Order.objects
-            .filter(user=self.request.user)
             .select_related('user', 'shipping_address')
             .prefetch_related('items__product')
             .order_by('-created_at')
         )
         params = self.request.query_params
+
+        # Admins may inspect another customer's orders (the dashboard
+        # customers page sends ?user=<id>); everyone else is scoped to their
+        # own orders.
+        requested_user = params.get('user')
+        is_admin = (
+            self.request.user.is_staff
+            or getattr(self.request.user, 'user_type', None) == 'admin'
+        )
+        if requested_user and is_admin:
+            try:
+                requested_uuid = uuid.UUID(str(requested_user))
+            except (TypeError, ValueError):
+                raise ValidationError({'user': 'Must be a user id.'})
+            queryset = queryset.filter(user_id=requested_uuid)
+        else:
+            queryset = queryset.filter(user=self.request.user)
 
         status_filter = params.get('status')
         if status_filter:
