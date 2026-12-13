@@ -126,6 +126,14 @@ class CartItem(models.Model):
     quantity = models.PositiveIntegerField(default=1)
     added_at = models.DateTimeField(auto_now_add=True)
 
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['cart', 'product'],
+                name='uniq_cartitem_cart_product',
+            ),
+        ]
+
     def __str__(self):
         """
         Returns a string representation of the cart item, which includes
