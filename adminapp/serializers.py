@@ -139,6 +139,10 @@ class AdminUserUpdateSerializer(serializers.Serializer):
     last_name = serializers.CharField(max_length=50, required=False, allow_blank=True)
 
     def to_internal_value(self, data):
+        if not isinstance(data, dict):
+            raise serializers.ValidationError(
+                {'non_field_errors': ['Expected a JSON object.']}
+            )
         unknown = sorted(set(data) - set(self.fields))
         if unknown:
             raise serializers.ValidationError(
