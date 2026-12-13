@@ -1223,6 +1223,62 @@ class TestPaymentAPI:
         transaction.refresh_from_db()
         assert transaction.mpesa_receipt == 'RECEIPT-1'
 
+    def test_replayed_success_callback_corrects_a_wrong_stored_receipt(self, client):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='M3-WRONG-RECEIPT',
+            status='completed',
+            mpesa_receipt='PLANTED-WRONG',
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            response = client.post(
+                '/api/payment/mpesa-callback/',
+                self._callback_payload('M3-WRONG-RECEIPT', amount=transaction.amount),
+                content_type='application/json',
+            )
+
+        assert response.status_code == 200
+        transaction.refresh_from_db()
+        assert transaction.mpesa_receipt == 'RECEIPT-1'
+        audit = PaymentAuditLog.objects.get(
+            transaction=transaction, action='receipt_corrected'
+        )
+        assert audit.details['previous_receipt'] == 'PLANTED-WRONG'
+        assert audit.details['mpesa_receipt'] == 'RECEIPT-1'
+        assert audit.details['raw_body']['CheckoutRequestID'] == 'M3-WRONG-RECEIPT'
+
+    def test_replayed_success_callback_does_not_store_an_unverified_receipt(self, client):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='M3-UNVERIFIED',
+            status='completed',
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.side_effect = Exception('down')
+            response = client.post(
+                '/api/payment/mpesa-callback/',
+                self._callback_payload('M3-UNVERIFIED', amount=transaction.amount),
+                content_type='application/json',
+            )
+
+        assert response.status_code == 200
+        transaction.refresh_from_db()
+        assert transaction.mpesa_receipt == ''
+        assert not PaymentAuditLog.objects.filter(
+            transaction=transaction, action='receipt_corrected'
+        ).exists()
+
     def test_late_success_reconciles_an_earlier_failure(self, client):
         user = CustomUserFactory()
         order = OrderFactory(user=user, payment_method='MPESA')
