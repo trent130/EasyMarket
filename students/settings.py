@@ -191,13 +191,27 @@ if REDIS_HOST:
         },
     }
     CACHES = {
+        # Best-effort caches (throttles, listings, M-Pesa tokens): a Redis
+        # outage degrades them, it must not take the site down.
         'default': {
             'BACKEND': 'django_redis.cache.RedisCache',
             'LOCATION': f'redis://{REDIS_HOST}:{REDIS_PORT}/{REDIS_DB}',
             'OPTIONS': {
                 'CLIENT_CLASS': 'django_redis.client.DefaultClient',
+                'IGNORE_EXCEPTIONS': True,
             }
-        }
+        },
+        # Auth-critical state (lockout counters, 2FA challenges, TOTP replay
+        # guard): errors propagate so the code can fail closed with a 503.
+        # Do not add IGNORE_EXCEPTIONS here - a silent miss would be read as
+        # "no failures recorded" and disable the lockout.
+        'security': {
+            'BACKEND': 'django_redis.cache.RedisCache',
+            'LOCATION': f'redis://{REDIS_HOST}:{REDIS_PORT}/{REDIS_DB}',
+            'OPTIONS': {
+                'CLIENT_CLASS': 'django_redis.client.DefaultClient',
+            }
+        },
     }
 else:
     CHANNEL_LAYERS = {
@@ -208,7 +222,11 @@ else:
     CACHES = {
         'default': {
             'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
-        }
+        },
+        'security': {
+            'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+            'LOCATION': 'security',
+        },
     }
 
 # CORS settings
@@ -258,6 +276,8 @@ REST_FRAMEWORK = {
     ],
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
     'PAGE_SIZE': 10,
+    # Auth cache outages are reported as 503 instead of 500 (fail closed).
+    'EXCEPTION_HANDLER': 'users.exceptions.api_exception_handler',
     # Same trust decision as users.utils.lockout.client_ip: never read
     # X-Forwarded-For unless proxies are explicitly configured.
     'NUM_PROXIES': TRUSTED_PROXY_COUNT,
@@ -417,10 +437,9 @@ AUTH_USER_MODEL = "users.CustomUser"
 USE_I18N = True
 USE_TZ = True
 
-if REDIS_HOST:
-    SESSION_ENGINE = 'django.contrib.sessions.backends.cache'
-    SESSION_CACHE_ALIAS = 'default'
-else:
-    SESSION_ENGINE = 'django.contrib.sessions.backends.db'
+# Sessions live in the database, not in the cache: a Redis outage must not
+# sign every user out or make session lookups fail. The cache stays a
+# best-effort layer for everything that can be recomputed.
+SESSION_ENGINE = 'django.contrib.sessions.backends.db'
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
