@@ -1,3 +1,4 @@
+import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -332,6 +333,29 @@ def _admin_mutation_error(target, requester, new_user_type, new_is_active):
     return None
 
 
+def _admin_change_target(user_id):
+    """Fetch a user for an admin mutation, locking the rows the guards read.
+
+    The target and every active admin row are locked in primary-key order,
+    so two concurrent demotions cannot each observe the other as the
+    remaining admin. Raises Http404 for an unknown or malformed id.
+    """
+    try:
+        pk = uuid.UUID(str(user_id))
+    except (TypeError, ValueError):
+        raise Http404
+    admin_pks = CustomUser.objects.filter(
+        user_type='admin', is_active=True
+    ).values('pk')
+    list(
+        CustomUser.objects.select_for_update()
+        .filter(Q(pk=pk) | Q(pk__in=admin_pks))
+        .order_by('pk')
+        .values_list('pk', flat=True)
+    )
+    return get_object_or_404(CustomUser, pk=pk)
+
+
 @api_view(['GET', 'PATCH'])
 @permission_classes([IsAdminUser])
 def admin_user_detail(request, pk):
@@ -353,8 +377,17 @@ def admin_user_detail(request, pk):
     changes = dict(serializer.validated_data)
 
     with transaction.atomic():
-        # Row lock so the last-admin check cannot race another update.
-        user = get_object_or_404(CustomUser.objects.select_for_update(), pk=pk)
+        # Row locks so the last-admin check cannot race another update.
+        user = _admin_change_target(pk)
+
+        if 'user_type' in changes:
+            # user_type is the single source of truth for admin access:
+            # always re-derive is_staff from the final role (a createsuperuser
+            # account starts as user_type='student' with is_staff=True), and
+            # never leave a non-admin with superuser powers.
+            changes['is_staff'] = changes['user_type'] == 'admin'
+            if changes['user_type'] != 'admin' and user.is_superuser:
+                changes['is_superuser'] = False
 
         error = _admin_mutation_error(
             user,
@@ -365,13 +398,17 @@ def admin_user_detail(request, pk):
         if error:
             return Response({'error': error}, status=status.HTTP_400_BAD_REQUEST)
 
-        if 'user_type' in changes:
-            if changes['user_type'] == 'admin':
-                changes['is_staff'] = True
-            elif user.user_type == 'admin':
-                changes['is_staff'] = False
-                if user.is_superuser:
-                    changes['is_superuser'] = False
+        if user == request.user:
+            loses_access = (
+                changes.get('is_staff') is False and user.is_staff
+            ) or (
+                changes.get('is_superuser') is False and user.is_superuser
+            )
+            if loses_access:
+                return Response(
+                    {'error': 'You cannot remove your own admin access.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
         effective = {
             field: value
@@ -393,8 +430,15 @@ def admin_user_detail(request, pk):
                 ip_address=request.META.get('REMOTE_ADDR'),
             )
 
-            if user.user_type == 'student' and getattr(user, 'student_profile', None) is None:
-                Student.objects.create(user=user)
+            if 'user_type' in effective:
+                student = getattr(user, 'student_profile', None)
+                if user.user_type == 'student':
+                    if student is None:
+                        Student.objects.create(user=user)
+                elif student is not None and not student.products.exists():
+                    # Products cascade from the profile, so only a bare
+                    # profile is removed on demotion.
+                    student.delete()
 
     return Response(AdminUserSummarySerializer(user).data)
 
@@ -413,7 +457,7 @@ def update_user_status(request, user_id):
             )
 
         with transaction.atomic():
-            user = get_object_or_404(CustomUser.objects.select_for_update(), id=user_id)
+            user = _admin_change_target(user_id)
 
             error = _admin_mutation_error(
                 user, request.user, user.user_type, new_status == 'active'
@@ -437,6 +481,8 @@ def update_user_status(request, user_id):
 
         return Response({'message': 'User status updated successfully'})
 
+    except Http404:
+        raise
     except Exception as e:
         return Response(
             {'error': str(e)},
@@ -452,7 +498,7 @@ def suspend_user(request, user_id):
         reason = request.data.get('reason', '')
 
         with transaction.atomic():
-            user = get_object_or_404(CustomUser.objects.select_for_update(), id=user_id)
+            user = _admin_change_target(user_id)
 
             error = _admin_mutation_error(user, request.user, user.user_type, False)
             if error:
@@ -474,6 +520,8 @@ def suspend_user(request, user_id):
 
         return Response({'message': 'User suspended successfully'})
 
+    except Http404:
+        raise
     except Exception as e:
         return Response(
             {'error': str(e)},
@@ -487,7 +535,7 @@ def activate_user(request, user_id):
     """Activate a user"""
     try:
         with transaction.atomic():
-            user = get_object_or_404(CustomUser, id=user_id)
+            user = _admin_change_target(user_id)
 
             user.is_active = True
             user.save()
@@ -505,6 +553,8 @@ def activate_user(request, user_id):
 
         return Response({'message': 'User activated successfully'})
 
+    except Http404:
+        raise
     except Exception as e:
         return Response(
             {'error': str(e)},
@@ -1272,7 +1322,7 @@ def analytics_dashboard(request):
 
         aov = current_rev / current_count if current_count else 0
         prev_aov = prev_rev / prev_count if prev_count else 0
-        aov_change = ((aov - prev_aov) / prev_aov * 100) if prev_aov else 0
+        aov_change = ((aov - prev_aov) / prev_aov * 100) if prev_aov else None
 
         total_users = CustomUser.objects.count()
         conv_rate = (current_count / total_users * 100) if total_users else 0
@@ -1306,7 +1356,7 @@ def analytics_dashboard(request):
             'customer_data': customer_data,
             'metrics': {
                 'average_order_value': round(aov, 2),
-                'aov_change': round(aov_change, 1),
+                'aov_change': round(aov_change, 1) if aov_change is not None else None,
                 'conversion_rate': round(conv_rate, 1),
                 'conversion_change': round(conv_change, 1),
                 # No marketing spend is recorded anywhere in the system, so

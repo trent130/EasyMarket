@@ -269,6 +269,27 @@ class TestUsersAPI:
         assert target.is_superuser is False
         assert jwt_client_factory(target).get(f'{ADMIN}/users/').status_code == 403
 
+    def test_demotion_revokes_access_from_createsuperuser_account(
+        self, admin_client, jwt_client_factory
+    ):
+        # createsuperuser leaves user_type at the model default: a staff
+        # superuser whose user_type is not 'admin'.
+        superuser = CustomUserFactory(
+            user_type='student', is_staff=True, is_superuser=True
+        )
+        assert jwt_client_factory(superuser).get(f'{ADMIN}/users/').status_code == 200
+
+        resp = admin_client.patch(
+            f'{ADMIN}/users/{superuser.id}/', {'user_type': 'customer'}, format='json'
+        )
+
+        assert resp.status_code == 200
+        superuser.refresh_from_db()
+        assert superuser.user_type == 'customer'
+        assert superuser.is_staff is False
+        assert superuser.is_superuser is False
+        assert jwt_client_factory(superuser).get(f'{ADMIN}/users/').status_code == 403
+
     def test_create_defaults_to_student_and_blank_names(self, admin_client):
         resp = admin_client.post(f'{ADMIN}/users/', {
             'username': 'defaulted',
@@ -366,6 +387,10 @@ class TestUsersAPI:
         assert admin_client.patch(
             f'{ADMIN}/users/{target.id}/', {'is_staff': True}, format='json'
         ).status_code == 400
+        # A non-object body is a 400, not a server error.
+        assert admin_client.patch(
+            f'{ADMIN}/users/{target.id}/', [{'user_type': 'admin'}], format='json'
+        ).status_code == 400
 
         unknown = uuid.uuid4()
         assert admin_client.get(f'{ADMIN}/users/{unknown}/').status_code == 404
@@ -382,6 +407,29 @@ class TestUsersAPI:
         )
 
         assert resp.status_code == 200
+        assert Student.objects.filter(user=target).exists()
+
+    def test_patch_away_from_student_removes_bare_profile(self, admin_client):
+        target = CustomUserFactory(user_type='student')
+        assert Student.objects.filter(user=target).exists()
+
+        resp = admin_client.patch(
+            f'{ADMIN}/users/{target.id}/', {'user_type': 'customer'}, format='json'
+        )
+
+        assert resp.status_code == 200
+        assert not Student.objects.filter(user=target).exists()
+
+    def test_patch_away_from_student_keeps_profile_with_products(self, admin_client):
+        target = CustomUserFactory(user_type='student')
+        ProductFactory(student=target.student_profile)
+
+        resp = admin_client.patch(
+            f'{ADMIN}/users/{target.id}/', {'user_type': 'customer'}, format='json'
+        )
+
+        assert resp.status_code == 200
+        # Products cascade from the profile, so it must survive.
         assert Student.objects.filter(user=target).exists()
 
     def test_noop_patch_is_not_audited(self, admin_client):
@@ -468,6 +516,22 @@ class TestUsersAPI:
         assert client.put(
             f'{ADMIN}/users/{only_admin.id}/status/', {'status': 'inactive'}, format='json'
         ).status_code == 200
+
+    def test_status_endpoints_return_404_for_unknown_or_malformed_ids(self, admin_client):
+        unknown = uuid.uuid4()
+
+        assert admin_client.put(
+            f'{ADMIN}/users/{unknown}/status/', {'status': 'inactive'}, format='json'
+        ).status_code == 404
+        assert admin_client.post(
+            f'{ADMIN}/users/{unknown}/suspend/', {}, format='json'
+        ).status_code == 404
+        assert admin_client.post(
+            f'{ADMIN}/users/{unknown}/activate/', {}, format='json'
+        ).status_code == 404
+        assert admin_client.put(
+            f'{ADMIN}/users/not-a-uuid/status/', {'status': 'inactive'}, format='json'
+        ).status_code == 404
 
 
 class TestProductsAPI:
@@ -709,6 +773,7 @@ class TestAnalyticsAPI:
         assert metrics['customer_lifetime_value'] == 0
         # No baseline to compare against: unknown, not a fake 0%.
         assert metrics['clv_change'] is None
+        assert metrics['aov_change'] is None
 
 
 class TestSystemAPI:
