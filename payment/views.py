@@ -77,15 +77,14 @@ def _mark_payment_completed(
                 locked_order.id,
                 locked_order.status,
             )
-            if reconcile:
-                # The money was really taken: keep the evidence and make the
-                # charge refundable even though the order stays closed.
-                _record_refund_required(
-                    locked_transaction,
-                    locked_order,
-                    mpesa_receipt,
-                    f'late payment for {locked_order.status} order',
-                )
+            # The money was really taken: keep the evidence and make the
+            # charge refundable even though the order stays closed.
+            _record_refund_required(
+                locked_transaction,
+                locked_order,
+                mpesa_receipt,
+                f'late payment for {locked_order.status} order',
+            )
             return False
         if locked_order.payment_status:
             # A second attempt was paid for an already-paid order. Never
@@ -760,7 +759,12 @@ def mpesa_callback(request):
         if provider_status == 'completed':
             order = _order_for_transaction(transaction)
             if order is not None:
-                _mark_payment_completed(transaction, order, transaction.user)
+                _mark_payment_completed(
+                    transaction,
+                    order,
+                    transaction.user,
+                    mpesa_receipt=_callback_receipt(callback_data),
+                )
         elif provider_status == 'failed':
             _fail_pending_transaction(transaction)
         else:
@@ -863,10 +867,14 @@ def mpesa_reversal_callback(request):
     )
     result_code = str(result.get('ResultCode'))
     # Daraja uses ResultType 1 for a queue timeout; a timeout is not a
-    # rejection and must not release the refund claim.
-    is_timeout = str(result.get('ResultType', '0')) == '1' or 'timeout' in str(
-        result.get('ResultDesc') or ''
-    ).lower()
+    # rejection and must not release the refund claim. Match the description
+    # too, including "timed out", because ResultType is not always present.
+    result_desc = str(result.get('ResultDesc') or '').lower()
+    is_timeout = (
+        str(result.get('ResultType', '0')) == '1'
+        or 'timeout' in result_desc
+        or 'timed out' in result_desc
+    )
     logger.info(
         'M-Pesa reversal callback ConversationID=%s ResultCode=%s TransactionID=%s',
         conversation_id,
@@ -886,7 +894,16 @@ def mpesa_reversal_callback(request):
         return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
 
     result_transaction_id = str(result.get('TransactionID') or '')
+    # Resolve the order before locking and lock it first: the cancel path
+    # locks Order then Transaction, so the reverse could deadlock.
+    order = transaction.order or _order_for_transaction(transaction)
+    order_id = order.pk if order is not None else None
     with db_transaction.atomic():
+        locked_order = (
+            Order.objects.select_for_update().filter(pk=order_id).first()
+            if order_id is not None
+            else None
+        )
         locked = Transaction.objects.select_for_update().get(pk=transaction.pk)
         if locked.status != 'refund_pending':
             return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
@@ -909,7 +926,7 @@ def mpesa_reversal_callback(request):
             # cannot issue a second reversal.
             PaymentAuditLog.objects.create(
                 transaction=locked,
-                order=locked.order,
+                order=locked_order,
                 action='refund_timeout',
                 details={
                     'conversation_id': conversation_id,
@@ -918,7 +935,6 @@ def mpesa_reversal_callback(request):
                 },
             )
             return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
-        order = locked.order or _order_for_transaction(locked)
         if result_code == '0':
             # The reversal callback carries no amount: accumulate what was
             # claimed so partial refunds add up instead of resetting.
@@ -935,8 +951,7 @@ def mpesa_reversal_callback(request):
                 # A refund_required charge never paid its order (duplicate or
                 # late payment after cancel/delete): reversing it must not
                 # change the order's state.
-                if order is not None and not locked.refund_required:
-                    locked_order = Order.objects.select_for_update().get(pk=order.pk)
+                if locked_order is not None and not locked.refund_required:
                     locked_order.status = 'refunded'
                     locked_order.payment_status = False
                     locked_order.save(update_fields=[
@@ -945,7 +960,7 @@ def mpesa_reversal_callback(request):
                     _release_order_stock(locked_order)
                 PaymentAuditLog.objects.create(
                     transaction=locked,
-                    order=order,
+                    order=locked_order,
                     action='refund_confirmed',
                     details={
                         'conversation_id': conversation_id,
@@ -962,7 +977,7 @@ def mpesa_reversal_callback(request):
                 ])
                 PaymentAuditLog.objects.create(
                     transaction=locked,
-                    order=order,
+                    order=locked_order,
                     action='partial_refund_confirmed',
                     details={
                         'conversation_id': conversation_id,
@@ -977,7 +992,7 @@ def mpesa_reversal_callback(request):
             locked.save(update_fields=['status', 'updated_at'])
             PaymentAuditLog.objects.create(
                 transaction=locked,
-                order=order,
+                order=locked_order,
                 action='refund_failed',
                 details={
                     'conversation_id': conversation_id,
