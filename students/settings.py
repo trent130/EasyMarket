@@ -18,42 +18,42 @@ PAYMENT_VARIANTS = {
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+DEBUG = os.getenv('DEBUG', 'False').strip().lower() in {'1', 'true', 'yes', 'on'}
+
+# Log to stdout only: containers ship logs off the machine, and nothing should
+# write log files into the source tree. Production runs at INFO.
+_LOG_LEVEL = 'DEBUG' if DEBUG else 'INFO'
 LOGGING = {
     'version': 1,
     'disable_existing_loggers': False,
     'formatters': {
-        'verbose': {
-            'format': '{levelname} {asctime} {module} {message} {pathname} {lineno}',
-            'style': '{',
-        },
-        'simple': {
-            'format': '{levelname} {message}',
+        'console': {
+            'format': '{asctime} {levelname} {name} {module}:{lineno} {message}',
             'style': '{',
         },
     },
     'handlers': {
         'console': {
             'class': 'logging.StreamHandler',
-            'formatter': 'verbose',
-            'level': 'DEBUG',
+            'stream': 'ext://sys.stdout',
+            'formatter': 'console',
+            'level': _LOG_LEVEL,
         },
-        'file': {
-            'level': 'DEBUG',
-            'class': 'logging.FileHandler',
-            'filename': os.path.join(BASE_DIR, 'django_debug.log'),
-            'formatter': 'verbose',
-        },
+    },
+    'root': {
+        'handlers': ['console'],
+        'level': _LOG_LEVEL,
     },
     'loggers': {
         'django': {
-            'handlers': ['console', 'file'],
-            'level': 'INFO',
-            'propagate': True,
+            'handlers': ['console'],
+            'level': _LOG_LEVEL,
+            'propagate': False,
         },
         'users': {
-            'handlers': ['console', 'file'],
-            'level': 'DEBUG',
-            'propagate': True,
+            'handlers': ['console'],
+            'level': _LOG_LEVEL,
+            'propagate': False,
         },
     },
 }
@@ -87,10 +87,23 @@ if not _secret_key or _secret_key in {
     raise ImproperlyConfigured('SECRET_KEY must be set to a non-default value')
 SECRET_KEY = _secret_key
 
-DEBUG = os.getenv('DEBUG', 'False').strip().lower() in {'1', 'true', 'yes', 'on'}
 
-_allowed_hosts_env = os.getenv('ALLOWED_HOSTS', 'localhost,127.0.0.1')
-ALLOWED_HOSTS = [h.strip() for h in _allowed_hosts_env.split(',') if h.strip()]
+def _env_list(name, default=''):
+    return [item.strip() for item in os.getenv(name, default).split(',') if item.strip()]
+
+
+def _env_flag(name):
+    return os.getenv(name, '').strip().lower() in {'1', 'true', 'yes', 'on'}
+
+
+# Explicit escape hatches for production. Without them, DEBUG=False refuses to
+# fall back silently to SQLite or in-memory channel layers/cache.
+ALLOW_SQLITE = _env_flag('ALLOW_SQLITE')
+ALLOW_IN_MEMORY_CHANNEL_LAYER = _env_flag('ALLOW_IN_MEMORY_CHANNEL_LAYER')
+
+ALLOWED_HOSTS = _env_list('ALLOWED_HOSTS', 'localhost,127.0.0.1' if DEBUG else '')
+if not DEBUG and not ALLOWED_HOSTS:
+    raise ImproperlyConfigured('ALLOWED_HOSTS must be set when DEBUG=False')
 
 AUTHENTICATION_BACKENDS = [
     'users.authentication.EmailOrUsernameModelBackend',
@@ -99,12 +112,23 @@ AUTHENTICATION_BACKENDS = [
 
 CRISPY_TEMPLATE_PACK = 'bootstrap4'
 
-REDIS_HOST = os.getenv('REDIS_HOST')
+REDIS_HOST = os.getenv('REDIS_HOST', '').strip()
 REDIS_PORT = int(os.getenv('REDIS_PORT', '6379'))
 REDIS_DB = int(os.getenv('REDIS_DB', '0'))
 # Number of reverse proxies in front of the app. 0 means X-Forwarded-For is
 # untrusted and the client IP comes from REMOTE_ADDR.
 TRUSTED_PROXY_COUNT = int(os.getenv('TRUSTED_PROXY_COUNT', '0'))
+
+if not REDIS_HOST and not DEBUG and not ALLOW_IN_MEMORY_CHANNEL_LAYER:
+    raise ImproperlyConfigured(
+        'REDIS_HOST must be set when DEBUG=False '
+        '(or set ALLOW_IN_MEMORY_CHANNEL_LAYER=1 to accept in-memory '
+        'channel layer/cache)'
+    )
+
+# Only trust X-Forwarded-Proto when a proxy is explicitly configured.
+if TRUSTED_PROXY_COUNT > 0:
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 
 INSTALLED_APPS = [
     'django.contrib.admin',
@@ -131,8 +155,11 @@ INSTALLED_APPS = [
     'corsheaders',
     'channels',
     'crispy_forms',
-    'livereload',
 ]
+
+if DEBUG:
+    # Live-reload is a development convenience only.
+    INSTALLED_APPS.append('livereload')
 
 if REDIS_HOST:
     INSTALLED_APPS.append('django_redis')
@@ -168,11 +195,25 @@ else:
     }
 
 # CORS settings
-_cors_origins_env = os.getenv(
+# FRONTEND_URL is the public origin of the frontend; CORS_ALLOWED_ORIGINS is
+# the explicit allowlist. Neither has a localhost default in production.
+FRONTEND_URL = os.getenv(
+    'FRONTEND_URL', 'http://localhost:3000' if DEBUG else ''
+).strip()
+CORS_ALLOWED_ORIGINS = _env_list(
     'CORS_ALLOWED_ORIGINS',
-    'http://localhost:3000,http://127.0.0.1:3000'
+    'http://localhost:3000,http://127.0.0.1:3000' if DEBUG else '',
 )
-CORS_ALLOWED_ORIGINS = [o.strip() for o in _cors_origins_env.split(',') if o.strip()]
+
+if not DEBUG:
+    if not FRONTEND_URL:
+        raise ImproperlyConfigured('FRONTEND_URL must be set when DEBUG=False')
+    if not CORS_ALLOWED_ORIGINS:
+        raise ImproperlyConfigured('CORS_ALLOWED_ORIGINS must be set when DEBUG=False')
+
+# Django's CSRF checks need the frontend origins too (they are cross-origin to
+# the API). Derive them from FRONTEND_URL unless set explicitly.
+CSRF_TRUSTED_ORIGINS = _env_list('CSRF_TRUSTED_ORIGINS', FRONTEND_URL)
 
 CORS_ALLOW_CREDENTIALS = True
 
@@ -234,6 +275,7 @@ ASGI_APPLICATION = 'students.asgi.application'
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'corsheaders.middleware.CorsMiddleware',
     'django.middleware.common.CommonMiddleware',
@@ -241,9 +283,10 @@ MIDDLEWARE = [
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
-    'whitenoise.middleware.WhiteNoiseMiddleware',
-    'livereload.middleware.LiveReloadScript'
 ]
+
+if DEBUG:
+    MIDDLEWARE.append('livereload.middleware.LiveReloadScript')
 
 STATICFILES_DIRS = [BASE_DIR / "static"]
 STATIC_URL = "/static/"
@@ -295,12 +338,19 @@ TEMPLATES = [
 
 WSGI_APPLICATION = 'students.wsgi.application'
 
-# Use PostgreSQL when DB_NAME is set, otherwise fall back to SQLite for local dev
-if os.getenv('DB_NAME'):
+# Use PostgreSQL when DB_NAME is set, otherwise fall back to SQLite for local
+# dev. Production refuses the SQLite fallback unless explicitly opted in.
+_DB_NAME = os.getenv('DB_NAME', '').strip()
+if not _DB_NAME and not DEBUG and not ALLOW_SQLITE:
+    raise ImproperlyConfigured(
+        'DB_NAME must be set when DEBUG=False '
+        '(or set ALLOW_SQLITE=1 to accept SQLite)'
+    )
+if _DB_NAME:
     DATABASES = {
         'default': {
             'ENGINE': 'django.db.backends.postgresql',
-            'NAME': os.getenv('DB_NAME'),
+            'NAME': _DB_NAME,
             'USER': os.getenv('DB_USER', 'easymarket_user'),
             'PASSWORD': os.getenv('DB_PASSWORD', ''),
             'HOST': os.getenv('DB_HOST', 'localhost'),
@@ -325,6 +375,10 @@ if EMAIL_HOST_USER and EMAIL_HOST_PASSWORD:
     EMAIL_USE_TLS = True
 else:
     EMAIL_BACKEND = 'django.core.mail.backends.console.EmailBackend'
+
+DEFAULT_FROM_EMAIL = os.getenv(
+    'DEFAULT_FROM_EMAIL', EMAIL_HOST_USER or 'no-reply@easymarket.local'
+)
 
 AUTH_PASSWORD_VALIDATORS = [
     {
