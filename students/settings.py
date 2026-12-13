@@ -76,6 +76,12 @@ MPESA_CALLBACK_IP_ALLOWLIST = [
     if ip.strip()
 ]
 
+# A pending payment attempt older than this is stale: `expire_stale_payments`
+# resolves it with the provider and cancels unpaid orders, releasing stock.
+PAYMENT_ATTEMPT_TTL_SECONDS = int(
+    os.getenv('PAYMENT_ATTEMPT_TTL_SECONDS', 24 * 60 * 60)
+)
+
 TIME_ZONE = 'UTC'
 LANGUAGE_CODE = 'en-us'
 
