@@ -32,6 +32,15 @@ def _token(user):
     return str(AccessToken.for_user(user))
 
 
+def _token_with(user, token_version=None, two_factor=None):
+    token = AccessToken.for_user(user)
+    if token_version is not None:
+        token['token_version'] = token_version
+    if two_factor is not None:
+        token['2fa'] = two_factor
+    return str(token)
+
+
 def _auth(user):
     return {'HTTP_AUTHORIZATION': f'Bearer {_token(user)}'}
 
@@ -172,15 +181,82 @@ class TestJWTAuthMiddleware:
         assert resolved.is_authenticated is False
 
 
+class TestWebsocketTokenHardening:
+    """WS auth enforces the same revocation and 2FA checks as HTTP."""
+
+    def _connect(self, token):
+        async def scenario():
+            communicator = WebsocketCommunicator(
+                _ws_app(), f'/ws/marketplace/?token={token}'
+            )
+            try:
+                return await communicator.connect()
+            finally:
+                await communicator.disconnect()
+
+        return async_to_sync(scenario)()
+
+    def test_stale_token_version_rejected(self):
+        user = CustomUserFactory()
+        user.token_version = 1
+        user.save(update_fields=['token_version'])
+
+        connected, code = self._connect(_token_with(user, token_version=0))
+
+        assert connected is False
+        assert code == 4403
+
+    def test_current_token_version_accepted(self):
+        user = CustomUserFactory()
+        user.token_version = 2
+        user.save(update_fields=['token_version'])
+
+        connected, _ = self._connect(_token_with(user, token_version=2))
+
+        assert connected is True
+
+    def test_missing_2fa_claim_rejected_when_2fa_required(self):
+        user = CustomUserFactory(user_type='student')
+        student = user.student_profile
+        student.two_factor_enabled = True
+        student.save(update_fields=['two_factor_enabled'])
+
+        connected, code = self._connect(_token_with(user))
+
+        assert connected is False
+        assert code == 4403
+
+    def test_false_2fa_claim_rejected_when_2fa_required(self):
+        user = CustomUserFactory(user_type='student')
+        student = user.student_profile
+        student.two_factor_enabled = True
+        student.save(update_fields=['two_factor_enabled'])
+
+        connected, code = self._connect(_token_with(user, two_factor=False))
+
+        assert connected is False
+        assert code == 4403
+
+    def test_2fa_claim_accepted_when_2fa_required(self):
+        user = CustomUserFactory(user_type='student')
+        student = user.student_profile
+        student.two_factor_enabled = True
+        student.save(update_fields=['two_factor_enabled'])
+
+        connected, _ = self._connect(_token_with(user, two_factor=True))
+
+        assert connected is True
+
+
 class TestWebsocketOriginValidator:
     @staticmethod
     async def _accepting_app(scope, receive, send):
         await receive()
         await send({'type': 'websocket.accept'})
 
-    def _connect(self, headers):
+    def _connect(self, headers, validator=AllowedHostsOriginValidator):
         communicator = WebsocketCommunicator(
-            AllowedHostsOriginValidator(self._accepting_app),
+            validator(self._accepting_app),
             '/ws/',
             headers=headers,
         )
@@ -195,6 +271,40 @@ class TestWebsocketOriginValidator:
 
     def test_missing_origin_rejected(self):
         connected, _ = self._connect([])
+        assert connected is False
+
+    def test_frontend_origin_passes(self, settings):
+        settings.FRONTEND_URL = 'https://frontend.example.com'
+        from students.asgi import AllowedHostsAndFrontendOriginValidator
+
+        assert self._connect(
+            [(b'origin', b'https://frontend.example.com')],
+            validator=AllowedHostsAndFrontendOriginValidator,
+        ) == (True, None)
+
+    def test_frontend_url_path_is_ignored(self, settings):
+        settings.FRONTEND_URL = 'https://frontend.example.com/app/'
+        from students.asgi import allowed_ws_origins
+
+        assert 'https://frontend.example.com' in allowed_ws_origins()
+
+    def test_allowed_host_still_passes_with_frontend_configured(self, settings):
+        settings.FRONTEND_URL = 'https://frontend.example.com'
+        from students.asgi import AllowedHostsAndFrontendOriginValidator
+
+        assert self._connect(
+            [(b'origin', b'http://localhost')],
+            validator=AllowedHostsAndFrontendOriginValidator,
+        ) == (True, None)
+
+    def test_foreign_origin_rejected_with_frontend_configured(self, settings):
+        settings.FRONTEND_URL = 'https://frontend.example.com'
+        from students.asgi import AllowedHostsAndFrontendOriginValidator
+
+        connected, _ = self._connect(
+            [(b'origin', b'https://evil.example.com')],
+            validator=AllowedHostsAndFrontendOriginValidator,
+        )
         assert connected is False
 
 
