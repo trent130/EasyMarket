@@ -554,6 +554,45 @@ class TestThrottlingAndLockout:
         )
         assert resp.status_code == 429
 
+    def test_lockout_bucket_is_shared_between_username_and_email(self, client):
+        cache.clear()
+        student = make_student(email='split@example.com', username='splituser')
+
+        # Alternate the two spellings: together they must exhaust one budget.
+        for i in range(5):
+            identifier = student.user.username if i % 2 == 0 else student.user.email
+            resp = client.post(
+                '/api/users/auth/signin/',
+                {'username_or_email': identifier, 'password': 'wrong-password'},
+                content_type='application/json',
+            )
+            assert resp.status_code == 400
+
+        resp = client.post(
+            '/api/users/auth/signin/',
+            {'username_or_email': student.user.email, 'password': PASSWORD},
+            content_type='application/json',
+        )
+        assert resp.status_code == 429
+
+    def test_signin_failures_lock_the_token_endpoint_for_the_same_account(self, client):
+        cache.clear()
+        student = make_student(email='shared@example.com', username='shareduser')
+
+        for _ in range(5):
+            client.post(
+                '/api/users/auth/signin/',
+                {'username_or_email': student.user.username, 'password': 'wrong-password'},
+                content_type='application/json',
+            )
+
+        resp = client.post(
+            '/api/users/auth/token/',
+            {'email': student.user.email, 'password': PASSWORD},
+            content_type='application/json',
+        )
+        assert resp.status_code == 429
+
     def test_signin_is_throttled_per_ip(self, client):
         for i in range(10):
             resp = client.post(

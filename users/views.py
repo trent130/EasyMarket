@@ -62,6 +62,7 @@ from .throttles import (
     TwoFactorManageThrottle,
 )
 from .utils.lockout import (
+    account_lockout_key,
     clear_failures,
     client_ip,
     is_locked_out,
@@ -77,7 +78,6 @@ from .utils.two_factor import (
     get_challenge_user,
     get_student,
     requires_2fa,
-    verify_student_totp,
 )
 
 RATE_LIMIT_WINDOW = 60 * 60
@@ -204,7 +204,7 @@ def signin(request):
     if not isinstance(data, dict):
         return Response({'error': 'Invalid JSON data'}, status=status.HTTP_400_BAD_REQUEST)
 
-    key = lockout_key(request, data.get('username_or_email', ''))
+    key = account_lockout_key(request, data.get('username_or_email', ''))
     if is_locked_out(key):
         return Response(
             {'error': 'Too many failed attempts. Try again later.'},
@@ -692,7 +692,18 @@ def change_password(request):
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def validate_backup_code(request):
-    """Validate a backup code for 2FA recovery"""
+    """Validate a backup code for 2FA recovery.
+
+    Backup codes can complete a login challenge, so only a token that already
+    passed a 2FA challenge may consume one. An unverified access token (stolen
+    before the challenge) must not be able to burn the account's codes.
+    """
+    auth = getattr(request, 'auth', None)
+    if not (auth and auth.get('2fa') is True):
+        return Response(
+            {'error': 'Two-factor authentication required', 'code': '2FA_REQUIRED'},
+            status=status.HTTP_403_FORBIDDEN,
+        )
     student = get_object_or_404(Student, user=request.user)
     if not student.two_factor_enabled:
         return Response({'error': '2FA is not enabled'}, status=status.HTTP_400_BAD_REQUEST)
@@ -844,7 +855,7 @@ class CustomTokenObtainPairView(TokenObtainPairView):
     throttle_classes = [TokenObtainThrottle]
 
     def post(self, request, *args, **kwargs):
-        key = lockout_key(
+        key = account_lockout_key(
             request,
             request.data.get('username', '') or request.data.get('email', ''),
         )
