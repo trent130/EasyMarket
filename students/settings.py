@@ -280,6 +280,10 @@ if not DEBUG:
     SECURE_HSTS_PRELOAD = True
     SESSION_COOKIE_SAMESITE = 'Strict'
 
+# The container healthcheck talks plain HTTP on the internal network, so
+# /healthz must not be redirected to HTTPS.
+SECURE_REDIRECT_EXEMPT = [r'^healthz/?$']
+
 ASGI_APPLICATION = 'students.asgi.application'
 
 MIDDLEWARE = [
