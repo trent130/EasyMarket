@@ -35,6 +35,8 @@ class MpesaPaymentSerializer(serializers.Serializer):
             id=value,
             user=user,
             payment_status=False,
+        ).exclude(
+            status__in=['canceled', 'refunded', 'returned']
         ).first()
         if order is None:
             raise serializers.ValidationError("Order not found or already paid")
@@ -126,7 +128,7 @@ class PaymentReceiptSerializer(serializers.ModelSerializer):
         ]
 
     def get_customer_name(self, obj):
-        full_name = obj.user.get_full_name()
+        full_name = obj.user.full_name
         return full_name if full_name else obj.user.email
 
     def get_payment_method_details(self, obj):

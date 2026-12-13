@@ -1,7 +1,7 @@
 import pytest
 from decimal import Decimal
 from orders.models import Order, Refund
-from tests.factories import OrderFactory, OrderItemFactory, ShippingAddressFactory, CustomUserFactory, ProductFactory
+from tests.factories import OrderFactory, OrderItemFactory, ShippingAddressFactory, CustomUserFactory, ProductFactory, TransactionFactory
 
 
 pytestmark = pytest.mark.django_db
@@ -18,7 +18,7 @@ class TestOrderModel:
 
     def test_str(self):
         order = OrderFactory()
-        assert str(order) == f"Order #{order.id} - {order.user.username}"
+        assert str(order) == f"Order #{order.id} — {order.user.username}"
 
     def test_negative_total_rejected(self):
         order = OrderFactory.build(total_amount=Decimal("-50.00"))
@@ -61,6 +61,28 @@ class TestOrderModel:
         OrderItemFactory(order=order, quantity=1, price=Decimal("50.00"))
         invoice = order.generate_invoice()
         assert isinstance(invoice, bytes)
+
+
+class TestStockReservation:
+    def test_release_is_idempotent_and_cannot_steal_another_orders_stock(self):
+        product = ProductFactory(stock=10)
+        user = CustomUserFactory()
+        order_a = OrderFactory(user=user, stock_reserved=True)
+        order_b = OrderFactory(user=user, stock_reserved=True)
+        OrderItemFactory(order=order_a, product=product, quantity=5)
+        OrderItemFactory(order=order_b, product=product, quantity=5)
+        product.reserve_stock(5)
+        product.reserve_stock(5)
+
+        order_a.release_reserved_stock()
+        order_a.release_reserved_stock()
+
+        product.refresh_from_db()
+        order_a.refresh_from_db()
+        order_b.refresh_from_db()
+        assert product.reserved_stock == 5
+        assert order_a.stock_reserved is False
+        assert order_b.stock_reserved is True
 
 
 class TestShippingAddress:
@@ -129,6 +151,152 @@ class TestOrderAPI:
         if resp.status_code != 201:
             print("CREATE ORDER ERROR:", resp.content.decode()[:1000])
         assert resp.status_code == 201
+
+    def _create_order(self, client, user, product, quantity=1):
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(user)
+        return client.post(
+            "/api/orders/orders/",
+            {
+                "items": [{"product_id": product.id, "quantity": quantity}],
+                "payment_method": "CASH"
+            },
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {token}"
+        )
+
+    def test_create_order_reserves_stock(self, client):
+        user = CustomUserFactory()
+        product = ProductFactory(stock=5)
+
+        resp = self._create_order(client, user, product, quantity=2)
+
+        assert resp.status_code == 201
+        product.refresh_from_db()
+        assert product.reserved_stock == 2
+        order = Order.objects.get(id=resp.json()['id'])
+        assert order.items.get().quantity == 2
+
+    def test_create_order_rejects_inactive_product(self, client):
+        user = CustomUserFactory()
+        product = ProductFactory(stock=5, is_active=False)
+        orders_before = Order.objects.count()
+
+        resp = self._create_order(client, user, product)
+
+        assert resp.status_code == 400
+        product.refresh_from_db()
+        assert product.reserved_stock == 0
+        assert Order.objects.count() == orders_before
+
+    def test_create_order_rejects_draft_product(self, client):
+        user = CustomUserFactory()
+        product = ProductFactory(stock=5, is_draft=True)
+
+        resp = self._create_order(client, user, product)
+
+        assert resp.status_code == 400
+        product.refresh_from_db()
+        assert product.reserved_stock == 0
+
+    def test_create_order_rejects_zero_quantity(self, client):
+        user = CustomUserFactory()
+        product = ProductFactory(stock=5)
+
+        resp = self._create_order(client, user, product, quantity=0)
+
+        assert resp.status_code == 400
+        product.refresh_from_db()
+        assert product.reserved_stock == 0
+
+    def test_create_order_rejects_insufficient_stock(self, client):
+        user = CustomUserFactory()
+        product = ProductFactory(stock=1)
+        orders_before = Order.objects.count()
+
+        resp = self._create_order(client, user, product, quantity=2)
+
+        assert resp.status_code == 400
+        product.refresh_from_db()
+        assert product.reserved_stock == 0
+        assert Order.objects.count() == orders_before
+
+    def test_cancel_order_releases_stock(self, client):
+        user = CustomUserFactory()
+        product = ProductFactory(stock=5)
+        created = self._create_order(client, user, product, quantity=2)
+        assert created.status_code == 201
+        order_id = created.json()['id']
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(user)
+
+        resp = client.post(
+            f"/api/orders/orders/{order_id}/cancel/",
+            {"reason": "Changed my mind"},
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {token}"
+        )
+
+        assert resp.status_code == 200
+        product.refresh_from_db()
+        assert product.reserved_stock == 0
+
+    def test_delete_order_releases_stock(self, client):
+        user = CustomUserFactory()
+        product = ProductFactory(stock=5)
+        created = self._create_order(client, user, product, quantity=2)
+        assert created.status_code == 201
+        order_id = created.json()['id']
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(user)
+
+        resp = client.delete(
+            f"/api/orders/orders/{order_id}/",
+            HTTP_AUTHORIZATION=f"Bearer {token}"
+        )
+
+        assert resp.status_code == 204
+        product.refresh_from_db()
+        assert product.reserved_stock == 0
+        assert not Order.objects.filter(id=order_id).exists()
+
+    def test_admin_cannot_cancel_order_with_pending_payment(self, client):
+        admin = CustomUserFactory(is_staff=True)
+        order = OrderFactory(user=admin, status="pending")
+        TransactionFactory(user=admin, order=order, status="pending")
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(admin)
+
+        response = client.patch(
+            f"/api/orders/orders/{order.id}/",
+            {"status": "canceled"},
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+
+        assert response.status_code == 400
+        order.refresh_from_db()
+        assert order.status == "pending"
+
+    def test_admin_status_update_to_canceled_releases_stock(self, client):
+        admin = CustomUserFactory(is_staff=True)
+        product = ProductFactory(stock=5)
+        created = self._create_order(client, admin, product, quantity=2)
+        assert created.status_code == 201
+        order_id = created.json()['id']
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(admin)
+
+        response = client.patch(
+            f"/api/orders/orders/{order_id}/",
+            {"status": "canceled"},
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+
+        assert response.status_code == 200
+        product.refresh_from_db()
+        assert product.reserved_stock == 0
 
     def test_cancel_order(self, client):
         user = CustomUserFactory()

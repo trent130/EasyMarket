@@ -1,13 +1,21 @@
-from rest_framework import viewsets, status
-from rest_framework.decorators import api_view, action
-from rest_framework.permissions import IsAuthenticated
-from rest_framework.decorators import permission_classes
-from rest_framework.response import Response
+import logging
+import uuid
+from decimal import Decimal, InvalidOperation
+
+from django.conf import settings
 from users.permissions import TwoFactorVerified
 from django.db import transaction as db_transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
-from .models import Transaction
+from rest_framework import status, viewsets
+from rest_framework.decorators import action, api_view, permission_classes
+from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
+from rest_framework.response import Response
+
+from orders.models import Order, Refund
+
+from .models import PaymentAuditLog, Transaction
+from .mpesa import MpesaClient
 from .serializers import (
     MpesaPaymentSerializer,
     # CardPaymentSerializer,
@@ -17,11 +25,11 @@ from .serializers import (
     PaymentReceiptSerializer,
     PaymentHistorySerializer
 )
-from .mpesa import MpesaClient
-from orders.models import Order
-import logging
 
 logger = logging.getLogger(__name__)
+
+PAYMENT_TIMEOUT_SECONDS = 120
+CLOSED_ORDER_STATUSES = ('canceled', 'refunded', 'returned')
 
 
 def _normalise_payment_status(value):
@@ -34,21 +42,68 @@ def _normalise_payment_status(value):
     return 'pending'
 
 
-def _mark_payment_completed(transaction, order, user):
-    """Persist payment and order completion as one database transaction."""
+def _mark_payment_completed(
+    transaction, order, user, mpesa_receipt=None, reconcile=False
+):
+    """Persist payment and order completion as one database transaction.
+
+    Returns True when this call completed the payment and False when the
+    transaction was already completed (idempotent replay), is no longer
+    pending, its order is closed (e.g. canceled), or the order was already
+    paid by another attempt.
+
+    ``reconcile`` allows a previously failed attempt to be completed when the
+    provider later confirms the money was actually taken.
+    """
     completed_at = timezone.now()
     with db_transaction.atomic():
         locked_transaction = Transaction.objects.select_for_update().get(
             id=transaction.id,
             user=user,
         )
+        allowed_statuses = {'pending', 'failed'} if reconcile else {'pending'}
+        if locked_transaction.status not in allowed_statuses:
+            return False
         locked_order = Order.objects.select_for_update().get(
             id=order.id,
             user=user,
         )
+        if locked_order.status in CLOSED_ORDER_STATUSES:
+            logger.warning(
+                'Refusing to complete payment %s for closed order %s (%s)',
+                locked_transaction.transaction_id,
+                locked_order.id,
+                locked_order.status,
+            )
+            return False
+        if locked_order.payment_status:
+            # A second attempt was paid for an already-paid order. Never
+            # complete it silently: keep it as evidence for a refund.
+            locked_transaction.status = 'failed'
+            duplicate_fields = ['status', 'updated_at']
+            if mpesa_receipt and not locked_transaction.mpesa_receipt:
+                locked_transaction.mpesa_receipt = mpesa_receipt
+                duplicate_fields.append('mpesa_receipt')
+            locked_transaction.save(update_fields=duplicate_fields)
+            PaymentAuditLog.objects.create(
+                transaction=locked_transaction,
+                order=locked_order,
+                action='duplicate_payment',
+                details={'mpesa_receipt': mpesa_receipt or ''},
+            )
+            logger.error(
+                'Duplicate payment %s for already paid order %s',
+                locked_transaction.transaction_id,
+                locked_order.id,
+            )
+            return False
 
         locked_transaction.status = 'completed'
-        locked_transaction.save(update_fields=['status', 'updated_at'])
+        update_fields = ['status', 'updated_at']
+        if mpesa_receipt and not locked_transaction.mpesa_receipt:
+            locked_transaction.mpesa_receipt = mpesa_receipt
+            update_fields.append('mpesa_receipt')
+        locked_transaction.save(update_fields=update_fields)
 
         order_updates = []
         if not locked_order.payment_status:
@@ -60,10 +115,21 @@ def _mark_payment_completed(transaction, order, user):
         if order_updates:
             order_updates.append('updated_at')
             locked_order.save(update_fields=order_updates)
+        return True
 
 
 def _order_for_transaction(transaction):
-    """Resolve the order encoded in the payment reference without trusting the request."""
+    """Resolve the order linked to a transaction.
+
+    New transactions carry an explicit FK. Older rows only have the
+    ``Order-<id>`` reference, so that legacy format is still parsed as a
+    fallback instead of being trusted as the primary link.
+    """
+    if transaction.order_id:
+        return Order.objects.filter(
+            id=transaction.order_id,
+            user=transaction.user,
+        ).first()
     prefix = 'Order-'
     if not transaction.reference.startswith(prefix):
         return None
@@ -78,7 +144,111 @@ def _order_for_transaction(transaction):
     ).first()
 
 
-class PaymentViewSet(viewsets.ModelViewSet):
+def _callback_amount(callback_data):
+    """Extract the paid Amount from an STK callback body, if present."""
+    metadata = callback_data.get('CallbackMetadata')
+    if not isinstance(metadata, dict):
+        return None
+    items = metadata.get('Item')
+    if not isinstance(items, list):
+        return None
+    for item in items:
+        if isinstance(item, dict) and item.get('Name') == 'Amount':
+            return item.get('Value')
+    return None
+
+
+def _amount_matches(expected, value):
+    try:
+        return Decimal(str(value)) == expected
+    except (InvalidOperation, TypeError, ValueError):
+        return False
+
+
+def _callback_ip_allowed(request):
+    """Check the source IP against the optional env-configured allowlist.
+
+    Only REMOTE_ADDR is trusted. X-Forwarded-For is deliberately ignored
+    because it is client-controlled; deployments behind a proxy must
+    allowlist the proxy address (or extend this check deliberately).
+    """
+    allowlist = getattr(settings, 'MPESA_CALLBACK_IP_ALLOWLIST', None) or []
+    if not allowlist:
+        return True
+    return request.META.get('REMOTE_ADDR') in allowlist
+
+
+def _release_order_stock(order):
+    try:
+        order.release_reserved_stock()
+    except Exception:  # never let stock cleanup break payment bookkeeping
+        logger.exception('Could not release reserved stock for order %s', order.pk)
+
+
+def _fail_pending_transaction(transaction):
+    """Mark a pending transaction failed.
+
+    The order keeps its stock reservation: releasing it here would let another
+    order reserve the same units and oversell if this order retries and pays.
+    Reservations are released only when the order is canceled/refunded.
+    """
+    with db_transaction.atomic():
+        locked = Transaction.objects.select_for_update().get(pk=transaction.pk)
+        if locked.status != 'pending':
+            return False
+        locked.status = 'failed'
+        locked.save(update_fields=['status', 'updated_at'])
+        return True
+
+
+def _query_provider_status(transaction):
+    """Ask Daraja for the real status; None when it cannot be determined."""
+    try:
+        return _normalise_payment_status(
+            MpesaClient().check_payment_status(transaction.checkout_request_id)
+        )
+    except Exception:
+        logger.exception(
+            'Could not confirm M-Pesa status for transaction %s',
+            transaction.transaction_id,
+        )
+        return None
+
+
+def _callback_receipt(callback_data):
+    """Extract the M-Pesa receipt number from an STK callback body."""
+    metadata = callback_data.get('CallbackMetadata') or {}
+    items = metadata.get('Item')
+    if not isinstance(items, list):
+        return None
+    for item in items:
+        if isinstance(item, dict) and item.get('Name') == 'MpesaReceiptNumber':
+            return item.get('Value')
+    return None
+
+
+def _store_verified_receipt(transaction, callback_data):
+    """Store a receipt from a replayed success callback after verification.
+
+    A receipt is never trusted from the body alone: the amount must match and
+    Daraja must confirm the payment succeeded.
+    """
+    receipt = _callback_receipt(callback_data)
+    if not receipt or transaction.mpesa_receipt:
+        return False
+    if not _amount_matches(transaction.amount, _callback_amount(callback_data)):
+        return False
+    if _query_provider_status(transaction) != 'completed':
+        return False
+    updated = Transaction.objects.filter(
+        pk=transaction.pk, mpesa_receipt=''
+    ).update(mpesa_receipt=receipt)
+    if updated:
+        transaction.mpesa_receipt = receipt
+    return bool(updated)
+
+
+class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [IsAuthenticated, TwoFactorVerified]
     serializer_class = TransactionSerializer
     lookup_field = 'transaction_id'
@@ -92,166 +262,306 @@ class PaymentViewSet(viewsets.ModelViewSet):
             data=request.data,
             context={'request': request},
         )
-        if serializer.is_valid():
-            phone_number = serializer.validated_data['phone_number']
-            order_id = serializer.validated_data['order_id']
-            order = get_object_or_404(
-                Order,
-                id=order_id,
-                user=request.user,
-                payment_status=False,
+        if not serializer.is_valid():
+            return Response(
+                serializer.errors, status=status.HTTP_400_BAD_REQUEST
             )
-            try:
-                # Initialize M-Pesa client
-                mpesa = MpesaClient()
-                # Start STK Push
-                response = mpesa.stk_push(
-                    phone_number=phone_number,
-                    amount=order.total_amount,
-                    account_reference=f"Order-{order.id}",
-                    transaction_desc=f"Payment for Order #{order.id}"
-                )
-                if str(response.get('ResponseCode')) == '0':
-                    checkout_request_id = response.get('CheckoutRequestID')
-                    if not checkout_request_id:
-                        return Response({
-                            'error': 'Payment provider returned an invalid response'
-                        }, status=status.HTTP_502_BAD_GATEWAY)
+        phone_number = serializer.validated_data['phone_number']
+        order_id = serializer.validated_data['order_id']
+        order = get_object_or_404(
+            Order.objects.exclude(status__in=CLOSED_ORDER_STATUSES),
+            id=order_id,
+            user=request.user,
+            payment_status=False,
+        )
+        try:
+            mpesa = MpesaClient()
+        except Exception:
+            logger.exception('Could not initialise the M-Pesa client')
+            return Response({
+                'error': 'Payment processing failed'
+            }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
-                    # Create transaction record
-                    import uuid
-                    transaction = Transaction.objects.create(
-                        user=request.user,
-                        transaction_id=str(uuid.uuid4()),
-                        amount=order.total_amount,
-                        payment_method='MPESA',
-                        phone_number=phone_number,
-                        reference=f"Order-{order.id}",
-                        description=f"Payment for Order #{order.id}",
-                        status='pending',
-                        merchant_request_id=response.get('MerchantRequestID'),
-                        checkout_request_id=str(checkout_request_id),
-                    )
-                    return Response({
-                        'message': 'Payment initiated',
-                        'transaction_id': str(transaction.transaction_id),
-                        'checkout_request_id': str(checkout_request_id),
-                        'status': 'pending',
-                    })
-                else:
-                    return Response({
-                        'error': 'Failed to initiate payment',
-                        'details': response.get('ResponseDescription')
-                    }, status=status.HTTP_400_BAD_REQUEST)
-            except Exception as e:
-                logger.error(f"M-Pesa payment error: {str(e)}")
-                return Response({
-                    'error': 'Payment processing failed'
-                }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        # Persist the attempt before talking to the provider, then store the
+        # provider identifiers on the same row. The HTTP call stays outside
+        # the atomic block so no database lock is held during network I/O.
+        with db_transaction.atomic():
+            payment = Transaction.objects.create(
+                user=request.user,
+                order=order,
+                transaction_id=str(uuid.uuid4()),
+                amount=order.total_amount,
+                payment_method='MPESA',
+                phone_number=phone_number,
+                reference=f"Order-{order.id}",
+                description=f"Payment for Order #{order.id}",
+                status='pending',
+            )
+        try:
+            response = mpesa.stk_push(
+                phone_number=phone_number,
+                # Daraja expects the amount as a decimal string.
+                amount=str(order.total_amount),
+                account_reference=f"Order-{order.id}",
+                transaction_desc=f"Payment for Order #{order.id}"
+            )
+        except Exception:
+            logger.exception('M-Pesa STK push failed for order %s', order.id)
+            payment.status = 'failed'
+            payment.save(update_fields=['status', 'updated_at'])
+            return Response({
+                'error': 'Payment processing failed'
+            }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+        checkout_request_id = response.get('CheckoutRequestID')
+        if str(response.get('ResponseCode')) != '0':
+            payment.status = 'failed'
+            payment.save(update_fields=['status', 'updated_at'])
+            return Response({
+                'error': 'Failed to initiate payment',
+                'details': response.get('ResponseDescription')
+            }, status=status.HTTP_400_BAD_REQUEST)
+        if not checkout_request_id:
+            payment.status = 'failed'
+            payment.save(update_fields=['status', 'updated_at'])
+            return Response({
+                'error': 'Payment provider returned an invalid response'
+            }, status=status.HTTP_502_BAD_GATEWAY)
+
+        payment.merchant_request_id = response.get('MerchantRequestID')
+        payment.checkout_request_id = str(checkout_request_id)
+        payment.save(update_fields=[
+            'merchant_request_id', 'checkout_request_id', 'updated_at',
+        ])
+        return Response({
+            'message': 'Payment initiated',
+            'transaction_id': str(payment.transaction_id),
+            'checkout_request_id': payment.checkout_request_id,
+            'status': 'pending',
+        })
 
     @action(detail=False, methods=['post'])
     def verify_payment(self, request):
         serializer = PaymentVerificationSerializer(data=request.data)
-        if serializer.is_valid():
-            transaction_id = serializer.validated_data['transaction_id']
-            order_id = serializer.validated_data['order_id']
-            order = get_object_or_404(
-                Order,
-                id=order_id,
-                user=request.user,
+        if not serializer.is_valid():
+            return Response(
+                serializer.errors, status=status.HTTP_400_BAD_REQUEST
             )
-            try:
-                transaction = Transaction.objects.get(
-                    transaction_id=transaction_id,
-                    user=request.user,
-                    reference=f'Order-{order.id}',
-                    amount=order.total_amount,
-                )
-            except Transaction.DoesNotExist:
+        transaction_id = serializer.validated_data['transaction_id']
+        order_id = serializer.validated_data['order_id']
+        order = get_object_or_404(
+            Order,
+            id=order_id,
+            user=request.user,
+        )
+        if order.status in CLOSED_ORDER_STATUSES:
+            return Response({
+                'error': 'Order is no longer payable'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        transaction = Transaction.objects.filter(
+            transaction_id=transaction_id,
+            user=request.user,
+            amount=order.total_amount,
+        ).first()
+        if transaction is None:
+            return Response({
+                'error': 'Transaction not found'
+            }, status=status.HTTP_404_NOT_FOUND)
+        if transaction.order_id is not None:
+            if transaction.order_id != order.id:
                 return Response({
                     'error': 'Transaction not found'
                 }, status=status.HTTP_404_NOT_FOUND)
+        elif transaction.reference != f'Order-{order.id}':
+            return Response({
+                'error': 'Transaction not found'
+            }, status=status.HTTP_404_NOT_FOUND)
 
-            # Check for payment timeout (2 minutes) while still pending.
-            payment_timeout = 120
-            if (
-                transaction.status == 'pending'
-                and (timezone.now() - transaction.timestamp).total_seconds() > payment_timeout
-            ):
-                transaction.status = 'failed'
-                transaction.save(update_fields=['status', 'updated_at'])
+        if transaction.payment_method.upper() == 'MPESA':
+            payment_status = _query_provider_status(transaction)
+            if payment_status is None:
+                # The provider may still have the money: never mark the
+                # attempt failed just because it is older than the timeout.
                 return Response({
-                    'status': 'failed',
-                    'message': 'Payment timeout. Please try again.'
-                }, status=status.HTTP_408_REQUEST_TIMEOUT)
-
-            if transaction.payment_method.upper() == 'MPESA':
-                mpesa = MpesaClient()
-                provider_status = mpesa.check_payment_status(
-                    transaction.checkout_request_id
-                )
-                payment_status = _normalise_payment_status(provider_status)
-                if payment_status == 'completed':
-                    _mark_payment_completed(transaction, order, request.user)
-                    return Response({
-                        'status': 'completed',
-                        'message': 'Payment completed',
-                    })
-
-                if payment_status == 'failed':
-                    transaction.status = 'failed'
-                    transaction.save(update_fields=['status', 'updated_at'])
-
-                return Response({
-                    'status': payment_status,
-                    'message': f'Payment {payment_status}',
-                })
-
-            payment_status = _normalise_payment_status(transaction.status)
+                    'status': _normalise_payment_status(transaction.status),
+                    'message': 'Unable to confirm payment status with the provider',
+                }, status=status.HTTP_502_BAD_GATEWAY)
             if payment_status == 'completed':
                 _mark_payment_completed(transaction, order, request.user)
+                transaction.refresh_from_db(fields=['status'])
+                return Response({
+                    'status': _normalise_payment_status(transaction.status),
+                    'message': (
+                        'Payment completed'
+                        if transaction.status == 'completed'
+                        else 'Payment could not be completed'
+                    ),
+                })
+
+            if payment_status == 'failed':
+                _fail_pending_transaction(transaction)
+
             return Response({
                 'status': payment_status,
                 'message': f'Payment {payment_status}',
             })
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
-    @action(detail=True, methods=['post'])
+        # Non-provider methods (e.g. cash) keep the legacy timeout behaviour.
+        if (
+            transaction.status == 'pending'
+            and (timezone.now() - transaction.timestamp).total_seconds() > PAYMENT_TIMEOUT_SECONDS
+        ):
+            _fail_pending_transaction(transaction)
+            return Response({
+                'status': 'failed',
+                'message': 'Payment timeout. Please try again.'
+            }, status=status.HTTP_408_REQUEST_TIMEOUT)
+
+        payment_status = _normalise_payment_status(transaction.status)
+        if payment_status == 'completed':
+            _mark_payment_completed(transaction, order, request.user)
+        return Response({
+            'status': payment_status,
+            'message': f'Payment {payment_status}',
+        })
+
+    @action(
+        detail=True,
+        methods=['post'],
+        permission_classes=[IsAdminUser],
+    )
     def refund(self, request, transaction_id=None):
-        transaction = self.get_object()
+        # Staff can refund any transaction, so do not scope this to the
+        # requesting user's queryset.
+        transaction = get_object_or_404(
+            Transaction, transaction_id=transaction_id
+        )
         serializer = RefundSerializer(
             data=request.data,
             context={'transaction': transaction},
         )
-        if serializer.is_valid():
-            amount = serializer.validated_data.get('amount', transaction.amount)
-            reason = serializer.validated_data['reason']
-            try:
-                if transaction.payment_method.upper() == 'MPESA':
-                    mpesa = MpesaClient()
-                    refund_response = mpesa.process_refund(
-                        transaction_id=transaction.transaction_id,
-                        amount=amount,
-                        remarks=reason
-                    )
-                    if refund_response.get('success'):
-                        transaction.status = 'refunded'
-                        transaction.save()
-                        return Response({
-                            'message': 'Refund processed successfully',
-                            'refund_id': refund_response.get('refund_id')
-                        })
-                    return Response({
-                        'error': 'Refund failed',
-                        'details': refund_response.get('message')
-                    }, status=status.HTTP_400_BAD_REQUEST)
-            except Exception as e:
-                logger.error(f"Refund processing error: {str(e)}")
+        if not serializer.is_valid():
+            return Response(
+                serializer.errors, status=status.HTTP_400_BAD_REQUEST
+            )
+        amount = serializer.validated_data.get('amount', transaction.amount)
+        reason = serializer.validated_data['reason']
+
+        order = transaction.order or _order_for_transaction(transaction)
+        refund_request = None
+        if order is not None:
+            refund_request = (
+                Refund.objects
+                .filter(order=order, status='approved')
+                .order_by('-created_at')
+                .first()
+            )
+        if refund_request is None:
+            return Response({
+                'error': 'No approved refund request exists for this order'
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        if transaction.payment_method.upper() != 'MPESA':
+            return Response({
+                'error': 'Refunds are only supported for M-Pesa transactions'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        if not transaction.mpesa_receipt:
+            return Response({
+                'error': (
+                    'No M-Pesa receipt is stored for this transaction, so a '
+                    'reversal cannot be issued.'
+                )
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        # Phase 1: claim the transaction under a row lock. Only one request
+        # can ever reach Daraja, so concurrent refunds cannot double-refund.
+        with db_transaction.atomic():
+            locked = Transaction.objects.select_for_update().get(pk=transaction.pk)
+            if locked.status == 'refund_pending':
                 return Response({
-                    'error': 'Refund processing failed'
-                }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+                    'error': 'A refund is already in progress'
+                }, status=status.HTTP_409_CONFLICT)
+            if locked.status == 'refunded':
+                return Response({'message': 'Refund already processed'})
+            if locked.status != 'completed':
+                return Response({
+                    'error': 'Only completed transactions can be refunded'
+                }, status=status.HTTP_400_BAD_REQUEST)
+            locked.status = 'refund_pending'
+            locked.refund_amount = amount
+            locked.save(update_fields=['status', 'refund_amount', 'updated_at'])
+            PaymentAuditLog.objects.create(
+                transaction=locked,
+                order=order,
+                action='refund_requested',
+                actor=request.user,
+                details={
+                    'amount': str(amount),
+                    'reason': reason,
+                    'refund_request': refund_request.id,
+                },
+            )
+
+        # Phase 2: talk to Daraja outside the lock/atomic block.
+        try:
+            mpesa = MpesaClient()
+            refund_response = mpesa.process_refund(
+                transaction_id=transaction.mpesa_receipt,
+                amount=amount,
+                remarks=reason,
+            )
+        except Exception:
+            logger.exception('Refund processing error')
+            refund_response = None
+
+        if refund_response is None:
+            # The request may or may not have reached Daraja. Keep the claim
+            # so a retry cannot issue a second reversal; reconcile manually.
+            logger.error(
+                'Ambiguous reversal result for transaction %s; keeping it '
+                'locked as refund_pending',
+                transaction.transaction_id,
+            )
+            return Response({
+                'error': (
+                    'Refund status is unknown; the transaction is locked as '
+                    'refund_pending for reconciliation'
+                )
+            }, status=status.HTTP_502_BAD_GATEWAY)
+
+        if not refund_response.get('success'):
+            # Daraja explicitly rejected the reversal: the payment is intact.
+            with db_transaction.atomic():
+                locked = Transaction.objects.select_for_update().get(
+                    pk=transaction.pk
+                )
+                if locked.status == 'refund_pending':
+                    locked.status = 'completed'
+                    locked.save(update_fields=['status', 'updated_at'])
+                    PaymentAuditLog.objects.create(
+                        transaction=locked,
+                        order=order,
+                        action='refund_failed',
+                        actor=request.user,
+                        details={
+                            'message': refund_response.get('message'),
+                        },
+                    )
+            return Response({
+                'error': 'Refund failed',
+                'details': refund_response.get('message')
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        with db_transaction.atomic():
+            locked = Transaction.objects.select_for_update().get(pk=transaction.pk)
+            locked.reversal_conversation_id = (
+                refund_response.get('conversation_id') or ''
+            )
+            locked.save(update_fields=['reversal_conversation_id', 'updated_at'])
+        return Response({
+            'message': 'Refund request accepted; awaiting provider confirmation',
+            'refund_id': refund_response.get('refund_id'),
+        }, status=status.HTTP_202_ACCEPTED)
 
     @action(detail=True, methods=['get'])
     def receipt(self, request, transaction_id=None):
@@ -271,35 +581,277 @@ class PaymentViewSet(viewsets.ModelViewSet):
 
 
 @api_view(['POST'])
+@permission_classes([AllowAny])
 def mpesa_callback(request):
-    """Handle M-Pesa payment callbacks"""
-    try:
-        # Validate callback data
-        callback_data = request.data.get('Body', {}).get('stkCallback', {})
-        checkout_request_id = callback_data.get('CheckoutRequestID')
-        if not checkout_request_id:
-            return Response(status=status.HTTP_400_BAD_REQUEST)
-        # Find corresponding transaction
-        transaction = get_object_or_404(
-            Transaction,
-            checkout_request_id=checkout_request_id
+    """Handle an STK result callback.
+
+    This endpoint is unauthenticated (the provider cannot send a bearer
+    token) but every state change is verified: source IP allowlist, known
+    pending transaction, matching amount and a provider-side status query.
+    """
+    if not _callback_ip_allowed(request):
+        logger.warning(
+            'Rejected M-Pesa callback from %s',
+            request.META.get('REMOTE_ADDR'),
         )
-        result_code = callback_data.get('ResultCode')
-        if str(result_code) == '0':  # Success
+        return Response(status=status.HTTP_403_FORBIDDEN)
+
+    body = request.data.get('Body') if isinstance(request.data, dict) else None
+    if isinstance(body, dict) and 'stkCallback' in body:
+        callback_data = body.get('stkCallback')
+    else:
+        # The confirmation URL shares this handler and C2B confirmations do
+        # not carry an STK result: acknowledge and log, never fail.
+        if isinstance(request.data, dict) and request.data.get('TransID'):
+            logger.info(
+                'M-Pesa C2B confirmation for TransID=%s',
+                request.data.get('TransID'),
+            )
+            return Response(status=status.HTTP_200_OK)
+        return Response(status=status.HTTP_400_BAD_REQUEST)
+    if not isinstance(callback_data, dict):
+        return Response(status=status.HTTP_400_BAD_REQUEST)
+    checkout_request_id = callback_data.get('CheckoutRequestID')
+    if not checkout_request_id:
+        return Response(status=status.HTTP_400_BAD_REQUEST)
+
+    transaction = Transaction.objects.filter(
+        checkout_request_id=checkout_request_id
+    ).first()
+    if transaction is None:
+        logger.warning(
+            'M-Pesa callback for unknown CheckoutRequestID %s',
+            checkout_request_id,
+        )
+        return Response(status=status.HTTP_200_OK)
+    result_code = str(callback_data.get('ResultCode'))
+    callback_amount = _callback_amount(callback_data)
+
+    if transaction.status == 'completed':
+        # A verified replay can still fill in a receipt lost in a race
+        # (e.g. verify completed the payment before this callback arrived).
+        if result_code == '0':
+            _store_verified_receipt(transaction, callback_data)
+        return Response(status=status.HTTP_200_OK)
+    if transaction.status in ('refund_pending', 'refunded'):
+        logger.info(
+            'Ignoring M-Pesa callback for transaction %s in status %s',
+            transaction.transaction_id,
+            transaction.status,
+        )
+        return Response(status=status.HTTP_200_OK)
+    if transaction.status == 'failed':
+        # A late genuine success may reconcile a failure recorded earlier
+        # from an ambiguous or forged failure callback.
+        if result_code == '0' and _amount_matches(
+            transaction.amount, callback_amount
+        ):
+            provider_status = _query_provider_status(transaction)
+            if provider_status == 'completed':
+                order = _order_for_transaction(transaction)
+                if order is not None:
+                    _mark_payment_completed(
+                        transaction,
+                        order,
+                        transaction.user,
+                        mpesa_receipt=_callback_receipt(callback_data),
+                        reconcile=True,
+                    )
+        return Response(status=status.HTTP_200_OK)
+
+    # From here the attempt is pending.
+    if result_code != '0':
+        # Never trust a failure body alone: a forged failure would block a
+        # later genuine success. Confirm with the provider first.
+        provider_status = _query_provider_status(transaction)
+        if provider_status == 'completed':
             order = _order_for_transaction(transaction)
             if order is not None:
                 _mark_payment_completed(transaction, order, transaction.user)
-            else:
-                logger.error(
-                    'M-Pesa callback matched transaction %s but no matching order was found',
-                    transaction.transaction_id,
-                )
-                transaction.status = 'completed'
-                transaction.save(update_fields=['status', 'updated_at'])
-        else:  # Failed
-            transaction.status = 'failed'
-            transaction.save(update_fields=['status', 'updated_at'])
+        elif provider_status == 'failed':
+            _fail_pending_transaction(transaction)
+        else:
+            logger.warning(
+                'Unverified failure callback for %s; leaving it pending',
+                transaction.transaction_id,
+            )
         return Response(status=status.HTTP_200_OK)
-    except Exception as e:
-        logger.error(f"M-Pesa callback error: {str(e)}")
-        return Response(status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    if not _amount_matches(transaction.amount, callback_amount):
+        logger.error(
+            'M-Pesa callback amount %r does not match transaction %s amount %s',
+            callback_amount,
+            transaction.transaction_id,
+            transaction.amount,
+        )
+        return Response(status=status.HTTP_200_OK)
+
+    order = _order_for_transaction(transaction)
+    if order is None:
+        logger.error(
+            'M-Pesa callback matched transaction %s but no matching order was found',
+            transaction.transaction_id,
+        )
+        return Response(status=status.HTTP_200_OK)
+
+    provider_status = _query_provider_status(transaction)
+    if provider_status is None:
+        return Response(status=status.HTTP_502_BAD_GATEWAY)
+
+    if provider_status != 'completed':
+        logger.warning(
+            'M-Pesa callback reported success but provider status is %r for %s',
+            provider_status,
+            transaction.transaction_id,
+        )
+        return Response(status=status.HTTP_200_OK)
+
+    _mark_payment_completed(
+        transaction,
+        order,
+        transaction.user,
+        mpesa_receipt=_callback_receipt(callback_data),
+    )
+    return Response(status=status.HTTP_200_OK)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def mpesa_validation(request):
+    """Handle an M-Pesa validation callback.
+
+    Validation callbacks only ask whether the payment should be accepted;
+    they never carry an STK result and must not change transaction state.
+    """
+    if not _callback_ip_allowed(request):
+        logger.warning(
+            'Rejected M-Pesa validation callback from %s',
+            request.META.get('REMOTE_ADDR'),
+        )
+        return Response(status=status.HTTP_403_FORBIDDEN)
+    payload = request.data if isinstance(request.data, dict) else {}
+    logger.info(
+        'M-Pesa validation callback for TransID=%s amount=%s',
+        payload.get('TransID'),
+        payload.get('TransAmount'),
+    )
+    return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def mpesa_reversal_callback(request):
+    """Handle an M-Pesa reversal (refund) result callback.
+
+    The result does not carry a CheckoutRequestID, so it must not be routed
+    through the STK handler. Because the callback is unauthenticated it is
+    only applied when its ConversationID and TransactionID match the
+    in-flight reversal and stored M-Pesa receipt of a ``refund_pending``
+    transaction.
+    """
+    if not _callback_ip_allowed(request):
+        logger.warning(
+            'Rejected M-Pesa reversal callback from %s',
+            request.META.get('REMOTE_ADDR'),
+        )
+        return Response(status=status.HTTP_403_FORBIDDEN)
+    result = request.data.get('Result') if isinstance(request.data, dict) else None
+    if not isinstance(result, dict):
+        logger.warning('Malformed M-Pesa reversal callback')
+        return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
+    conversation_id = (
+        result.get('ConversationID') or result.get('OriginatorConversationID')
+    )
+    result_code = str(result.get('ResultCode'))
+    logger.info(
+        'M-Pesa reversal callback ConversationID=%s ResultCode=%s TransactionID=%s',
+        conversation_id,
+        result.get('ResultCode'),
+        result.get('TransactionID'),
+    )
+    transaction = None
+    if conversation_id:
+        transaction = Transaction.objects.filter(
+            reversal_conversation_id=conversation_id
+        ).first()
+    if transaction is None:
+        logger.warning(
+            'M-Pesa reversal callback for unknown ConversationID %s',
+            conversation_id,
+        )
+        return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
+
+    result_transaction_id = str(result.get('TransactionID') or '')
+    with db_transaction.atomic():
+        locked = Transaction.objects.select_for_update().get(pk=transaction.pk)
+        if locked.status != 'refund_pending':
+            return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
+        # The callback is unauthenticated: only accept it when it refers to
+        # the M-Pesa receipt stored for this transaction.
+        if (
+            not locked.mpesa_receipt
+            or result_transaction_id != locked.mpesa_receipt
+        ):
+            logger.warning(
+                'Reversal callback TransactionID %r does not match the stored '
+                'receipt for transaction %s',
+                result_transaction_id,
+                locked.transaction_id,
+            )
+            return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
+        order = locked.order or _order_for_transaction(locked)
+        if result_code == '0':
+            is_full_refund = (
+                locked.refund_amount is None
+                or locked.refund_amount >= locked.amount
+            )
+            if is_full_refund:
+                locked.status = 'refunded'
+                locked.save(update_fields=['status', 'updated_at'])
+                if order is not None:
+                    locked_order = Order.objects.select_for_update().get(pk=order.pk)
+                    locked_order.status = 'refunded'
+                    locked_order.payment_status = False
+                    locked_order.save(update_fields=[
+                        'status', 'payment_status', 'updated_at',
+                    ])
+                    _release_order_stock(locked_order)
+                PaymentAuditLog.objects.create(
+                    transaction=locked,
+                    order=order,
+                    action='refund_confirmed',
+                    details={
+                        'conversation_id': conversation_id,
+                        'result_code': result_code,
+                        'amount': str(locked.refund_amount or locked.amount),
+                    },
+                )
+            else:
+                # Partial refund: the payment is still (partly) valid.
+                locked.status = 'completed'
+                locked.save(update_fields=['status', 'updated_at'])
+                PaymentAuditLog.objects.create(
+                    transaction=locked,
+                    order=order,
+                    action='partial_refund_confirmed',
+                    details={
+                        'conversation_id': conversation_id,
+                        'amount': str(locked.refund_amount),
+                        'transaction_amount': str(locked.amount),
+                    },
+                )
+        else:
+            # Reversal rejected: the payment remains valid.
+            locked.status = 'completed'
+            locked.save(update_fields=['status', 'updated_at'])
+            PaymentAuditLog.objects.create(
+                transaction=locked,
+                order=order,
+                action='refund_failed',
+                details={
+                    'conversation_id': conversation_id,
+                    'result_code': result_code,
+                    'result_desc': result.get('ResultDesc'),
+                },
+            )
+    return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})

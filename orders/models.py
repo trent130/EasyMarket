@@ -1,5 +1,6 @@
 import uuid
 from decimal import Decimal
+from django.core.exceptions import ValidationError
 from django.db import models
 from django.conf import settings
 from django.core.validators import MinValueValidator, MaxValueValidator
@@ -54,6 +55,9 @@ class Order(models.Model):
     payment_method = models.CharField(max_length=20, choices=PAYMENT_CHOICES)
     payment_status = models.BooleanField(default=False)
     payment_date = models.DateTimeField(null=True, blank=True)
+    # Whether this order currently holds a stock reservation. Persisted so a
+    # release can never run twice and steal another order's reservation.
+    stock_reserved = models.BooleanField(default=False)
     notes = models.TextField(blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -86,6 +90,33 @@ class Order(models.Model):
 
     def create_refund_request(self, reason):
         return Refund.objects.create(order=self, reason=reason)
+
+    def release_reserved_stock(self):
+        """Release the stock reserved for this order's items.
+
+        Idempotent per order: the ``stock_reserved`` flag is checked and
+        cleared while the order row is locked, so calling this twice cannot
+        release another order's reservation.
+        """
+        from django.db import transaction as db_transaction
+
+        with db_transaction.atomic():
+            locked = Order.objects.select_for_update().get(pk=self.pk)
+            if not locked.stock_reserved:
+                return 0
+            released = 0
+            # Consistent product order avoids deadlocks with concurrent
+            # releases of overlapping orders.
+            for item in locked.items.select_related('product').order_by('product_id'):
+                try:
+                    if item.product.release_stock(item.quantity):
+                        released += 1
+                except ValidationError:
+                    continue
+            locked.stock_reserved = False
+            locked.save(update_fields=['stock_reserved'])
+            self.stock_reserved = False
+            return released
 
 
 class OrderItem(models.Model):
