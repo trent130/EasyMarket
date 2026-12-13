@@ -32,13 +32,13 @@ urlpatterns = [
 
 
      # Cart operations
-     path('cart/<int:cart_id>/add/',
+     path('cart/<int:pk>/add/',
           views_marketplace.CartViewSet.as_view({'post': 'add_item'}),
           name='cart-add-item'),
-     path('cart/<int:cart_id>/remove/',
+     path('cart/<int:pk>/remove/',
           views_marketplace.CartViewSet.as_view({'post': 'remove_item'}),
           name='cart-remove-item'),
-     path('cart/<int:cart_id>/clear/',
+     path('cart/<int:pk>/clear/',
           views_marketplace.CartViewSet.as_view({'post': 'clear'}),
           name='cart-clear'),
 
