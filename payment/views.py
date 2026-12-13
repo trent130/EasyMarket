@@ -15,7 +15,7 @@ from orders.models import Order, Refund
 from users.permissions import TwoFactorVerified
 
 from .models import PaymentAuditLog, Transaction
-from .mpesa import MpesaClient
+from .mpesa import MpesaClient, reversal_status_from_result
 from .serializers import (
     MpesaPaymentSerializer,
     PaymentHistorySerializer,
@@ -357,6 +357,138 @@ def _store_verified_receipt(transaction, callback_data):
             },
         )
     transaction.mpesa_receipt = receipt
+    return True
+
+
+def _finalise_refund(
+    locked, locked_order, reversed_amount, source, details=None
+):
+    """Apply a confirmed reversal amount to a locked refund claim.
+
+    The caller holds the transaction row lock and has checked that the claim
+    is still ``refund_pending``. Returns True when the whole payment is now
+    refunded.
+    """
+    locked.refunded_amount = locked.refunded_amount + reversed_amount
+    is_full_refund = locked.refunded_amount >= locked.amount
+    audit_details = {
+        'source': source,
+        'amount': str(reversed_amount),
+        'refunded_total': str(locked.refunded_amount),
+        **(details or {}),
+    }
+    if is_full_refund:
+        locked.status = 'refunded'
+        locked.save(update_fields=['status', 'refunded_amount', 'updated_at'])
+        # A refund_required charge never paid its order (duplicate or late
+        # payment after cancel/delete): reversing it must not change the
+        # order's state.
+        if locked_order is not None and not locked.refund_required:
+            locked_order.status = 'refunded'
+            locked_order.payment_status = False
+            locked_order.save(update_fields=[
+                'status', 'payment_status', 'updated_at',
+            ])
+            _release_order_stock(locked_order)
+        PaymentAuditLog.objects.create(
+            transaction=locked,
+            order=locked_order,
+            action='refund_confirmed',
+            details=audit_details,
+        )
+    else:
+        # Partial refund: the payment is still (partly) valid.
+        audit_details['transaction_amount'] = str(locked.amount)
+        locked.status = 'failed' if locked.refund_required else 'completed'
+        locked.save(update_fields=['status', 'refunded_amount', 'updated_at'])
+        PaymentAuditLog.objects.create(
+            transaction=locked,
+            order=locked_order,
+            action='partial_refund_confirmed',
+            details=audit_details,
+        )
+    return is_full_refund
+
+
+def _reopen_refund(
+    locked,
+    locked_order,
+    source,
+    action='refund_reopened',
+    reason='',
+    details=None,
+):
+    """Release a refund claim whose reversal definitively did not happen.
+
+    The caller holds the row lock and has checked ``refund_pending``. The
+    claim metadata (amount, conversation id) is kept for the audit trail; a
+    retry overwrites it.
+    """
+    locked.status = 'failed' if locked.refund_required else 'completed'
+    locked.save(update_fields=['status', 'updated_at'])
+    PaymentAuditLog.objects.create(
+        transaction=locked,
+        order=locked_order,
+        action=action,
+        details={'source': source, 'reason': reason, **(details or {})},
+    )
+
+
+def _query_reversal_status(transaction):
+    """Ask Daraja about an in-flight reversal.
+
+    Returns ``(status, provider_result)`` where status is ``reversed``,
+    ``rejected`` or ``unknown``. The status API answers asynchronously, so an
+    accepted query normally yields ``unknown``: the claim must then be kept
+    (a second reversal would refund the same money twice) and audited.
+    """
+    try:
+        result = MpesaClient().query_transaction_status(
+            transaction_id=transaction.mpesa_receipt,
+            conversation_id=transaction.reversal_conversation_id,
+        )
+    except Exception:
+        logger.exception(
+            'Could not query the reversal status for transaction %s',
+            transaction.transaction_id,
+        )
+        return 'unknown', None
+    if not isinstance(result, dict):
+        return 'unknown', None
+    return result.get('status') or 'unknown', result
+
+
+def _reconcile_refund(transaction, outcome, source, reason='', details=None):
+    """Finalise (``reversed``) or reopen (``rejected``) a refund claim.
+
+    Returns True when the claim changed. Any other outcome is ignored so a
+    caller can never release a claim on ambiguous evidence by accident.
+    """
+    if outcome not in {'reversed', 'rejected'}:
+        return False
+    order = transaction.order or _order_for_transaction(transaction)
+    order_id = order.pk if order is not None else None
+    with db_transaction.atomic():
+        # Lock Order then Transaction, the same order as every other path.
+        locked_order = (
+            Order.objects.select_for_update().filter(pk=order_id).first()
+            if order_id is not None
+            else None
+        )
+        locked = Transaction.objects.select_for_update().get(pk=transaction.pk)
+        if locked.status != 'refund_pending':
+            return False
+        if outcome == 'reversed':
+            reversed_amount = locked.refund_amount
+            if reversed_amount is None:
+                reversed_amount = locked.amount - locked.refunded_amount
+            _finalise_refund(
+                locked, locked_order, reversed_amount, source, details
+            )
+        else:
+            _reopen_refund(
+                locked, locked_order, source, reason=reason, details=details
+            )
     return True
 
 
@@ -974,19 +1106,38 @@ def mpesa_reversal_callback(request):
         result.get('ResultCode'),
         result.get('TransactionID'),
     )
+    result_transaction_id = str(result.get('TransactionID') or '')
     transaction = None
+    matched_by = 'conversation_id'
     if conversation_id:
         transaction = Transaction.objects.filter(
             reversal_conversation_id=conversation_id
         ).first()
+    if transaction is None and result_transaction_id:
+        # Daraja does not always echo the ConversationID. While a refund is
+        # in flight the stored receipt still identifies the claim; the
+        # receipt check under the lock below runs either way.
+        transaction = (
+            Transaction.objects.filter(
+                status='refund_pending',
+                mpesa_receipt=result_transaction_id,
+            )
+            .order_by('-updated_at')
+            .first()
+        )
+        matched_by = 'mpesa_receipt'
     if transaction is None:
         logger.warning(
             'M-Pesa reversal callback for unknown ConversationID %s',
             conversation_id,
         )
         return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
+    logger.info(
+        'M-Pesa reversal callback matched transaction %s by %s',
+        transaction.transaction_id,
+        matched_by,
+    )
 
-    result_transaction_id = str(result.get('TransactionID') or '')
     # Resolve the order before locking and lock it first: the cancel path
     # locks Order then Transaction, so the reverse could deadlock.
     order = transaction.order or _order_for_transaction(transaction)
@@ -1034,63 +1185,69 @@ def mpesa_reversal_callback(request):
             refunded_now = locked.refund_amount
             if refunded_now is None:
                 refunded_now = locked.amount - locked.refunded_amount
-            locked.refunded_amount = locked.refunded_amount + refunded_now
-            is_full_refund = locked.refunded_amount >= locked.amount
-            if is_full_refund:
-                locked.status = 'refunded'
-                locked.save(update_fields=[
-                    'status', 'refunded_amount', 'updated_at',
-                ])
-                # A refund_required charge never paid its order (duplicate or
-                # late payment after cancel/delete): reversing it must not
-                # change the order's state.
-                if locked_order is not None and not locked.refund_required:
-                    locked_order.status = 'refunded'
-                    locked_order.payment_status = False
-                    locked_order.save(update_fields=[
-                        'status', 'payment_status', 'updated_at',
-                    ])
-                    _release_order_stock(locked_order)
-                PaymentAuditLog.objects.create(
-                    transaction=locked,
-                    order=locked_order,
-                    action='refund_confirmed',
-                    details={
-                        'conversation_id': conversation_id,
-                        'result_code': result_code,
-                        'amount': str(refunded_now),
-                        'refunded_total': str(locked.refunded_amount),
-                    },
-                )
-            else:
-                # Partial refund: the payment is still (partly) valid.
-                locked.status = 'failed' if locked.refund_required else 'completed'
-                locked.save(update_fields=[
-                    'status', 'refunded_amount', 'updated_at',
-                ])
-                PaymentAuditLog.objects.create(
-                    transaction=locked,
-                    order=locked_order,
-                    action='partial_refund_confirmed',
-                    details={
-                        'conversation_id': conversation_id,
-                        'amount': str(refunded_now),
-                        'refunded_total': str(locked.refunded_amount),
-                        'transaction_amount': str(locked.amount),
-                    },
-                )
+            _finalise_refund(
+                locked,
+                locked_order,
+                refunded_now,
+                source='reversal_callback',
+                details={
+                    'conversation_id': conversation_id,
+                    'result_code': result_code,
+                    'matched_by': matched_by,
+                },
+            )
         else:
             # Reversal rejected: the payment remains valid.
-            locked.status = 'failed' if locked.refund_required else 'completed'
-            locked.save(update_fields=['status', 'updated_at'])
-            PaymentAuditLog.objects.create(
-                transaction=locked,
-                order=locked_order,
+            _reopen_refund(
+                locked,
+                locked_order,
+                source='reversal_callback',
                 action='refund_failed',
                 details={
                     'conversation_id': conversation_id,
                     'result_code': result_code,
                     'result_desc': result.get('ResultDesc'),
+                    'matched_by': matched_by,
                 },
             )
+    return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def mpesa_status_result(request):
+    """Handle the asynchronous result of a transaction status query.
+
+    ResultCode 0 only means the query ran, not that a payment or reversal
+    succeeded, so this handler never changes payment state. It records the
+    answer (and any definitive reversal status) so an operator can settle a
+    stuck refund with ``manage.py reconcile_refunds --resolve``.
+    """
+    if not _callback_ip_allowed(request):
+        logger.warning(
+            'Rejected M-Pesa status result from %s',
+            request.META.get('REMOTE_ADDR'),
+        )
+        return Response(status=status.HTTP_403_FORBIDDEN)
+    result = request.data.get('Result') if isinstance(request.data, dict) else None
+    if not isinstance(result, dict):
+        logger.warning('Malformed M-Pesa status result')
+        return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
+    receipt = str(result.get('TransactionID') or '')
+    transaction = None
+    if receipt:
+        transaction = (
+            Transaction.objects.filter(mpesa_receipt=receipt)
+            .order_by('-updated_at')
+            .first()
+        )
+    PaymentAuditLog.objects.create(
+        transaction=transaction,
+        order=transaction.order if transaction is not None else None,
+        action='refund_status_result',
+        details={
+            'reversal_status': reversal_status_from_result(result),
+            'raw_result': result,
+        },
+    )
     return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})

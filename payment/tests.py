@@ -263,6 +263,46 @@ class TestMpesaClient:
 
         assert post.call_args.kwargs['json']['CheckoutRequestID'] == 'ws_CO_1'
 
+    def test_query_transaction_status_returns_a_definitive_reversal_status(self):
+        client = self._client()
+
+        with patch('payment.mpesa.requests.post') as post:
+            post.return_value.raise_for_status.return_value = None
+            post.return_value.json.return_value = {
+                'ResponseCode': '0',
+                'ConversationID': 'CONV-QUERY',
+                'ResultParameters': {'ResultParameter': [
+                    {'Key': 'TransactionStatus', 'Value': 'Reversed'},
+                ]},
+            }
+            result = client.query_transaction_status('R-1', conversation_id='CONV-OLD')
+
+        assert result['success'] is True
+        assert result['status'] == 'reversed'
+        payload = post.call_args.kwargs['json']
+        assert payload['TransactionID'] == 'R-1'
+        assert payload['OriginatorConversationID'] == 'CONV-OLD'
+        assert payload['CommandID'] == 'TransactionStatusRequest'
+        # The status answer must never reach the reversal callback, which
+        # would read ResultCode 0 as a successful reversal.
+        assert payload['ResultURL'].endswith('/api/payment/webhooks/mpesa/status/')
+
+    def test_query_transaction_status_does_not_mistake_completed_for_reversed(self):
+        client = self._client()
+
+        with patch('payment.mpesa.requests.post') as post:
+            post.return_value.raise_for_status.return_value = None
+            post.return_value.json.return_value = {
+                'ResponseCode': '0',
+                'ResultParameters': {'ResultParameter': [
+                    {'Key': 'TransactionStatus', 'Value': 'Completed'},
+                ]},
+            }
+            result = client.query_transaction_status('R-1')
+
+        # The original payment completing says nothing about the reversal.
+        assert result['status'] is None
+
     def test_check_payment_status_request_error_propagates(self):
         import requests
 
@@ -2122,6 +2162,37 @@ class TestStrandedPayments:
         assert transaction.refund_required is True
         assert order.payment_status is False
 
+    def test_reversal_callback_matches_the_receipt_without_a_conversation_id(
+        self, client
+    ):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_status=True)
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            status='refund_pending',
+            mpesa_receipt='R-FALLBACK',
+            reversal_conversation_id='CONV-FALLBACK',
+            refund_amount=Decimal('100.00'),
+        )
+
+        response = client.post(
+            '/api/payment/webhooks/mpesa/reversal/',
+            # Daraja does not always echo the ConversationID.
+            {'Result': {'TransactionID': 'R-FALLBACK', 'ResultCode': 0}},
+            content_type='application/json',
+        )
+
+        assert response.status_code == 200
+        transaction.refresh_from_db()
+        order.refresh_from_db()
+        assert transaction.status == 'refunded'
+        assert order.status == 'refunded'
+        audit = PaymentAuditLog.objects.get(
+            transaction=transaction, action='refund_confirmed'
+        )
+        assert audit.details['matched_by'] == 'mpesa_receipt'
+
     def test_reversal_timed_out_description_without_result_type_keeps_claim(
         self, client
     ):
@@ -2383,3 +2454,188 @@ class TestExpireStalePayments:
         assert response.status_code == 400
         order.refresh_from_db()
         assert order.status == 'pending'
+
+
+class TestReconcileRefunds:
+    """A refund claim stuck in refund_pending must be recoverable."""
+
+    @staticmethod
+    def _stuck_claim(
+        *, receipt='R-STUCK', conversation='CONV-STUCK', status='refund_pending'
+    ):
+        admin = CustomUserFactory(is_staff=True)
+        order = OrderFactory(user=admin, payment_status=True)
+        transaction = TransactionFactory(
+            user=admin,
+            order=order,
+            status=status,
+            mpesa_receipt=receipt,
+            reversal_conversation_id=conversation,
+            refund_amount=Decimal('100.00'),
+        )
+        Transaction.objects.filter(pk=transaction.pk).update(
+            updated_at=timezone.now() - timedelta(hours=2)
+        )
+        return order, transaction
+
+    def test_provider_confirmed_reversal_finalises_the_claim(self):
+        from django.core.management import call_command
+
+        order, transaction = self._stuck_claim()
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.query_transaction_status.return_value = {
+                'success': True,
+                'status': 'reversed',
+                'conversation_id': 'CONV-STUCK',
+                'message': 'accepted',
+            }
+            call_command('reconcile_refunds')
+
+        transaction.refresh_from_db()
+        order.refresh_from_db()
+        assert transaction.status == 'refunded'
+        assert order.status == 'refunded'
+        assert mpesa_client.return_value.query_transaction_status.call_args.kwargs == {
+            'transaction_id': 'R-STUCK',
+            'conversation_id': 'CONV-STUCK',
+        }
+        assert PaymentAuditLog.objects.filter(
+            transaction=transaction, action='refund_confirmed'
+        ).exists()
+
+    def test_provider_rejected_reversal_reopens_the_claim(self):
+        from django.core.management import call_command
+
+        order, transaction = self._stuck_claim()
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.query_transaction_status.return_value = {
+                'success': True,
+                'status': 'rejected',
+                'message': 'rejected',
+            }
+            call_command(
+                'reconcile_refunds', transaction=transaction.transaction_id
+            )
+
+        transaction.refresh_from_db()
+        order.refresh_from_db()
+        assert transaction.status == 'completed'
+        assert order.payment_status is True
+        assert PaymentAuditLog.objects.filter(
+            transaction=transaction, action='refund_reopened'
+        ).exists()
+
+    def test_inconclusive_provider_answer_keeps_the_claim(self):
+        from django.core.management import call_command
+
+        _, transaction = self._stuck_claim()
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.query_transaction_status.return_value = {
+                'success': True,
+                'status': None,
+                'message': 'accepted',
+            }
+            call_command('reconcile_refunds')
+
+        transaction.refresh_from_db()
+        # A second reversal would refund the same money twice: keep it.
+        assert transaction.status == 'refund_pending'
+        assert PaymentAuditLog.objects.filter(
+            transaction=transaction, action='refund_reconcile_pending'
+        ).exists()
+
+    def test_unreachable_provider_keeps_the_claim(self):
+        from django.core.management import call_command
+
+        _, transaction = self._stuck_claim()
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.query_transaction_status.side_effect = Exception('down')
+            call_command('reconcile_refunds')
+
+        transaction.refresh_from_db()
+        assert transaction.status == 'refund_pending'
+
+    def test_status_query_result_is_audited_without_changing_the_claim(
+        self, client
+    ):
+        admin = CustomUserFactory(is_staff=True)
+        order = OrderFactory(user=admin, payment_status=True)
+        transaction = TransactionFactory(
+            user=admin,
+            order=order,
+            status='refund_pending',
+            mpesa_receipt='R-STATUS',
+            reversal_conversation_id='CONV-STATUS',
+            refund_amount=Decimal('100.00'),
+        )
+
+        response = client.post(
+            '/api/payment/webhooks/mpesa/status/',
+            {'Result': {
+                'ResultCode': 0,
+                'ConversationID': 'CONV-NEW',
+                'OriginatorConversationID': 'CONV-STATUS',
+                'TransactionID': 'R-STATUS',
+                'ResultParameters': {'ResultParameter': [
+                    {'Key': 'TransactionStatus', 'Value': 'Reversed'},
+                ]},
+            }},
+            content_type='application/json',
+        )
+
+        assert response.status_code == 200
+        transaction.refresh_from_db()
+        # A status answer is not a reversal result: the claim stays for an
+        # operator (or a later definitive callback) to settle.
+        assert transaction.status == 'refund_pending'
+        audit = PaymentAuditLog.objects.get(
+            transaction=transaction, action='refund_status_result'
+        )
+        assert audit.details['reversal_status'] == 'reversed'
+
+    def test_manual_resolve_reopens_the_claim_for_a_retry(
+        self, client, jwt_client_factory
+    ):
+        from django.core.management import call_command
+
+        admin = CustomUserFactory(is_staff=True)
+        order = OrderFactory(user=admin, payment_status=True)
+        RefundFactory(order=order, status='approved')
+        transaction = TransactionFactory(
+            user=admin,
+            order=order,
+            status='refund_pending',
+            mpesa_receipt='R-MANUAL',
+            refund_amount=Decimal('100.00'),
+        )
+
+        call_command(
+            'reconcile_refunds',
+            transaction=transaction.transaction_id,
+            resolve='rejected',
+            reason='Daraja shows no reversal',
+        )
+
+        transaction.refresh_from_db()
+        assert transaction.status == 'completed'
+        audit = PaymentAuditLog.objects.get(
+            transaction=transaction, action='refund_reopened'
+        )
+        assert audit.details['source'] == 'manual'
+        assert audit.details['reason'] == 'Daraja shows no reversal'
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.process_refund.return_value = {
+                'success': True,
+                'conversation_id': 'CONV-RETRY',
+            }
+            response = jwt_client_factory(admin).post(
+                f'/api/payment/transactions/{transaction.transaction_id}/refund/',
+                {'reason': 'Retry'},
+                content_type='application/json',
+            )
+        assert response.status_code == 202

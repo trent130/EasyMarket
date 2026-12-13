@@ -13,6 +13,7 @@ from .config import (
     MPESA_QUERY_URL,
     MPESA_REVERSAL_URL,
     MPESA_STK_PUSH_URL,
+    MPESA_TRANSACTION_STATUS_URL,
 )
 
 logger = logging.getLogger(__name__)
@@ -41,6 +42,32 @@ def map_result_code(result_code):
     if code in KNOWN_FAILURE_RESULT_CODES:
         return 'failed'
     return 'unknown'
+
+
+def reversal_status_from_result(result):
+    """Extract a definitive reversal status from a Daraja answer, if any.
+
+    ``TransactionStatus`` describes the original payment, so only explicit
+    reversal/failure values are mapped; "completed" says nothing about the
+    reversal and stays unknown.
+    """
+    if not isinstance(result, dict):
+        return None
+    params = result.get('ResultParameters')
+    items = params.get('ResultParameter') if isinstance(params, dict) else None
+    if not isinstance(items, list):
+        return None
+    values = {
+        item.get('Key'): item.get('Value')
+        for item in items
+        if isinstance(item, dict)
+    }
+    raw_status = str(values.get('TransactionStatus') or '').strip().lower()
+    if raw_status in {'reversed', 'reversal completed'}:
+        return 'reversed'
+    if raw_status in {'failed', 'rejected', 'cancelled', 'canceled'}:
+        return 'rejected'
+    return None
 
 
 class MpesaClient:
@@ -210,6 +237,58 @@ class MpesaClient:
             }
         except requests.exceptions.RequestException as e:
             logger.error(f"Refund processing error: {str(e)}")
+            raise
+
+    def query_transaction_status(self, transaction_id, conversation_id=''):
+        """Ask Daraja for the status of a transaction.
+
+        The definitive answer is delivered asynchronously, so the
+        synchronous response usually only acknowledges the query. A status
+        is returned when Daraja includes one in ResultParameters.
+        """
+        try:
+            password, timestamp = self._generate_password()
+            headers = {
+                'Authorization': f'Bearer {self.access_token}',
+                'Content-Type': 'application/json'
+            }
+            payload = {
+                "BusinessShortCode": self.business_shortcode,
+                "Password": password,
+                "Timestamp": timestamp,
+                "TransactionID": transaction_id,
+                "PartyA": self.business_shortcode,
+                "IdentifierType": "4",
+                # The status answer is not a reversal result: route it to the
+                # handler that only audits it, never to the reversal callback.
+                "ResultURL": f"{settings.PAYMENT_HOST}/api/payment/webhooks/mpesa/status/",
+                "QueueTimeOutURL": f"{settings.PAYMENT_HOST}/api/payment/webhooks/mpesa/status/",
+                "Remarks": "Refund reconciliation",
+                "Occasion": "",
+                "CommandID": "TransactionStatusRequest",
+            }
+            if conversation_id:
+                payload["OriginatorConversationID"] = conversation_id
+            response = requests.post(
+                MPESA_TRANSACTION_STATUS_URL,
+                json=payload,
+                headers=headers,
+                timeout=REQUEST_TIMEOUT_SECONDS,
+            )
+            response.raise_for_status()
+            result = response.json()
+            return {
+                'success': str(result.get('ResponseCode')) == '0',
+                'message': result.get('ResponseDescription'),
+                'conversation_id': result.get('ConversationID'),
+                'originator_conversation_id': result.get(
+                    'OriginatorConversationID'
+                ),
+                'status': reversal_status_from_result(result),
+                'raw': result,
+            }
+        except requests.exceptions.RequestException as e:
+            logger.error(f"Transaction status query error: {str(e)}")
             raise
 
     def validate_phone_number(self, phone_number):

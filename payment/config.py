@@ -19,6 +19,7 @@ MPESA_AUTH_URL = f'{MPESA_BASE_URL}/oauth/v1/generate?grant_type=client_credenti
 MPESA_STK_PUSH_URL = f'{MPESA_BASE_URL}/mpesa/stkpush/v1/processrequest'
 MPESA_QUERY_URL = f'{MPESA_BASE_URL}/mpesa/stkpushquery/v1/query'
 MPESA_REVERSAL_URL = f'{MPESA_BASE_URL}/mpesa/reversal/v1/request'
+MPESA_TRANSACTION_STATUS_URL = f'{MPESA_BASE_URL}/mpesa/transactionstatus/v1/query'
 
 # Callback URLs
 MPESA_CALLBACK_BASE_URL = getattr(settings, 'PAYMENT_HOST', 'http://localhost:8000')
