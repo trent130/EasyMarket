@@ -17,7 +17,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from orders.models import Order
-from payment.models import Transaction
+from payment.models import PaymentAuditLog, Transaction
 from payment.views import (
     _fail_pending_transaction,
     _mark_payment_completed,
@@ -57,9 +57,11 @@ class Command(BaseCommand):
         cutoff = timezone.now() - timedelta(seconds=ttl)
 
         expired = self._expire_attempts(cutoff)
+        reconciled = self._retry_unverified_successes()
         canceled = self._cancel_orders(cutoff)
         self.stdout.write(self.style.SUCCESS(
             f'Expired {expired} stale payment attempt(s); '
+            f'reconciled {reconciled} unconfirmed success(es); '
             f'canceled {canceled} unpaid order(s).'
         ))
 
@@ -93,6 +95,54 @@ class Command(BaseCommand):
             if _fail_pending_transaction(attempt):
                 expired += 1
         return expired
+
+    def _retry_unverified_successes(self):
+        """Re-query failed attempts that kept an unconfirmed success callback.
+
+        A success callback received while Daraja was unreachable is stored as
+        evidence (receipt + audit row) instead of being dropped. Retry the
+        provider query on every run and only act on a definitive answer;
+        unknown answers are retried again next time.
+        """
+        reconciled = 0
+        candidates = Transaction.objects.filter(
+            status='failed', audit_logs__action='unverified_success'
+        ).distinct()
+        for attempt in candidates.iterator():
+            latest_action = (
+                attempt.audit_logs.order_by('-created_at')
+                .values_list('action', flat=True)
+                .first()
+            )
+            if latest_action != 'unverified_success':
+                continue
+            provider_status = _query_provider_status(attempt)
+            if provider_status == 'completed':
+                order = _order_for_transaction(attempt)
+                if order is not None:
+                    done = _mark_payment_completed(
+                        attempt,
+                        order,
+                        attempt.user,
+                        mpesa_receipt=attempt.mpesa_receipt or None,
+                        reconcile=True,
+                    )
+                else:
+                    done = _record_refund_required(
+                        attempt, None, attempt.mpesa_receipt, 'order_missing'
+                    )
+                if done:
+                    reconciled += 1
+            elif provider_status == 'failed':
+                # Definitive answer: the money was not taken. Keep the audit
+                # trail so this attempt is not queried forever.
+                PaymentAuditLog.objects.create(
+                    transaction=attempt,
+                    order=attempt.order,
+                    action='unverified_success_closed',
+                    details={'provider_status': provider_status},
+                )
+        return reconciled
 
     def _cancel_orders(self, cutoff):
         canceled = 0
