@@ -989,6 +989,80 @@ class TestSessionRevocation:
         assert BlacklistedToken.objects.filter(token__jti=other['jti']).exists()
 
 
+    def test_list_sessions_flags_the_current_one_and_hides_inactive(self, client):
+        student = make_student()
+        current = RefreshToken.for_user(student.user)
+        other = RefreshToken.for_user(student.user)
+        inactive = RefreshToken.for_user(student.user)
+        UserSession.objects.create(
+            user=student.user, jti=current['jti'], ip_address='10.0.0.1'
+        )
+        UserSession.objects.create(user=student.user, jti=other['jti'])
+        UserSession.objects.create(
+            user=student.user, jti=inactive['jti'], is_active=False
+        )
+
+        resp = client.get(
+            '/api/users/auth/sessions/',
+            HTTP_X_REFRESH_TOKEN=str(current),
+            **auth_headers(student.user),
+        )
+
+        assert resp.status_code == 200
+        rows = resp.json()
+        assert len(rows) == 2
+        current_rows = [row for row in rows if row['is_current']]
+        assert len(current_rows) == 1
+        assert current_rows[0]['ip_address'] == '10.0.0.1'
+
+    def test_terminate_a_specific_session_blacklists_it(self, client):
+        student = make_student()
+        other = RefreshToken.for_user(student.user)
+        session = UserSession.objects.create(user=student.user, jti=other['jti'])
+
+        resp = client.delete(
+            f'/api/users/auth/sessions/{session.id}/',
+            **auth_headers(student.user),
+        )
+
+        assert resp.status_code == 200
+        session.refresh_from_db()
+        assert session.is_active is False
+        assert BlacklistedToken.objects.filter(token__jti=other['jti']).exists()
+
+    def test_cannot_terminate_the_current_session(self, client):
+        student = make_student()
+        current = RefreshToken.for_user(student.user)
+        session = UserSession.objects.create(user=student.user, jti=current['jti'])
+
+        resp = client.delete(
+            f'/api/users/auth/sessions/{session.id}/',
+            HTTP_X_REFRESH_TOKEN=str(current),
+            **auth_headers(student.user),
+        )
+
+        assert resp.status_code == 400
+        session.refresh_from_db()
+        assert session.is_active is True
+
+    def test_cannot_terminate_another_users_session(self, client):
+        student = make_student()
+        other_student = make_student(email='other@example.com', username='other')
+        session = UserSession.objects.create(
+            user=other_student.user,
+            jti=RefreshToken.for_user(other_student.user)['jti'],
+        )
+
+        resp = client.delete(
+            f'/api/users/auth/sessions/{session.id}/',
+            **auth_headers(student.user),
+        )
+
+        assert resp.status_code == 404
+        session.refresh_from_db()
+        assert session.is_active is True
+
+
 # --- 8. Enumeration timing -------------------------------------------------
 
 class TestEnumerationTiming:
