@@ -1,3 +1,13 @@
+"""Resolve stale payment attempts and cancel abandoned unpaid orders.
+
+Meant to run periodically, e.g. hourly from cron:
+
+    0 * * * * cd /app && python manage.py expire_stale_payments
+
+or from a scheduler/systemd timer. It only touches orders older than
+PAYMENT_ATTEMPT_TTL_SECONDS (default 24h).
+"""
+
 from datetime import timedelta
 
 from django.conf import settings
@@ -88,7 +98,7 @@ class Command(BaseCommand):
         canceled = 0
         candidates = Order.objects.filter(
             status='pending', payment_status=False
-        )
+        ).exclude(payment_method='CASH')
         for order in candidates.iterator():
             newest_attempt = (
                 order.transactions.order_by('-timestamp')
