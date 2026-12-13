@@ -405,6 +405,18 @@ DEFAULT_FROM_EMAIL = os.getenv(
     'DEFAULT_FROM_EMAIL', EMAIL_HOST_USER or 'no-reply@easymarket.local'
 )
 
+# Public site settings exposed by GET /api/settings/ and used for contact
+# notifications. They are plain settings (not the adminapp.SystemSettings row)
+# so a missing database row can never break the public endpoint.
+SITE_NAME = os.getenv('SITE_NAME', 'EasyMarket')
+SITE_DESCRIPTION = os.getenv(
+    'SITE_DESCRIPTION', 'Student marketplace for buying and selling'
+)
+CONTACT_EMAIL = os.getenv('CONTACT_EMAIL') or DEFAULT_FROM_EMAIL
+CONTACT_PHONE = os.getenv('CONTACT_PHONE', '')
+SOCIAL_LINKS = {}
+MAINTENANCE_MODE = _env_flag('MAINTENANCE_MODE')
+
 AUTH_PASSWORD_VALIDATORS = [
     {
         'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator',
