@@ -113,7 +113,20 @@ def _mark_payment_completed(
 
         locked_transaction.status = 'completed'
         update_fields = ['status', 'updated_at']
-        if mpesa_receipt and not locked_transaction.mpesa_receipt:
+        if mpesa_receipt and locked_transaction.mpesa_receipt != mpesa_receipt:
+            if locked_transaction.mpesa_receipt:
+                # Every caller passes a receipt the provider has confirmed.
+                # Replace a wrong stored value: a reversal can only match the
+                # real receipt, so a stale one would block the refund.
+                PaymentAuditLog.objects.create(
+                    transaction=locked_transaction,
+                    order=locked_order,
+                    action='receipt_corrected',
+                    details={
+                        'previous_receipt': locked_transaction.mpesa_receipt,
+                        'mpesa_receipt': mpesa_receipt,
+                    },
+                )
             locked_transaction.mpesa_receipt = mpesa_receipt
             update_fields.append('mpesa_receipt')
         locked_transaction.save(update_fields=update_fields)
@@ -277,24 +290,41 @@ def _callback_receipt(callback_data):
 
 
 def _store_verified_receipt(transaction, callback_data):
-    """Store a receipt from a replayed success callback after verification.
+    """Store or correct a receipt from a replayed success callback.
 
     A receipt is never trusted from the body alone: the amount must match and
-    Daraja must confirm the payment succeeded.
+    Daraja must confirm the payment succeeded. The raw body is kept in the
+    audit trail, and an existing receipt is corrected when the verified
+    callback carries a different one: the reversal callback matches refunds on
+    the stored receipt, so a wrong value (planted by a forged callback or lost
+    to a race) would block them forever.
     """
     receipt = _callback_receipt(callback_data)
-    if not receipt or transaction.mpesa_receipt:
+    if not receipt:
         return False
     if not _amount_matches(transaction.amount, _callback_amount(callback_data)):
         return False
     if _query_provider_status(transaction) != 'completed':
         return False
-    updated = Transaction.objects.filter(
-        pk=transaction.pk, mpesa_receipt=''
-    ).update(mpesa_receipt=receipt)
-    if updated:
-        transaction.mpesa_receipt = receipt
-    return bool(updated)
+    with db_transaction.atomic():
+        locked = Transaction.objects.select_for_update().get(pk=transaction.pk)
+        previous = locked.mpesa_receipt
+        if previous == receipt:
+            return False
+        locked.mpesa_receipt = receipt
+        locked.save(update_fields=['mpesa_receipt', 'updated_at'])
+        PaymentAuditLog.objects.create(
+            transaction=locked,
+            order=locked.order,
+            action='receipt_corrected' if previous else 'receipt_stored',
+            details={
+                'previous_receipt': previous,
+                'mpesa_receipt': receipt,
+                'raw_body': callback_data,
+            },
+        )
+    transaction.mpesa_receipt = receipt
+    return True
 
 
 class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
