@@ -38,6 +38,9 @@ These instructions will get you a copy of the project up and running on your loc
    cp .env.example .env
    python -c "import secrets; print(secrets.token_urlsafe(50))"
    ```
+   The example ships `DEBUG=True`, which boots with SQLite and in-memory
+   fallbacks. A `DEBUG=False` boot requires the full production configuration
+   described in [Running with Docker](#running-with-docker).
 
 ## Usage
 
@@ -54,6 +57,26 @@ daphne -p 8000 students.asgi:application
 ```
 
 Open your browser and visit `http://localhost:8000/`.
+
+## Running with Docker
+
+The image runs as an unprivileged user and only serves the application; it
+does **not** migrate the database on start.
+
+```bash
+docker build -t easymarket .
+# One-off deploy step, run before (re)starting the app container:
+docker run --rm --env-file .env easymarket python manage.py migrate
+docker run --env-file .env -p 8000:8000 easymarket
+```
+
+With `DEBUG=False` the settings refuse to start unless the production
+configuration is complete: `SECRET_KEY`, `ALLOWED_HOSTS`, `FRONTEND_URL`,
+`CORS_ALLOWED_ORIGINS`, `DB_NAME` (PostgreSQL) and `REDIS_HOST` must be set.
+`ALLOW_SQLITE=1` / `ALLOW_IN_MEMORY_CHANNEL_LAYER=1` are explicit opt-ins for
+the local-dev fallbacks and should not be used in production. Set
+`TRUSTED_PROXY_COUNT` when running behind a reverse proxy so
+`X-Forwarded-Proto` is trusted.
 
 ## Contributing
 
