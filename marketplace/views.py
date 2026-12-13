@@ -18,7 +18,7 @@ def search(request):
     if request.method != 'GET':
         return HttpResponseNotAllowed['GET']
     query = request.GET.get('q', '')
-    results = Product.objects.filter(title__icontains=query)
+    results = Product.objects.visible().filter(title__icontains=query)
     return render(request, 'pages/marketplace/search_results.html', {'query': query, 'results': results})
 
 

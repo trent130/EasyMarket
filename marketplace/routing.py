@@ -1,11 +1,9 @@
 # routing.py
-from django.urls import path
 from channels.routing import ProtocolTypeRouter, URLRouter
-from channels.auth import AuthMiddlewareStack
-from . import consumers
-
+from channels.security.websocket import AllowedHostsOriginValidator
 from django.urls import re_path
-# from .consumers import SimpleConsumer
+from students.authentication import JWTAuthMiddleware
+from . import consumers
 
 # WebSocket URL patterns
 websocket_urlpatterns = [
@@ -15,9 +13,11 @@ websocket_urlpatterns = [
 ]
 
 application = ProtocolTypeRouter({
-    'websocket': AuthMiddlewareStack(
-        URLRouter(
-            websocket_urlpatterns
+    'websocket': AllowedHostsOriginValidator(
+        JWTAuthMiddleware(
+            URLRouter(
+                websocket_urlpatterns
+            )
         )
     ),
 })
