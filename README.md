@@ -30,7 +30,7 @@ These instructions will get you a copy of the project up and running on your loc
    ```
    uv venv --python 3.14 easymarket
    source easymarket/bin/activate
-   uv pip install -r requirements.txt -r test-requirements.txt
+   uv pip install -r requirements.txt -r test-requirements.txt -c constraints.txt
    ```
 3. Create local configuration from the example and replace the placeholder
    `SECRET_KEY` with a random value:
