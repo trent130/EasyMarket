@@ -28,6 +28,13 @@ _SETTINGS_ENV = {
     'ALLOW_SQLITE',
     'ALLOW_IN_MEMORY_CHANNEL_LAYER',
     'TRUSTED_PROXY_COUNT',
+    'PAYMENT_HOST',
+    'PAYMENT_ATTEMPT_TTL_SECONDS',
+    'MPESA_ENVIRONMENT',
+    'MPESA_CONSUMER_KEY',
+    'MPESA_CONSUMER_SECRET',
+    'MPESA_PASSKEY',
+    'TWO_FACTOR_ENCRYPTION_KEY',
 }
 
 _PRODUCTION_ENV = {
@@ -38,6 +45,11 @@ _PRODUCTION_ENV = {
     'CORS_ALLOWED_ORIGINS': 'https://frontend.example.com',
     'DB_NAME': 'easymarket',
     'REDIS_HOST': 'redis',
+    'PAYMENT_HOST': 'https://easymarket.example.com',
+    'MPESA_ENVIRONMENT': 'sandbox',
+    'MPESA_CONSUMER_KEY': 'test-consumer-key',
+    'MPESA_CONSUMER_SECRET': 'test-consumer-secret',
+    'MPESA_PASSKEY': 'test-passkey',
 }
 
 
@@ -88,11 +100,56 @@ def test_production_boots_with_full_env(tmp_path):
         ('CORS_ALLOWED_ORIGINS', 'CORS_ALLOWED_ORIGINS must be set'),
         ('DB_NAME', 'DB_NAME must be set'),
         ('REDIS_HOST', 'REDIS_HOST must be set'),
+        ('PAYMENT_HOST', 'PAYMENT_HOST must be set'),
+        ('MPESA_CONSUMER_KEY', 'M-Pesa is not configured'),
+        ('MPESA_CONSUMER_SECRET', 'M-Pesa is not configured'),
+        ('MPESA_PASSKEY', 'M-Pesa is not configured'),
+        ('MPESA_ENVIRONMENT', "MPESA_ENVIRONMENT must be explicitly 'sandbox' or 'production'"),
     ],
 )
 def test_production_requires_env(tmp_path, missing, message):
     overrides = dict(_PRODUCTION_ENV)
     del overrides[missing]
+    _assert_fails(tmp_path, overrides, message)
+
+
+def test_production_requires_https_payment_host(tmp_path):
+    overrides = {**_PRODUCTION_ENV, 'PAYMENT_HOST': 'http://easymarket.example.com'}
+    _assert_fails(tmp_path, overrides, 'PAYMENT_HOST must use HTTPS')
+
+
+@pytest.mark.parametrize('environment', ['', 'staging', 'prod'])
+def test_mpesa_environment_must_be_explicit(tmp_path, environment):
+    overrides = {**_PRODUCTION_ENV, 'MPESA_ENVIRONMENT': environment}
+    _assert_fails(
+        tmp_path,
+        overrides,
+        "MPESA_ENVIRONMENT must be explicitly 'sandbox' or 'production'",
+    )
+
+
+def test_empty_mpesa_environment_fails_even_in_debug(tmp_path):
+    # Empty used to mean production endpoints; it is now rejected.
+    _assert_fails(
+        tmp_path,
+        {'SECRET_KEY': 'test', 'DEBUG': 'True', 'MPESA_ENVIRONMENT': ''},
+        "MPESA_ENVIRONMENT must be explicitly 'sandbox' or 'production'",
+    )
+
+
+@pytest.mark.parametrize(
+    'name, value, message',
+    [
+        ('PAYMENT_ATTEMPT_TTL_SECONDS', '0', 'PAYMENT_ATTEMPT_TTL_SECONDS must be >= 1'),
+        ('PAYMENT_ATTEMPT_TTL_SECONDS', 'soon', 'PAYMENT_ATTEMPT_TTL_SECONDS must be an integer'),
+        ('REDIS_PORT', '70000', 'REDIS_PORT must be <= 65535'),
+        ('REDIS_PORT', '0', 'REDIS_PORT must be >= 1'),
+        ('REDIS_DB', '-1', 'REDIS_DB must be >= 0'),
+        ('TRUSTED_PROXY_COUNT', '-1', 'TRUSTED_PROXY_COUNT must be >= 0'),
+    ],
+)
+def test_numeric_env_values_are_validated(tmp_path, name, value, message):
+    overrides = {**_PRODUCTION_ENV, name: value}
     _assert_fails(tmp_path, overrides, message)
 
 
