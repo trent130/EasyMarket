@@ -21,6 +21,7 @@ urlpatterns = [
 
     # User management API endpoints
     path('users/', views.admin_users_list, name='admin_users_api'),
+    path('users/<uuid:pk>/', views.admin_user_detail, name='admin_user_detail_api'),
     path('users/<str:user_id>/status/', views.update_user_status, name='admin_user_status'),
     path('users/<str:user_id>/suspend/', views.suspend_user, name='admin_suspend_user'),
     path('users/<str:user_id>/activate/', views.activate_user, name='admin_activate_user'),
