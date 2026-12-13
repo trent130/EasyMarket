@@ -245,9 +245,9 @@ class TestProductAPI:
         resp = client.post("/api/products/products/", {"title": "Test"})
         assert resp.status_code == 401
 
-    def test_create_product_authenticated(self, client, auth_client):
+    def test_create_product_authenticated(self, client, jwt_client_factory):
         student = StudentFactory()
-        client = auth_client(student.user)
+        client = jwt_client_factory(student.user)
         category = CategoryFactory()
         resp = client.post(
             "/api/products/products/",
@@ -259,20 +259,20 @@ class TestProductAPI:
         )
         assert resp.status_code == 201
 
-    def test_my_products_authenticated(self, client, auth_client):
+    def test_my_products_authenticated(self, client, jwt_client_factory):
         student = StudentFactory()
         ProductFactory(student=student)
         ProductFactory(student=student)
-        client = auth_client(student.user)
+        client = jwt_client_factory(student.user)
         resp = client.get(
             "/api/products/products/my-products/",
         )
         assert resp.status_code == 200
         assert resp.json()["count"] >= 2
 
-    def test_create_product_invalid_price(self, client, auth_client):
+    def test_create_product_invalid_price(self, client, jwt_client_factory):
         student = StudentFactory()
-        client = auth_client(student.user)
+        client = jwt_client_factory(student.user)
         category = CategoryFactory()
         resp = client.post(
             "/api/products/products/",
@@ -284,10 +284,10 @@ class TestProductAPI:
         )
         assert resp.status_code == 400
 
-    def test_update_product(self, client, auth_client):
+    def test_update_product(self, client, jwt_client_factory):
         student = StudentFactory()
         product = ProductFactory(student=student, title="Original")
-        client = auth_client(student.user)
+        client = jwt_client_factory(student.user)
         resp = client.patch(
             f"/api/products/products/{product.slug}/",
             {"title": "Updated Title", "price": "29.99"},
@@ -295,11 +295,11 @@ class TestProductAPI:
         )
         assert resp.status_code == 200
 
-    def test_update_product_rejects_a_different_owner(self, client, auth_client):
+    def test_update_product_rejects_a_different_owner(self, client, jwt_client_factory):
         owner = StudentFactory()
         other_student = StudentFactory()
         product = ProductFactory(student=owner, title="Original")
-        client = auth_client(other_student.user)
+        client = jwt_client_factory(other_student.user)
 
         resp = client.patch(
             f"/api/products/products/{product.slug}/",
@@ -311,7 +311,7 @@ class TestProductAPI:
         product.refresh_from_db()
         assert product.title == "Original"
 
-    def test_delete_product_image_requires_ownership(self, client, auth_client):
+    def test_delete_product_image_requires_ownership(self, client, jwt_client_factory):
         from django.core.files.storage import default_storage
         from django.core.files.uploadedfile import SimpleUploadedFile
 
@@ -326,7 +326,7 @@ class TestProductAPI:
         product.save()
         image_path = product.image.name
 
-        client = auth_client(other_student.user)
+        client = jwt_client_factory(other_student.user)
         response = client.delete(
             "/api/products/products/my-products/delete-image/",
             {"image_url": f"/media/{image_path}"},
@@ -337,10 +337,10 @@ class TestProductAPI:
         assert default_storage.exists(image_path)
         product.image.delete(save=False)
 
-    def test_delete_product(self, client, auth_client):
+    def test_delete_product(self, client, jwt_client_factory):
         student = StudentFactory()
         product = ProductFactory(student=student)
-        client = auth_client(student.user)
+        client = jwt_client_factory(student.user)
         resp = client.delete(
             f"/api/products/products/{product.slug}/",
         )
@@ -364,10 +364,10 @@ class TestProductAPI:
         resp = client.post("/api/products/products/1/update_stock/", {})
         assert resp.status_code == 401
 
-    def test_validate_product(self, client, auth_client):
+    def test_validate_product(self, client, jwt_client_factory):
         student = StudentFactory()
         cat = CategoryFactory()
-        client = auth_client(student.user)
+        client = jwt_client_factory(student.user)
         resp = client.post(
             "/api/products/products/validate_product/",
             {"title": "Valid", "description": "Desc", "price": "10.00", "category": cat.id, "condition": "new", "stock": 5},
@@ -375,10 +375,10 @@ class TestProductAPI:
         )
         assert resp.status_code == 200
 
-    def test_update_stock_authenticated(self, client, auth_client):
+    def test_update_stock_authenticated(self, client, jwt_client_factory):
         student = StudentFactory()
         product = ProductFactory(student=student, stock=10)
-        client = auth_client(student.user)
+        client = jwt_client_factory(student.user)
         resp = client.post(
             f"/api/products/products/{product.slug}/update_stock/",
             {"stock": 5},
@@ -386,11 +386,11 @@ class TestProductAPI:
         )
         assert resp.status_code == 200
 
-    def test_bulk_action_authenticated(self, client, auth_client):
+    def test_bulk_action_authenticated(self, client, jwt_client_factory):
         student = StudentFactory()
         p1 = ProductFactory(student=student)
         p2 = ProductFactory(student=student)
-        client = auth_client(student.user)
+        client = jwt_client_factory(student.user)
         resp = client.post(
             "/api/products/products/bulk-action/",
             {"product_ids": [p1.id, p2.id], "action": "deactivate"},
@@ -398,10 +398,10 @@ class TestProductAPI:
         )
         assert resp.status_code == 204
 
-    def test_save_draft(self, client, auth_client):
+    def test_save_draft(self, client, jwt_client_factory):
         student = StudentFactory()
         cat = CategoryFactory()
-        client = auth_client(student.user)
+        client = jwt_client_factory(student.user)
         resp = client.post(
             "/api/products/products/my-products/draft/",
             {"title": "Draft Product", "description": "Draft desc", "category": cat.id, "price": "15.00", "condition": "new"},
@@ -409,28 +409,28 @@ class TestProductAPI:
         )
         assert resp.status_code == 201
 
-    def test_manage_draft_get(self, client, auth_client):
+    def test_manage_draft_get(self, client, jwt_client_factory):
         student = StudentFactory()
         product = ProductFactory(student=student, is_active=False, is_draft=True)
-        client = auth_client(student.user)
+        client = jwt_client_factory(student.user)
         resp = client.get(
             f"/api/products/products/my-products/draft/{product.id}/",
         )
         assert resp.status_code == 200
 
-    def test_publish_draft(self, client, auth_client):
+    def test_publish_draft(self, client, jwt_client_factory):
         student = StudentFactory()
         product = ProductFactory(student=student, is_active=False, is_draft=True)
-        client = auth_client(student.user)
+        client = jwt_client_factory(student.user)
         resp = client.post(
             f"/api/products/products/my-products/draft/{product.id}/publish/",
         )
         assert resp.status_code == 200
 
-    def test_manage_draft_patch(self, client, auth_client):
+    def test_manage_draft_patch(self, client, jwt_client_factory):
         student = StudentFactory()
         product = ProductFactory(student=student, is_active=False, is_draft=True)
-        client = auth_client(student.user)
+        client = jwt_client_factory(student.user)
         resp = client.patch(
             f"/api/products/products/my-products/draft/{product.id}/",
             {"title": "Updated Draft", "price": "25.00"},
@@ -438,10 +438,10 @@ class TestProductAPI:
         )
         assert resp.status_code == 200
 
-    def test_manage_draft_delete(self, client, auth_client):
+    def test_manage_draft_delete(self, client, jwt_client_factory):
         student = StudentFactory()
         product = ProductFactory(student=student, is_active=False, is_draft=True)
-        client = auth_client(student.user)
+        client = jwt_client_factory(student.user)
         resp = client.delete(
             f"/api/products/products/my-products/draft/{product.id}/",
         )
@@ -471,10 +471,10 @@ class TestProductAPI:
         resp = client.get("/api/products/products/featured/")
         assert resp.status_code == 200
 
-    def test_my_products_list_authenticated(self, client, auth_client):
+    def test_my_products_list_authenticated(self, client, jwt_client_factory):
         student = StudentFactory()
         ProductFactory(student=student)
-        client = auth_client(student.user)
+        client = jwt_client_factory(student.user)
         resp = client.get(
             "/api/products/products/my-products/",
         )
@@ -525,9 +525,9 @@ class TestProductAPI:
         result = next(item for item in response.json()["categories"] if item["id"] == category.id)
         assert result["product_count"] == 1
 
-    def test_upload_image_no_image(self, client, auth_client):
+    def test_upload_image_no_image(self, client, jwt_client_factory):
         student = StudentFactory()
-        client = auth_client(student.user)
+        client = jwt_client_factory(student.user)
         resp = client.post(
             "/api/products/products/my-products/upload-image/",
             {},
@@ -541,9 +541,9 @@ class TestProductAPI:
         )
         assert resp.status_code == 401
 
-    def test_delete_image_missing_url(self, client, auth_client):
+    def test_delete_image_missing_url(self, client, jwt_client_factory):
         student = StudentFactory()
-        client = auth_client(student.user)
+        client = jwt_client_factory(student.user)
         resp = client.delete(
             "/api/products/products/my-products/delete-image/",
             {},
@@ -555,11 +555,11 @@ class TestProductAPI:
         resp = client.get("/api/products/products/nonexistent-slug/")
         assert resp.status_code == 404
 
-    def test_product_update_wrong_user(self, client, auth_client):
+    def test_product_update_wrong_user(self, client, jwt_client_factory):
         student = StudentFactory()
         other = StudentFactory()
         product = ProductFactory(student=student)
-        client = auth_client(other.user)
+        client = jwt_client_factory(other.user)
         resp = client.patch(
             f"/api/products/products/{product.slug}/",
             {"title": "Hacked"},
