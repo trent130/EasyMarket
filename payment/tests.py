@@ -21,6 +21,17 @@ from tests.factories import (
 pytestmark = pytest.mark.django_db
 
 
+@pytest.fixture(autouse=True)
+def _clear_mpesa_token_cache():
+    """Keep the OAuth token cache from leaking between tests."""
+    from django.core.cache import cache
+
+    from payment.config import CACHE_SETTINGS
+
+    cache.delete(CACHE_SETTINGS['access_token_key'])
+    yield
+
+
 def test_validate_phone_number_invalid_country():
     valid, _ = payment_utils.validate_phone_number("+15551234567")
     assert valid is False
@@ -159,6 +170,31 @@ class TestMpesaClient:
         assert get.call_args.args[0] == client.access_token_url
         assert get.call_args.kwargs['auth'].username == 'key'
         assert get.call_args.kwargs['timeout'] == 30
+
+    def test_access_token_is_reused_from_the_cache(self):
+        client = self._client()
+
+        with patch('payment.mpesa.requests.get') as get:
+            get.return_value.raise_for_status.return_value = None
+            get.return_value.json.return_value = {'access_token': 'cached-token'}
+            assert client._get_access_token() == 'cached-token'
+            assert client._get_access_token() == 'cached-token'
+
+        assert get.call_count == 1
+
+    def test_access_token_falls_back_when_the_cache_is_unavailable(self):
+        client = self._client()
+
+        with (
+            patch('payment.mpesa.cache.get', side_effect=Exception('redis down')),
+            patch('payment.mpesa.cache.set', side_effect=Exception('redis down')),
+            patch('payment.mpesa.requests.get') as get,
+        ):
+            get.return_value.raise_for_status.return_value = None
+            get.return_value.json.return_value = {'access_token': 'fresh-token'}
+            assert client._get_access_token() == 'fresh-token'
+
+        assert get.call_count == 1
 
     def test_access_token_request_error_propagates(self):
         import requests
