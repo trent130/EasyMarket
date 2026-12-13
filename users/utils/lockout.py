@@ -71,18 +71,21 @@ def account_lockout_key(request, identifier):
     still share one bucket per spelling.
 
     A string can collide with one account's username and another's email.
-    The tie-break is deterministic: an email match (``USERNAME_FIELD``) wins
-    over a username match. Both fields are unique, so each lookup returns at
-    most one row.
+    The tie-break is deterministic and matches
+    ``EmailOrUsernameModelBackend.authenticate``: lowest primary key wins, so
+    the bucket always belongs to the account whose password is checked.
     """
     from django.contrib.auth import get_user_model
+    from django.db.models import Q
 
     normalized = (identifier or '').strip().lower()
     if normalized:
-        users = get_user_model().objects
         user_id = (
-            users.filter(email__iexact=normalized).values_list('pk', flat=True).first()
-            or users.filter(username__iexact=normalized).values_list('pk', flat=True).first()
+            get_user_model().objects
+            .filter(Q(username__iexact=normalized) | Q(email__iexact=normalized))
+            .order_by('pk')
+            .values_list('pk', flat=True)
+            .first()
         )
         if user_id is not None:
             return user_lockout_key(request, user_id)
