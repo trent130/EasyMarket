@@ -104,7 +104,7 @@ class AdminOrderSerializer(serializers.ModelSerializer):
         ]
     
     def get_items_count(self, obj):
-        return obj.orderitem_set.count()
+        return obj.items.count()
 
 
 class SystemSettingsSerializer(serializers.ModelSerializer):
