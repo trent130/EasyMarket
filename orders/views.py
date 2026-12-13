@@ -1,13 +1,17 @@
+from datetime import timedelta
+
+from django.conf import settings
 from django.db import transaction as db_transaction
-from django.db.models import Count
+from django.db.models import Count, Q
 from django.http import HttpResponse
+from django.utils import timezone
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from users.permissions import TwoFactorVerified
-from .models import Order
+from .models import Order, Refund
 from .serializers import (
     OrderCreateSerializer,
     OrderDetailSerializer,
@@ -16,6 +20,76 @@ from .serializers import (
     OrderCancellationSerializer,
     OrderTrackingSerializer,
 )
+
+
+def _payment_attempt_ttl_seconds():
+    return getattr(settings, 'PAYMENT_ATTEMPT_TTL_SECONDS', 24 * 60 * 60)
+
+
+def _active_payment_attempts(order):
+    """Attempts that must still block closing or deleting the order.
+
+    A pending attempt only blocks while it is fresh. After the TTL it is
+    considered stale (the expiry command resolves it with the provider), so
+    an unreachable provider can no longer keep the order open forever. An
+    in-flight refund always blocks.
+    """
+    cutoff = timezone.now() - timedelta(seconds=_payment_attempt_ttl_seconds())
+    return order.transactions.filter(
+        Q(status='refund_pending')
+        | Q(status='pending', timestamp__gte=cutoff)
+    )
+
+
+def _has_refundable_charge(order):
+    """Whether deleting the order would lose track of money taken.
+
+    Paid orders and unreversed / still-refundable charges must be refunded
+    (or kept) before the order disappears.
+    """
+    return (
+        order.payment_status
+        or order.transactions.filter(
+            Q(status__in=['completed', 'refund_pending'])
+            | (Q(refund_required=True) & ~Q(status='refunded'))
+        ).exists()
+    )
+
+
+def _queue_refund_after_cancel(order):
+    """Leave a refund request behind when an already-paid order is closed.
+
+    The customer has paid but the order is canceled, so the money must go
+    back. Creating the pending Refund puts it in the admin queue instead of
+    leaving it to manual intervention.
+    """
+    if not order.payment_status:
+        return
+    if Refund.objects.filter(
+        order=order, status__in=['pending', 'approved']
+    ).exists():
+        return
+    Refund.objects.create(
+        order=order,
+        reason='Order canceled after payment; refund required.',
+    )
+
+
+def _expire_stale_attempts(order):
+    """Fail pending attempts past the TTL so the order can be closed.
+
+    A charge that still succeeds afterwards is recorded as refund_required
+    by the payment callback, so releasing the stock here cannot strand money.
+    """
+    cutoff = timezone.now() - timedelta(seconds=_payment_attempt_ttl_seconds())
+    expired = 0
+    for attempt in order.transactions.select_for_update().filter(
+        status='pending', timestamp__lt=cutoff
+    ):
+        attempt.status = 'failed'
+        attempt.save(update_fields=['status', 'updated_at'])
+        expired += 1
+    return expired
 
 
 class OrderViewSet(viewsets.ModelViewSet):
@@ -60,13 +134,19 @@ class OrderViewSet(viewsets.ModelViewSet):
             )
         with db_transaction.atomic():
             order = Order.objects.select_for_update().get(pk=order.pk)
-            if order.transactions.filter(
-                status__in=['pending', 'refund_pending']
-            ).exists():
+            _expire_stale_attempts(order)
+            if _active_payment_attempts(order).exists():
                 # Deleting would orphan an in-flight payment (the FK is
                 # SET_NULL) and its callback could no longer be reconciled.
                 return Response(
                     {'error': 'Cannot delete an order with a payment in progress.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if _has_refundable_charge(order):
+                # Deleting cascades the Refund rows and drops the payment
+                # evidence: the customer's money must be returned first.
+                return Response(
+                    {'error': 'Cannot delete an order with a completed payment; refund it first.'},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
             if order.status != 'canceled':
@@ -83,17 +163,17 @@ class OrderViewSet(viewsets.ModelViewSet):
             if (
                 locked.status != 'canceled'
                 and serializer.validated_data.get('status') == 'canceled'
-                and locked.transactions.filter(
-                    status__in=['pending', 'refund_pending']
-                ).exists()
             ):
-                raise ValidationError(
-                    {'error': 'Cannot cancel an order with a payment in progress.'}
-                )
+                _expire_stale_attempts(locked)
+                if _active_payment_attempts(locked).exists():
+                    raise ValidationError(
+                        {'error': 'Cannot cancel an order with a payment in progress.'}
+                    )
             serializer.instance = locked
             order = serializer.save()
             if previous_status != 'canceled' and order.status == 'canceled':
                 order.release_reserved_stock()
+                _queue_refund_after_cancel(order)
 
     @action(detail=True, methods=['post'])
     def cancel(self, request, pk=None):
@@ -105,9 +185,8 @@ class OrderViewSet(viewsets.ModelViewSet):
         serializer.is_valid(raise_exception=True)
         with db_transaction.atomic():
             order = Order.objects.select_for_update().get(pk=order.pk)
-            if order.transactions.filter(
-                status__in=['pending', 'refund_pending']
-            ).exists():
+            _expire_stale_attempts(order)
+            if _active_payment_attempts(order).exists():
                 # A late STK approval would otherwise charge the customer for
                 # a canceled order with released stock.
                 return Response(
@@ -118,6 +197,7 @@ class OrderViewSet(viewsets.ModelViewSet):
             order.cancellation_reason = serializer.validated_data['reason']
             order.save(update_fields=['status', 'cancellation_reason'])
             order.release_reserved_stock()
+            _queue_refund_after_cancel(order)
         order.send_cancellation_notification()
         return Response(OrderDetailSerializer(order, context={'request': request}).data)
 

@@ -319,6 +319,38 @@ class TestOrderAPI:
         )
         assert resp.status_code == 200
 
+    def test_cannot_delete_a_paid_order(self, client):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, status="pending", payment_status=True)
+        TransactionFactory(
+            user=user, order=order, status="completed", mpesa_receipt="R-PAID"
+        )
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(user)
+
+        resp = client.delete(
+            f"/api/orders/orders/{order.id}/",
+            HTTP_AUTHORIZATION=f"Bearer {token}"
+        )
+
+        assert resp.status_code == 400
+        assert Order.objects.filter(id=order.id).exists()
+        assert order.transactions.filter(mpesa_receipt="R-PAID").exists()
+
+    def test_cancel_paid_order_queues_a_refund(self, client):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, status="pending", payment_status=True)
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(user)
+        resp = client.post(
+            f"/api/orders/orders/{order.id}/cancel/",
+            {"reason": "Changed my mind"},
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {token}"
+        )
+        assert resp.status_code == 200
+        assert Refund.objects.filter(order=order, status='pending').exists()
+
     def test_cancel_shipped_order(self, client):
         user = CustomUserFactory()
         order = OrderFactory(user=user, status="shipped")
@@ -392,3 +424,150 @@ class TestOrderAPI:
             HTTP_AUTHORIZATION=f"Bearer {token}"
         )
         assert resp.status_code == 200
+
+    def test_staff_update_cannot_change_payment_status(self, client, auth_client):
+        staff = CustomUserFactory(is_staff=True)
+        order = OrderFactory(user=staff, payment_status=False)
+
+        response = auth_client(staff).patch(
+            f"/api/orders/orders/{order.id}/",
+            {
+                "payment_status": True,
+                "payment_date": "2024-01-01T00:00:00Z",
+            },
+            content_type="application/json",
+        )
+
+        assert response.status_code == 200
+        order.refresh_from_db()
+        assert order.payment_status is False
+        assert order.payment_date is None
+
+class TestOrderAdminGuards:
+    """The Django admin must enforce the same payment guards as the API."""
+
+    @staticmethod
+    def _form_class(user, order):
+        from django.contrib.admin.sites import AdminSite
+        from django.test import RequestFactory
+
+        from orders.admin import OrderAdmin
+
+        request = RequestFactory().get('/admin/orders/order/')
+        request.user = user
+        return OrderAdmin(Order, AdminSite()).get_form(
+            request, obj=order, change=True
+        )
+
+    @staticmethod
+    def _form_data(order, shipping_address_id=''):
+        return {
+            'user': order.user_id,
+            'reference': order.reference,
+            'shipping_address': shipping_address_id,
+            'status': 'canceled',
+            'cancellation_reason': 'Staff decision',
+            'payment_method': order.payment_method,
+            'notes': '',
+        }
+
+    def test_admin_cannot_cancel_an_order_with_a_pending_payment(self):
+        staff = CustomUserFactory(is_staff=True, is_superuser=True)
+        order = OrderFactory(user=staff, status='pending')
+        TransactionFactory(user=staff, order=order, status='pending')
+
+        form = self._form_class(staff, order)(
+            instance=order, data=self._form_data(order)
+        )
+
+        assert not form.is_valid()
+        assert 'status' in form.errors
+
+    def test_admin_can_cancel_an_order_without_a_pending_payment(self):
+        staff = CustomUserFactory(is_staff=True, is_superuser=True)
+        order = OrderFactory(user=staff, status='pending')
+        shipping = ShippingAddressFactory(user=staff)
+
+        form = self._form_class(staff, order)(
+            instance=order, data=self._form_data(order, shipping.pk)
+        )
+
+        assert form.is_valid(), form.errors
+
+    def test_admin_money_fields_are_read_only(self):
+        from orders.admin import OrderAdmin
+
+        assert {
+            'total_amount', 'payment_status', 'payment_date', 'stock_reserved',
+        } <= set(OrderAdmin.readonly_fields)
+
+    def test_admin_cannot_delete_a_paid_order(self):
+        from django.contrib.admin.sites import AdminSite
+        from django.test import RequestFactory
+
+        from orders.admin import OrderAdmin
+
+        staff = CustomUserFactory(is_staff=True, is_superuser=True)
+        request = RequestFactory().get('/')
+        request.user = staff
+        order = OrderFactory(user=staff, payment_status=True)
+
+        model_admin = OrderAdmin(Order, AdminSite())
+        assert model_admin.has_delete_permission(request, order) is False
+
+
+class TestOrderAdminDelete:
+    """Admin deletes must follow the same payment rules as the API."""
+
+    def _create_order(self, auth_client, staff, product, quantity=2):
+        created = auth_client(staff).post(
+            '/api/orders/orders/',
+            {
+                'items': [{'product_id': product.id, 'quantity': quantity}],
+                'payment_method': 'MPESA',
+            },
+            content_type='application/json',
+        )
+        assert created.status_code == 201
+        return Order.objects.get(id=created.json()['id'])
+
+    def test_bulk_delete_keeps_an_order_with_a_live_attempt(
+        self, client, auth_client
+    ):
+        staff = CustomUserFactory(is_staff=True, is_superuser=True)
+        product = ProductFactory(stock=5)
+        order = self._create_order(auth_client, staff, product)
+        TransactionFactory(user=staff, order=order, status='pending')
+
+        client.force_login(staff)
+        response = client.post(
+            '/admin/orders/order/',
+            {
+                'action': 'delete_selected_orders',
+                '_selected_action': [order.id],
+            },
+        )
+
+        assert response.status_code in (200, 302)
+        assert Order.objects.filter(id=order.id).exists()
+        product.refresh_from_db()
+        assert product.reserved_stock == 2
+
+    def test_bulk_delete_releases_stock(self, client, auth_client):
+        staff = CustomUserFactory(is_staff=True, is_superuser=True)
+        product = ProductFactory(stock=5)
+        order = self._create_order(auth_client, staff, product)
+
+        client.force_login(staff)
+        response = client.post(
+            '/admin/orders/order/',
+            {
+                'action': 'delete_selected_orders',
+                '_selected_action': [order.id],
+            },
+        )
+
+        assert response.status_code in (200, 302)
+        assert not Order.objects.filter(id=order.id).exists()
+        product.refresh_from_db()
+        assert product.reserved_stock == 0
