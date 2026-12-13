@@ -1,7 +1,8 @@
 from django.contrib import admin
-from marketplace.models import  Cart, CartItem, Message, Reaction, Review, WishList
 from django.contrib.admin.exceptions import NotRegistered
 from django.utils.html import format_html
+
+from marketplace.models import Cart, CartItem, Message, Reaction, Review, WishList
 
 # Register your models here.
 

@@ -1,11 +1,13 @@
 from decimal import Decimal
+
+from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction as db_transaction
 from rest_framework import serializers
-from .models import Order, OrderItem, ShippingAddress, Refund
+
 from products.models import Product
-from django.conf import settings
-from django.contrib.auth import get_user_model
+
+from .models import Order, OrderItem, Refund, ShippingAddress
 
 User = get_user_model()
 

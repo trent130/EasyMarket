@@ -1,32 +1,33 @@
-from rest_framework import viewsets, status, filters
-from rest_framework.decorators import action
-from rest_framework.response import Response
-from rest_framework.permissions import IsAuthenticatedOrReadOnly, AllowAny, IsAuthenticated
-from django.db.models import Avg, F, Count, Sum, Q
-from django.db import models
-from django.db.models import Prefetch
-from marketplace.models import Review
+import logging
+
+from django.conf import settings
+from django.core.cache import cache
+from django.db.models import Avg, Count, F, Prefetch, Q
 from django.http import Http404
 from django.shortcuts import get_object_or_404
-from django.core.cache import cache
-from django.conf import settings
 from django.utils.text import slugify
-from .models import Product, Category
-from .serializers import (
-    ProductListSerializer,
-    ProductDetailSerializer,
-    ProductCreateSerializer,
-    ProductUpdateSerializer,
-    ProductSearchSerializer,
-    ProductBulkActionSerializer,
-    CategorySerializer,
-    ProductDraftSerializer,
-    ProductValidationSerializer,
-    ImageUploadSerializer
-)
-from .search import search_products
+from rest_framework import filters, status, viewsets
+from rest_framework.decorators import action
+from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.response import Response
+
+from marketplace.models import Review
 from users.models import Student
-import logging
+
+from .models import Category, Product
+from .search import search_products
+from .serializers import (
+    CategorySerializer,
+    ImageUploadSerializer,
+    ProductBulkActionSerializer,
+    ProductCreateSerializer,
+    ProductDetailSerializer,
+    ProductDraftSerializer,
+    ProductListSerializer,
+    ProductSearchSerializer,
+    ProductUpdateSerializer,
+    ProductValidationSerializer,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -644,13 +645,15 @@ class ProductViewSet(viewsets.ModelViewSet):
 
             # Create a temporary product to save the image
             try:
-                student = Student.objects.get(user=request.user)
+                # Resolve the profile first: a missing Student row is a 404.
+                Student.objects.get(user=request.user)
 
                 # Save the image to media directory
                 import os
-                from django.core.files.storage import default_storage
-                from django.core.files.base import ContentFile
                 import uuid
+
+                from django.core.files.base import ContentFile
+                from django.core.files.storage import default_storage
 
                 # Generate unique filename
                 file_extension = os.path.splitext(image.name)[1]
@@ -684,9 +687,10 @@ class ProductViewSet(viewsets.ModelViewSet):
             )
 
         try:
-            from django.core.files.storage import default_storage
             from posixpath import normpath
             from urllib.parse import urlparse
+
+            from django.core.files.storage import default_storage
 
             # Extract file path from URL
             parsed_url = urlparse(image_url)

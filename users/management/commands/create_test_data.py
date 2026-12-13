@@ -1,16 +1,18 @@
-from django.core.management.base import BaseCommand
-from django.contrib.auth import get_user_model
-from django.utils import timezone
-from decimal import Decimal
 import random
 from datetime import timedelta
+from decimal import Decimal
 
-# Import models
-from users.models import UserProfile, Student
-from products.models import Category, Product, ProductVariant
-from marketplace.models import Cart, CartItem, WishList, Review
+from django.contrib.auth import get_user_model
+from django.core.management.base import BaseCommand
+from django.utils import timezone
+
+from marketplace.models import Cart, CartItem, Review, WishList
 from orders.models import Order, OrderItem, ShippingAddress
 from payment.models import Transaction
+from products.models import Category, Product, ProductVariant
+
+# Import models
+from users.models import Student, UserProfile
 
 CustomUser = get_user_model()
 

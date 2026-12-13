@@ -1,14 +1,15 @@
-from rest_framework import serializers
 import io
 import string
 import uuid
 
-from django.contrib.auth import get_user_model
+from django.contrib.auth import authenticate, get_user_model
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.files.base import ContentFile
-from .models import UserProfile, Student, UserPreferences
-from django.contrib.auth import authenticate
+from rest_framework import serializers
+
+from .models import Student, UserPreferences, UserProfile
+
 CustomUser = get_user_model()
 
 MAX_AVATAR_SIZE = 5 * 1024 * 1024  # 5 MB

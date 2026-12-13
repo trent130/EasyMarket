@@ -7,6 +7,7 @@ For more information on this file, see
 https://docs.djangoproject.com/en/5.0/howto/deployment/asgi/
 """
 import os
+
 import django
 
 # Set Django settings module
@@ -20,6 +21,7 @@ django.setup()
 from channels.routing import ProtocolTypeRouter, URLRouter
 from channels.security.websocket import AllowedHostsOriginValidator
 from django.core.asgi import get_asgi_application
+
 from marketplace.routing import websocket_urlpatterns
 from students.authentication import JWTAuthMiddleware
 

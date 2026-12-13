@@ -34,11 +34,15 @@ jobs:
         python -m pip install --upgrade pip
         pip install -r requirements.txt -r test-requirements.txt -c constraints.txt
     - name: Audit Dependencies
+      # Audit every pinned input, not only constraints.txt: runtime
+      # requirements, test-only requirements and the transitive lock.
+      # pip-audit 2.10 has no -c/--constraints flag, so constraints.txt is
+      # passed as another -r (all three files are fully pinned).
       run: |
-        pip-audit --no-deps --disable-pip -r constraints.txt
+        pip-audit --no-deps --disable-pip -r requirements.txt -r test-requirements.txt -r constraints.txt
     - name: Run Tests
       run: |
-        python -m pytest --cov --cov-report=term-missing --cov-fail-under=80
+        python -m pytest --cov --cov-report=term-missing --cov-fail-under=87
     - name: Check for missing migrations
       # django_daraja ships migration state that Django wants to alter, so
       # only the project's own apps are checked.

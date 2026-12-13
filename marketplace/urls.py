@@ -1,10 +1,9 @@
-from django.urls import path, include
+from django.urls import include, path
 from rest_framework.routers import SimpleRouter
 
 from marketplace.consumers import MarketplaceConsumer
-from . import views_marketplace
-from . import views_textbooks
 
+from . import views_marketplace, views_textbooks
 
 # Create a router and register our viewset with it.
 router = SimpleRouter()

@@ -21,6 +21,14 @@ def client_ip(request):
     ``TRUSTED_PROXY_COUNT`` (env ``TRUSTED_PROXY_COUNT``) is the number of
     reverse proxies in front of the app. With the default of 0 the header is
     ignored entirely and REMOTE_ADDR is used, so clients cannot spoof it.
+
+    X-Forwarded-For is trusted by hop count alone: the rightmost N entries are
+    assumed to have been appended by our own proxies, and everything to their
+    left is client-controlled. That assumption only holds if (a) every proxy
+    in the chain appends to the header and (b) the app is not directly
+    reachable when the setting is > 0 - an exposed app would let a client send
+    the whole chain. Bind the app to the proxy network (or keep the count at
+    0) in any deployment that sets this.
     """
     if request is None:
         return 'unknown'
@@ -42,6 +50,46 @@ def client_ip(request):
 def lockout_key(request, identifier):
     """Build the cache key scoping failures to one IP + account identifier."""
     return f"auth-lockout:{client_ip(request)}:{(identifier or '').strip().lower()}"
+
+
+def user_lockout_key(request, user_id):
+    """Lockout key for an already-resolved account id.
+
+    Every endpoint that locks an account (sign-in, token obtain, 2FA
+    challenge) must use this so failures share one budget.
+    """
+    return lockout_key(request, f'user:{user_id}')
+
+
+def account_lockout_key(request, identifier):
+    """Lockout key that maps every identifier of one account to one bucket.
+
+    A user can sign in with either the username or the email, so keying on the
+    submitted string alone would give an attacker two independent attempt
+    budgets per account. Resolve the identifier to the account's primary key
+    instead; unknown identifiers fall back to the normalized string so they
+    still share one bucket per spelling.
+
+    A string can collide with one account's username and another's email.
+    The tie-break is deterministic and matches
+    ``EmailOrUsernameModelBackend.authenticate``: lowest primary key wins, so
+    the bucket always belongs to the account whose password is checked.
+    """
+    from django.contrib.auth import get_user_model
+    from django.db.models import Q
+
+    normalized = (identifier or '').strip().lower()
+    if normalized:
+        user_id = (
+            get_user_model().objects
+            .filter(Q(username__iexact=normalized) | Q(email__iexact=normalized))
+            .order_by('pk')
+            .values_list('pk', flat=True)
+            .first()
+        )
+        if user_id is not None:
+            return user_lockout_key(request, user_id)
+    return lockout_key(request, f'identifier:{normalized}')
 
 
 def is_locked_out(key):
