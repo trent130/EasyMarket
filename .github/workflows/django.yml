@@ -42,7 +42,7 @@ jobs:
         pip-audit --no-deps --disable-pip -r requirements.txt -r test-requirements.txt -r constraints.txt
     - name: Run Tests
       run: |
-        python -m pytest --cov --cov-report=term-missing --cov-fail-under=80
+        python -m pytest --cov --cov-report=term-missing --cov-fail-under=87
     - name: Check for missing migrations
       # django_daraja ships migration state that Django wants to alter, so
       # only the project's own apps are checked.
