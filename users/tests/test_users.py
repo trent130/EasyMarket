@@ -32,6 +32,28 @@ class TestCustomUserManager:
         assert admin.is_staff is True
         assert admin.is_superuser is True
 
+    def test_create_superuser_defaults_to_admin_role(self):
+        admin = CustomUser.objects.create_superuser(
+            email="admin2@example.com",
+            username="admin2",
+            first_name="Admin",
+            password="admin123"
+        )
+        assert admin.user_type == "admin"
+        assert not Student.objects.filter(user=admin).exists()
+
+    def test_create_superuser_honours_explicit_role(self):
+        admin = CustomUser.objects.create_superuser(
+            email="admin3@example.com",
+            username="admin3",
+            first_name="Admin",
+            password="admin123",
+            user_type="student",
+        )
+        assert admin.user_type == "student"
+        # A superuser never gets a Student profile, even with a student role.
+        assert not Student.objects.filter(user=admin).exists()
+
 
 class TestCustomUserProperties:
     def test_full_name(self):
@@ -260,6 +282,31 @@ class TestUserSignupAPI:
         assert resp.status_code == 201
         assert resp.json()["message"] == "User created successfully"
 
+    def test_signup_defaults_to_customer(self, client):
+        resp = client.post("/api/users/auth/signup/", {
+            "username": "defaultrole", "email": "defaultrole@example.com",
+            "first_name": "Default", "last_name": "Role",
+            "password": "StrongPass1!", "password_confirm": "StrongPass1!",
+        }, content_type="application/json")
+        assert resp.status_code == 201
+
+        user = CustomUser.objects.get(email="defaultrole@example.com")
+        assert user.user_type == "customer"
+        assert not Student.objects.filter(user=user).exists()
+
+    def test_signup_explicit_student_gets_profile(self, client):
+        resp = client.post("/api/users/auth/signup/", {
+            "username": "explicitstudent", "email": "explicitstudent@example.com",
+            "first_name": "Explicit", "last_name": "Student",
+            "password": "StrongPass1!", "password_confirm": "StrongPass1!",
+            "user_type": "student",
+        }, content_type="application/json")
+        assert resp.status_code == 201
+
+        user = CustomUser.objects.get(email="explicitstudent@example.com")
+        assert user.user_type == "student"
+        assert Student.objects.filter(user=user).exists()
+
     def test_signup_password_mismatch(self, client):
         resp = client.post("/api/users/auth/signup/", {
             "username": "baduser", "email": "bad@example.com",
@@ -392,6 +439,36 @@ class TestGetCurrentUserAPI:
     def test_get_current_user_unauthenticated(self, client):
         resp = client.get("/api/users/auth/me/")
         assert resp.status_code == 401
+
+    def test_get_current_user_includes_staff_and_superuser_flags(self, client):
+        admin = CustomUser.objects.create_superuser(
+            email="meadmin@example.com", username="meadmin",
+            first_name="Me", password="StrongPass1!"
+        )
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(admin)
+        resp = client.get("/api/users/auth/me/", HTTP_AUTHORIZATION=f"Bearer {token}")
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["user_type"] == "admin"
+        assert body["is_staff"] is True
+        assert body["is_superuser"] is True
+
+    def test_get_current_user_flags_default_false(self, client):
+        user = CustomUser.objects.create_user(
+            email="mecustomer@example.com", username="mecustomer",
+            first_name="Me", password="StrongPass1!", user_type="customer"
+        )
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(user)
+        resp = client.get("/api/users/auth/me/", HTTP_AUTHORIZATION=f"Bearer {token}")
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["user_type"] == "customer"
+        assert body["is_staff"] is False
+        assert body["is_superuser"] is False
 
 
 class TestStudentProfileAPI:
@@ -714,3 +791,27 @@ class TestTwoFactorAPI:
             HTTP_AUTHORIZATION=f"Bearer {token}"
         )
         assert resp.status_code == 200
+
+
+class TestCreateTestDataCommand:
+    def test_rerun_corrects_user_types(self):
+        from users.management.commands.create_test_data import Command
+
+        CustomUser.objects.create_user(
+            email="admin@example.com", username="admin", first_name="Admin",
+            password="x", user_type="customer",
+        )
+        CustomUser.objects.create_user(
+            email="john.doe@student.edu", username="johndoe", first_name="John",
+            password="x", user_type="customer",
+        )
+        CustomUser.objects.create_user(
+            email="customer1@example.com", username="customer1", first_name="Robert",
+            password="x", user_type="student",
+        )
+
+        Command().create_users()
+
+        assert CustomUser.objects.get(username="admin").user_type == "admin"
+        assert CustomUser.objects.get(username="johndoe").user_type == "student"
+        assert CustomUser.objects.get(username="customer1").user_type == "customer"
