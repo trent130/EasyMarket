@@ -18,6 +18,30 @@ from .config import (
 logger = logging.getLogger(__name__)
 REQUEST_TIMEOUT_SECONDS = 30
 
+# Daraja result codes that definitively mean the payment did not happen.
+# Anything else (a new code, a missing code, an HTTP-level oddity) is
+# unknown: the money may still have moved, so no caller may treat it as a
+# failure.
+KNOWN_FAILURE_RESULT_CODES = frozenset({
+    '1',     # Insufficient funds / generic failure
+    '1019',  # Transaction expired
+    '1025',  # System error, try again
+    '1032',  # Request cancelled by the user
+    '1037',  # Timeout waiting for the user
+    '2001',  # Wrong PIN entered
+    '9999',  # Internal error
+})
+
+
+def map_result_code(result_code):
+    """Map a Daraja result code to completed, failed or unknown."""
+    code = str(result_code if result_code is not None else '').strip()
+    if code == '0':
+        return 'completed'
+    if code in KNOWN_FAILURE_RESULT_CODES:
+        return 'failed'
+    return 'unknown'
+
 
 class MpesaClient:
     def __init__(self):
@@ -142,15 +166,7 @@ class MpesaClient:
             )
             response.raise_for_status()
             result = response.json()
-            result_code = str(result.get('ResultCode'))
-            if result_code == "0":
-                return "completed"
-            elif result_code == "1037":  # Timeout
-                return "timeout"
-            elif result_code == "1032":  # Cancelled
-                return "cancelled"
-            else:
-                return "failed"
+            return map_result_code(result.get('ResultCode'))
         except requests.exceptions.RequestException as e:
             logger.error(f"Payment status check error: {str(e)}")
             raise
