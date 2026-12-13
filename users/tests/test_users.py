@@ -467,57 +467,64 @@ class TestSignoutAPI:
 
 
 class TestValidateBackupCodeAPI:
+    URL = "/api/users/auth/2fa/validate/"
+
+    @staticmethod
+    def _token(user, two_factor):
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(user)
+        token['2fa'] = two_factor
+        return str(token)
+
+    def _post(self, client, student, code, two_factor=True):
+        return client.post(
+            self.URL,
+            {"code": code},
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {self._token(student.user, two_factor)}",
+        )
+
     def test_validate_backup_code_requires_auth(self, client):
-        resp = client.post("/api/users/auth/2fa/validate/", {"code": "XXXXX"})
+        resp = client.post(self.URL, {"code": "XXXXX"})
         assert resp.status_code == 401
+
+    def test_unverified_token_cannot_consume_a_backup_code(self, client):
+        student = StudentFactory(two_factor_enabled=True)
+        code = student.generate_backup_codes()[0]
+
+        resp = self._post(client, student, code, two_factor=False)
+
+        assert resp.status_code == 403
+        student.refresh_from_db()
+        assert len(student.backup_codes) == 8
 
     def test_validate_backup_code_2fa_not_enabled(self, client):
         student = StudentFactory(two_factor_enabled=False)
-        from rest_framework_simplejwt.tokens import AccessToken
-        token = AccessToken.for_user(student.user)
-        resp = client.post(
-            "/api/users/auth/2fa/validate/",
-            {"code": "XXXXX"},
-            content_type="application/json",
-            HTTP_AUTHORIZATION=f"Bearer {token}"
-        )
+        resp = self._post(client, student, "XXXXXXXX")
         assert resp.status_code == 400
 
     def test_validate_backup_code_invalid(self, client):
-        student = StudentFactory(two_factor_enabled=True, backup_codes=["CODE1234"])
-        from rest_framework_simplejwt.tokens import AccessToken
-        token = AccessToken.for_user(student.user)
-        resp = client.post(
-            "/api/users/auth/2fa/validate/",
-            {"code": "NOMATCH1"},
-            content_type="application/json",
-            HTTP_AUTHORIZATION=f"Bearer {token}"
-        )
+        student = StudentFactory(two_factor_enabled=True)
+        student.generate_backup_codes()
+        resp = self._post(client, student, "NOMATCH1")
         assert resp.status_code == 400
 
     def test_validate_backup_code_bad_format(self, client):
         student = StudentFactory(two_factor_enabled=True)
-        from rest_framework_simplejwt.tokens import AccessToken
-        token = AccessToken.for_user(student.user)
-        resp = client.post(
-            "/api/users/auth/2fa/validate/",
-            {"code": "Abcd1234"},
-            content_type="application/json",
-            HTTP_AUTHORIZATION=f"Bearer {token}"
-        )
+        resp = self._post(client, student, "Abcd1234")
         assert resp.status_code == 400
 
-    def test_validate_backup_code_valid_format(self, client):
-        student = StudentFactory(two_factor_enabled=True, backup_codes=["ABCD1234"])
-        from rest_framework_simplejwt.tokens import AccessToken
-        token = AccessToken.for_user(student.user)
-        resp = client.post(
-            "/api/users/auth/2fa/validate/",
-            {"code": "ABCD1234"},
-            content_type="application/json",
-            HTTP_AUTHORIZATION=f"Bearer {token}"
-        )
-        assert resp.status_code in (200, 400)
+    def test_validate_backup_code_consumes_a_valid_code_once(self, client):
+        student = StudentFactory(two_factor_enabled=True)
+        code = student.generate_backup_codes()[0]
+
+        resp = self._post(client, student, code)
+
+        assert resp.status_code == 200
+        assert resp.json() == {"success": True}
+        student.refresh_from_db()
+        assert len(student.backup_codes) == 7
+        assert self._post(client, student, code).status_code == 400
 
 
 class TestUserProfileAPI:
