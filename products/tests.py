@@ -144,6 +144,78 @@ class TestProductStock:
         with pytest.raises(ValidationError, match="reserved stock"):
             p.update_stock(2)
 
+    def test_save_does_not_write_back_stale_reserved_stock(self):
+        product = ProductFactory(stock=5)
+        stale = Product.objects.get(pk=product.pk)  # loaded: reserved 0
+        product.reserve_stock(2)  # a buyer reserves afterwards
+
+        stale.title = "Renamed after the reservation"
+        stale.save()
+
+        stale.refresh_from_db()
+        assert stale.title == "Renamed after the reservation"
+        assert stale.reserved_stock == 2
+
+    def test_update_stock_rechecks_reserved_in_database(self):
+        product = ProductFactory(stock=5)
+        stale = Product.objects.get(pk=product.pk)  # loaded: reserved 0
+        product.reserve_stock(4)
+
+        with pytest.raises(ValidationError, match="reserved stock"):
+            stale.update_stock(2)
+
+        stale.refresh_from_db()
+        assert stale.stock == 5
+
+    def test_stale_seller_patch_keeps_buyer_reservation(self):
+        from types import SimpleNamespace
+
+        from products.serializers import ProductUpdateSerializer
+
+        product = ProductFactory(stock=5)
+        seller = product.student.user
+        stale = Product.objects.get(pk=product.pk)  # seller's view: reserved 0
+        product.reserve_stock(2)  # buyer reserves in the meantime
+
+        serializer = ProductUpdateSerializer(
+            stale,
+            data={"stock": 4},
+            partial=True,
+            context={"request": SimpleNamespace(user=seller)},
+        )
+        assert serializer.is_valid(), serializer.errors
+        serializer.save()
+
+        product.refresh_from_db()
+        assert product.stock == 4
+        assert product.reserved_stock == 2
+
+    def test_stale_seller_patch_cannot_drop_below_reserved(self):
+        from types import SimpleNamespace
+
+        from rest_framework.exceptions import ValidationError as DRFValidationError
+
+        from products.serializers import ProductUpdateSerializer
+
+        product = ProductFactory(stock=5)
+        seller = product.student.user
+        stale = Product.objects.get(pk=product.pk)
+        product.reserve_stock(2)
+
+        serializer = ProductUpdateSerializer(
+            stale,
+            data={"stock": 1},
+            partial=True,
+            context={"request": SimpleNamespace(user=seller)},
+        )
+        assert serializer.is_valid(), serializer.errors
+        with pytest.raises(DRFValidationError):
+            serializer.save()
+
+        product.refresh_from_db()
+        assert product.stock == 5
+        assert product.reserved_stock == 2
+
 
 class TestProductVariant:
     def test_price_with_product(self):
@@ -157,6 +229,16 @@ class TestProductVariant:
     def test_str(self):
         v = ProductVariantFactory(name="Large", sku="LARGE001")
         assert str(v) == "Large - LARGE001"
+
+    def test_reserved_stock_is_read_only(self):
+        variant = ProductVariantFactory(reserved_stock=3)
+        serializer = ProductVariantSerializer(
+            variant, data={"reserved_stock": 0}, partial=True
+        )
+        assert serializer.is_valid(), serializer.errors
+        serializer.save()
+        variant.refresh_from_db()
+        assert variant.reserved_stock == 3
 
     def test_unique_sku(self):
         ProductVariantFactory(sku="DUPESKU")

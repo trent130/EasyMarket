@@ -1,5 +1,6 @@
 from decimal import Decimal
 
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db.models import Avg, Count
 from rest_framework import serializers
@@ -78,6 +79,8 @@ class ProductVariantSerializer(serializers.ModelSerializer):
             'stock', 'reserved_stock', 'is_active',
             'final_price', 'available_stock'
         ]
+        # Reservations are server-side state, never client input.
+        read_only_fields = ['reserved_stock']
 
     def get_final_price(self, obj):
         """
@@ -365,17 +368,33 @@ class ProductUpdateSerializer(serializers.ModelSerializer):
 
     def update(self, instance, validated_data):
         variants_data = validated_data.pop('variants', None)
-        product = super().update(instance, validated_data)
+        stock = validated_data.pop('stock', None)
+
+        # Stock goes through update_stock(), which re-checks reserved_stock
+        # in the database instead of trusting this possibly stale instance.
+        if stock is not None:
+            try:
+                instance.update_stock(stock)
+            except DjangoValidationError as exc:
+                raise serializers.ValidationError(
+                    {'stock': exc.messages}
+                ) from exc
+
+        update_fields = list(validated_data)
+        for attr, value in validated_data.items():
+            setattr(instance, attr, value)
+        if update_fields:
+            instance.save(update_fields=update_fields)
 
         if variants_data is not None:
             # Remove existing variants
-            product.variants.clear()
+            instance.variants.clear()
             # Add new variants
             for variant_data in variants_data:
                 variant = ProductVariant.objects.create(**variant_data)
-                product.variants.add(variant)
+                instance.variants.add(variant)
 
-        return product
+        return instance
 
     def validate(self, attrs):
         instance = getattr(self, 'instance', None)
