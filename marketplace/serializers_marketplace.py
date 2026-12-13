@@ -1,10 +1,12 @@
-from rest_framework import serializers
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ObjectDoesNotExist
 from django.db.models import Avg
-from .models import Cart, CartItem, WishList, Review
-from products.models import Product, Category
+from rest_framework import serializers
+
+from products.models import Category, Product
 from products.serializers import ProductSerializer
+
+from .models import Cart, CartItem, Review, WishList
 
 CustomUser = get_user_model()
 

@@ -1,6 +1,7 @@
-from django.contrib.postgres.search import SearchVector, SearchQuery, SearchRank, TrigramSimilarity
-from django.db.models import Q, F, Avg, FloatField
+from django.contrib.postgres.search import SearchQuery, SearchRank, SearchVector, TrigramSimilarity
+from django.db.models import Avg, F, FloatField, Q
 from django.db.models.functions import Greatest
+
 from .models import Product
 
 
