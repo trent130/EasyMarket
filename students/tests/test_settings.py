@@ -41,19 +41,23 @@ _PRODUCTION_ENV = {
 }
 
 
-def _run_settings(tmp_path, overrides):
+def _run_settings_code(tmp_path, overrides, code):
     env = {key: value for key, value in os.environ.items() if key not in _SETTINGS_ENV}
     env.update(overrides)
     env['PYTHONPATH'] = str(BASE_DIR)
     # Run outside the repo so load_dotenv() cannot pick up a developer .env.
     return subprocess.run(
-        [sys.executable, '-c', 'import students.settings'],
+        [sys.executable, '-c', code],
         cwd=tmp_path,
         env=env,
         capture_output=True,
         text=True,
         timeout=60,
     )
+
+
+def _run_settings(tmp_path, overrides):
+    return _run_settings_code(tmp_path, overrides, 'import students.settings')
 
 
 def _assert_boots(tmp_path, overrides):
@@ -102,3 +106,14 @@ def test_in_memory_channel_layer_requires_explicit_opt_in(tmp_path):
     overrides = {**_PRODUCTION_ENV, 'ALLOW_IN_MEMORY_CHANNEL_LAYER': '1'}
     del overrides['REDIS_HOST']
     _assert_boots(tmp_path, overrides)
+
+
+def test_redis_is_best_effort_but_auth_cache_fails_closed(tmp_path):
+    code = (
+        'import students.settings as s\n'
+        'assert s.CACHES["default"]["OPTIONS"]["IGNORE_EXCEPTIONS"] is True\n'
+        'assert "IGNORE_EXCEPTIONS" not in s.CACHES["security"]["OPTIONS"]\n'
+        'assert s.SESSION_ENGINE == "django.contrib.sessions.backends.db"\n'
+    )
+    result = _run_settings_code(tmp_path, _PRODUCTION_ENV, code)
+    assert result.returncode == 0, result.stderr

@@ -9,9 +9,9 @@ import qrcode
 from cryptography.fernet import InvalidToken
 from django.conf import settings
 from django.core import signing
-from django.core.cache import cache
 
 from ..models import CustomUser
+from .security_cache import security_cache, security_cache_operation
 
 logger = logging.getLogger(__name__)
 
@@ -117,7 +117,10 @@ def consume_totp(student, token):
         return False
     key = f'{TOTP_REPLAY_PREFIX}{student.user_id}:{token}'
     # cache.add is a single atomic operation (locmem lock / Redis SETNX).
-    return bool(cache.add(key, True, timeout=120))
+    # A cache outage fails closed: without the replay guard the code could be
+    # accepted twice.
+    with security_cache_operation():
+        return bool(security_cache().add(key, True, timeout=120))
 
 
 def is_path_protected(path):
@@ -135,7 +138,8 @@ def create_challenge_token(user):
     """Create a signed, short-lived, single-use token bound to ``user``."""
     jti = secrets.token_urlsafe(16)
     token = signing.dumps({'uid': str(user.pk), 'jti': jti}, salt=CHALLENGE_SALT)
-    cache.set(f'{CHALLENGE_CACHE_PREFIX}{jti}', str(user.pk), CHALLENGE_MAX_AGE)
+    with security_cache_operation():
+        security_cache().set(f'{CHALLENGE_CACHE_PREFIX}{jti}', str(user.pk), CHALLENGE_MAX_AGE)
     return token
 
 
@@ -143,7 +147,9 @@ def get_challenge_user(token):
     """Resolve a challenge token to ``(user, jti)`` without consuming it.
 
     Returns ``(None, None)`` when the token is invalid, expired, already
-    consumed, or bound to a different user.
+    consumed, or bound to a different user. Raises
+    ``AuthBackendUnavailable`` (HTTP 503) when the cache is down: without it
+    a token could not be checked for single use.
     """
     try:
         payload = signing.loads(token, salt=CHALLENGE_SALT, max_age=CHALLENGE_MAX_AGE)
@@ -154,7 +160,8 @@ def get_challenge_user(token):
     uid = payload.get('uid')
     if not jti or not uid:
         return None, None
-    stored_uid = cache.get(f'{CHALLENGE_CACHE_PREFIX}{jti}')
+    with security_cache_operation():
+        stored_uid = security_cache().get(f'{CHALLENGE_CACHE_PREFIX}{jti}')
     if not stored_uid or stored_uid != uid:
         return None, None
     user = CustomUser.objects.filter(pk=uid, is_active=True).first()
@@ -167,14 +174,16 @@ def consume_challenge_token(jti):
     """Atomically claim a challenge token.
 
     Returns False when it was already consumed by a concurrent request, so a
-    challenge can never be redeemed twice even under a race.
+    challenge can never be redeemed twice even under a race. Raises
+    ``AuthBackendUnavailable`` (HTTP 503) when the cache is down.
     """
     if not jti:
         return False
     key = f'{CHALLENGE_CACHE_PREFIX}{jti}'
-    if cache.get(f'{key}:used'):
-        return False
-    claimed = bool(cache.add(f'{key}:used', True, CHALLENGE_MAX_AGE))
-    if claimed:
-        cache.delete(key)
+    with security_cache_operation():
+        if security_cache().get(f'{key}:used'):
+            return False
+        claimed = bool(security_cache().add(f'{key}:used', True, CHALLENGE_MAX_AGE))
+        if claimed:
+            security_cache().delete(key)
     return claimed
