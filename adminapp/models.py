@@ -55,7 +55,10 @@ class AuditLog(models.Model):
         ('import', 'Import'),
     ]
 
-    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    # Audit trail: keep the log even if the account is deleted.
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True
+    )
     action = models.CharField(max_length=20, choices=ACTION_CHOICES)
     model_name = models.CharField(max_length=100)
     object_id = models.CharField(max_length=100, blank=True)
@@ -74,7 +77,8 @@ class AuditLog(models.Model):
         ]
 
     def __str__(self):
-        return f"{self.user.username} - {self.action} - {self.model_name} - {self.timestamp}"
+        username = self.user.username if self.user else 'deleted user'
+        return f"{username} - {self.action} - {self.model_name} - {self.timestamp}"
 
 
 class Report(models.Model):

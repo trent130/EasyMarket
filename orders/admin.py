@@ -1,7 +1,8 @@
 from django import forms
-from django.contrib import admin
+from django.contrib import admin, messages
 from django.contrib.admin.options import ActionLocation
 from django.db import transaction as db_transaction
+from django.db.models.deletion import ProtectedError
 
 from .models import Order, OrderItem, Refund, ShippingAddress
 from .views import (
@@ -71,36 +72,48 @@ class OrderAdmin(admin.ModelAdmin):
         """Delete only orders the API would also let go of."""
         deleted = skipped = 0
         for order in queryset:
-            with db_transaction.atomic():
-                locked = Order.objects.select_for_update().get(pk=order.pk)
-                _expire_stale_attempts(locked)
-                if (
-                    _active_payment_attempts(locked).exists()
-                    or _has_refundable_charge(locked)
-                ):
-                    skipped += 1
-                    continue
-                if locked.status != 'canceled':
-                    locked.release_reserved_stock()
-                locked.delete()
-                deleted += 1
+            try:
+                with db_transaction.atomic():
+                    locked = Order.objects.select_for_update().get(pk=order.pk)
+                    _expire_stale_attempts(locked)
+                    if (
+                        _active_payment_attempts(locked).exists()
+                        or _has_refundable_charge(locked)
+                    ):
+                        skipped += 1
+                        continue
+                    if locked.status != 'canceled':
+                        locked.release_reserved_stock()
+                    locked.delete()
+                    deleted += 1
+            except ProtectedError:
+                # Refund rows are PROTECTed; the atomic block rolled the
+                # stock release back too.
+                skipped += 1
         return deleted, skipped
 
     def delete_queryset(self, request, queryset):
         self._delete_guarded(queryset)
 
     def delete_model(self, request, obj):
-        with db_transaction.atomic():
-            locked = Order.objects.select_for_update().get(pk=obj.pk)
-            _expire_stale_attempts(locked)
-            if (
-                _active_payment_attempts(locked).exists()
-                or _has_refundable_charge(locked)
-            ):
-                return
-            if locked.status != 'canceled':
-                locked.release_reserved_stock()
-            super().delete_model(request, locked)
+        try:
+            with db_transaction.atomic():
+                locked = Order.objects.select_for_update().get(pk=obj.pk)
+                _expire_stale_attempts(locked)
+                if (
+                    _active_payment_attempts(locked).exists()
+                    or _has_refundable_charge(locked)
+                ):
+                    return
+                if locked.status != 'canceled':
+                    locked.release_reserved_stock()
+                super().delete_model(request, locked)
+        except ProtectedError:
+            self.message_user(
+                request,
+                'Order kept: refund records reference it.',
+                messages.WARNING,
+            )
 
     def save_model(self, request, obj, form, change):
         if not change:
@@ -124,6 +137,7 @@ class OrderAdmin(admin.ModelAdmin):
         if obj is not None and (
             _active_payment_attempts(obj).exists()
             or _has_refundable_charge(obj)
+            or Refund.objects.filter(order=obj).exists()
         ):
             return False
         return super().has_delete_permission(request, obj)

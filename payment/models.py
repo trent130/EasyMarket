@@ -25,7 +25,9 @@ class Transaction(models.Model):
         choices=PAYMENT_METHODS,
         default='MPESA'
     )
-    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True
+    )
     order = models.ForeignKey(
         'orders.Order',
         on_delete=models.SET_NULL,
@@ -88,7 +90,7 @@ class PaymentAuditLog(models.Model):
 
     transaction = models.ForeignKey(
         Transaction,
-        on_delete=models.CASCADE,
+        on_delete=models.PROTECT,
         related_name='audit_logs',
         null=True,
         blank=True,
