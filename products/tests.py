@@ -961,6 +961,27 @@ class TestProductStatsAnnotations:
         assert detail['statistics']['review_count'] == 2
 
 
+    def test_last_sale_date_is_identical_annotated_and_fallback(self, client):
+        product = ProductFactory()
+        order = Order.objects.create(
+            user=CustomUserFactory(),
+            total_amount=Decimal('10.00'),
+            payment_status=True,
+            payment_method='CASH',
+        )
+        OrderItem.objects.create(order=order, product=product, quantity=1, price=Decimal('10.00'))
+        cache.clear()
+
+        annotated = client.get(f'/api/products/products/{product.slug}/').json()
+        fallback = ProductDetailSerializer(Product.objects.get(pk=product.pk)).data
+
+        # No payment date: both paths fall back to the order creation date.
+        from django.utils.dateparse import parse_datetime
+
+        assert annotated['last_sale_date'] is not None
+        assert parse_datetime(annotated['last_sale_date']) == fallback['last_sale_date']
+
+
 class TestProductViewCounter:
     """The detail response shows the live counter, cached or not."""
 

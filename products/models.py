@@ -12,6 +12,23 @@ from django.utils.text import slugify
 logger = logging.getLogger(__name__)
 
 
+def paid_sale_aggregates():
+    """Aggregate expressions for a product's paid order items.
+
+    Shared by the ``with_stats`` annotation and the serializer fallback so
+    both derive total_sales, total_revenue and last_sale_date identically
+    (payment date, falling back to the order creation date).
+    """
+    return {
+        'sales': Sum('quantity'),
+        'revenue': Sum(
+            F('quantity') * F('price'),
+            output_field=DecimalField(max_digits=12, decimal_places=2),
+        ),
+        'last': Coalesce(Max('order__payment_date'), Max('order__created_at')),
+    }
+
+
 def validate_image_size(value):
     """Validate image size (max 5MB)"""
     filesize = value.size
@@ -133,14 +150,7 @@ class ProductQuerySet(models.QuerySet):
         paid_items = OrderItem.objects.filter(
             product=OuterRef('pk'), order__payment_status=True
         )
-        totals = paid_items.values('product').annotate(
-            sales=Sum('quantity'),
-            revenue=Sum(
-                F('quantity') * F('price'),
-                output_field=DecimalField(max_digits=12, decimal_places=2),
-            ),
-            last=Coalesce(Max('order__payment_date'), Max('order__created_at')),
-        )
+        totals = paid_items.values('product').annotate(**paid_sale_aggregates())
         queryset = queryset.annotate(
             _total_sales=Coalesce(
                 Subquery(totals.values('sales'), output_field=IntegerField()),
