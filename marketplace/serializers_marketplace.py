@@ -183,8 +183,16 @@ class CategorySerializer(serializers.ModelSerializer):
         read_only_fields = ['slug']
 
 
+class SearchProductSerializer(ProductSerializer):
+    """Search listing with the same availability number the cart guards use."""
+    available_stock = serializers.IntegerField(read_only=True)
+
+    class Meta(ProductSerializer.Meta):
+        fields = ProductSerializer.Meta.fields + ['available_stock']
+
+
 class SearchResultSerializer(serializers.Serializer):
-    products = ProductSerializer(many=True)
+    products = SearchProductSerializer(many=True)
     total_results = serializers.IntegerField()
     categories = CategorySerializer(many=True)
     price_range = serializers.DictField(
