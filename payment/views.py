@@ -184,6 +184,12 @@ def _amount_matches(expected, value):
 AUDIT_BODY_LIMIT = 2000
 
 
+def _bounded_text(value, limit=255):
+    """Cap one caller-controlled value before it is stored in an audit row."""
+    text = '' if value is None else str(value)
+    return text[:limit]
+
+
 def _bounded_body(data, limit=AUDIT_BODY_LIMIT):
     """Trim an untrusted callback body before storing it in an audit row.
 
@@ -297,7 +303,7 @@ def _record_unverified_success(transaction, callback_data):
         action='unverified_success',
         details={
             'mpesa_receipt': receipt or '',
-            'callback_amount': str(_callback_amount(callback_data)),
+            'callback_amount': _bounded_text(_callback_amount(callback_data), 50),
             'raw_body': _bounded_body(callback_data),
         },
     )
@@ -350,7 +356,10 @@ def _callback_receipt(callback_data):
         return None
     for item in items:
         if isinstance(item, dict) and item.get('Name') == 'MpesaReceiptNumber':
-            return item.get('Value')
+            value = item.get('Value')
+            # Same bound as Transaction.mpesa_receipt: the body is attacker
+            # controlled and is copied into audit rows.
+            return str(value)[:50] if value else None
     return None
 
 
@@ -498,6 +507,8 @@ def _reversal_already_settled(transaction, conversation_id):
     without one once a previous reversal was settled) must not settle the
     current claim: that would count the same reversal twice.
     """
+    # Every action that settles or releases a reversal, whichever path wrote
+    # it: callbacks and the reconcile_refunds command.
     settled = PaymentAuditLog.objects.filter(
         transaction=transaction,
         action__in=(
@@ -505,6 +516,7 @@ def _reversal_already_settled(transaction, conversation_id):
             'partial_refund_confirmed',
             'refund_failed',
             'refund_timeout',
+            'refund_reopened',
         ),
     )
     if conversation_id:
@@ -550,6 +562,7 @@ def _reconcile_refund(transaction, outcome, source, reason='', details=None):
         return False
     order = transaction.order or _order_for_transaction(transaction)
     order_id = order.pk if order is not None else None
+    settlement_details = dict(details or {})
     with db_transaction.atomic():
         # Lock Order then Transaction, the same order as every other path.
         locked_order = (
@@ -560,16 +573,30 @@ def _reconcile_refund(transaction, outcome, source, reason='', details=None):
         locked = Transaction.objects.select_for_update().get(pk=transaction.pk)
         if locked.status != 'refund_pending':
             return False
+        # Record the reversal this settlement belongs to: the receipt is
+        # shared by every reversal of a payment, so a later delayed callback
+        # can only be attributed to the old reversal through its id.
+        settlement_details.setdefault(
+            'conversation_id', locked.reversal_conversation_id
+        )
         if outcome == 'reversed':
             reversed_amount = locked.refund_amount
             if reversed_amount is None:
                 reversed_amount = locked.amount - locked.refunded_amount
             _finalise_refund(
-                locked, locked_order, reversed_amount, source, details
+                locked,
+                locked_order,
+                reversed_amount,
+                source,
+                settlement_details,
             )
         else:
             _reopen_refund(
-                locked, locked_order, source, reason=reason, details=details
+                locked,
+                locked_order,
+                source,
+                reason=reason,
+                details=settlement_details,
             )
     return True
 
@@ -1083,26 +1110,44 @@ def mpesa_callback(request):
             action='amount_mismatch',
             details={
                 'expected_amount': str(transaction.amount),
-                'callback_amount': str(callback_amount),
+                'callback_amount': _bounded_text(callback_amount, 50),
                 'mpesa_receipt': _callback_receipt(callback_data) or '',
                 'raw_body': _bounded_body(callback_data),
             },
         )
         return Response(status=status.HTTP_200_OK)
 
-    provider_status = _query_provider_status(transaction)
-    if provider_status is None:
+    provider = _query_provider_payment(transaction)
+    if provider is None:
         return Response(status=status.HTTP_502_BAD_GATEWAY)
 
-    if provider_status != 'completed':
+    if provider['status'] != 'completed':
         logger.warning(
             'M-Pesa callback reported success but provider status is %r for %s',
-            provider_status,
+            provider['status'],
             transaction.transaction_id,
         )
         return Response(status=status.HTTP_200_OK)
 
     receipt = _callback_receipt(callback_data)
+    provider_receipt = provider.get('receipt')
+    if provider_receipt and receipt and provider_receipt != receipt:
+        # Daraja's own record contradicts the unauthenticated body: never
+        # store the body value (the replay path applies the same check).
+        PaymentAuditLog.objects.create(
+            transaction=transaction,
+            order=transaction.order,
+            action='receipt_mismatch',
+            details={
+                'reason': 'provider_receipt_mismatch',
+                'previous_receipt': transaction.mpesa_receipt,
+                'mpesa_receipt': receipt,
+                'provider_receipt': provider_receipt,
+                'raw_body': _bounded_body(callback_data),
+            },
+        )
+    # When Daraja sent its own receipt, it wins over the body.
+    receipt = provider_receipt or receipt
     order = _order_for_transaction(transaction)
     if order is None:
         # The money was taken but the order is gone: keep the receipt and
@@ -1169,10 +1214,13 @@ def mpesa_reversal_callback(request):
     if not isinstance(result, dict):
         logger.warning('Malformed M-Pesa reversal callback')
         return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
-    conversation_id = (
-        result.get('ConversationID') or result.get('OriginatorConversationID')
+    # The callback is unauthenticated: every value copied into an audit row
+    # is bounded to the stored field sizes.
+    conversation_id = _bounded_text(
+        result.get('ConversationID') or result.get('OriginatorConversationID'),
+        100,
     )
-    result_code = str(result.get('ResultCode'))
+    result_code = _bounded_text(result.get('ResultCode'), 20)
     # Daraja uses ResultType 1 for a queue timeout; a timeout is not a
     # rejection and must not release the refund claim. Match the description
     # too, including "timed out", because ResultType is not always present.
@@ -1188,7 +1236,7 @@ def mpesa_reversal_callback(request):
         result.get('ResultCode'),
         result.get('TransactionID'),
     )
-    result_transaction_id = str(result.get('TransactionID') or '')
+    result_transaction_id = _bounded_text(result.get('TransactionID'), 50)
     transaction = None
     matched_by = 'conversation_id'
     if conversation_id:
@@ -1270,7 +1318,7 @@ def mpesa_reversal_callback(request):
                 details={
                     'conversation_id': conversation_id,
                     'result_code': result_code,
-                    'result_desc': result.get('ResultDesc'),
+                    'result_desc': _bounded_text(result.get('ResultDesc')),
                 },
             )
             return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
@@ -1301,7 +1349,7 @@ def mpesa_reversal_callback(request):
                 details={
                     'conversation_id': conversation_id,
                     'result_code': result_code,
-                    'result_desc': result.get('ResultDesc'),
+                    'result_desc': _bounded_text(result.get('ResultDesc')),
                     'matched_by': matched_by,
                 },
             )
