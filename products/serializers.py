@@ -489,7 +489,11 @@ class ProductDraftSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'title', 'description', 'price', 'category',
             'image', 'condition', 'stock', 'variants', 'is_draft',
-            'created_at', 'updated_at', 'slug'
+            'created_at', 'updated_at', 'slug',
+            # Textbook metadata: the product form collects these and they must
+            # not be silently dropped on save.
+            'isbn', 'author', 'edition', 'course_code', 'subject',
+            'exchange_option',
         ]
         read_only_fields = ['slug', 'created_at', 'updated_at']
 
