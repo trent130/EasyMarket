@@ -7,8 +7,8 @@ from django.core.management.base import BaseCommand
 from django.utils import timezone
 
 from marketplace.models import Cart, CartItem, Review, WishList
-from orders.models import Order, OrderItem, ShippingAddress
-from payment.models import Transaction
+from orders.models import Order, OrderItem, Refund, ShippingAddress
+from payment.models import PaymentAuditLog, Transaction
 from products.models import Category, Product, ProductVariant
 
 # Import models
@@ -49,6 +49,8 @@ class Command(BaseCommand):
         self.stdout.write('Clearing existing data...')
 
         # Clear in reverse dependency order
+        PaymentAuditLog.objects.all().delete()
+        Refund.objects.all().delete()
         Transaction.objects.all().delete()
         OrderItem.objects.all().delete()
         Order.objects.all().delete()
