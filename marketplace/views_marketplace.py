@@ -24,6 +24,33 @@ from .serializers_marketplace import (
 logger = logging.getLogger(__name__)
 
 
+def _available_stock(product):
+    """Stock a buyer can still take: total minus reservations.
+
+    Mirrors what listings expose as ``available_stock`` so the cart guards
+    and the UI gate on the same number.
+    """
+    return max(0, product.stock - product.reserved_stock)
+
+
+def _insufficient_stock_response(product, current_quantity, requested_quantity):
+    available = _available_stock(product)
+    return Response(
+        {
+            'error': (
+                f'Not enough stock. Available: {available}, '
+                f'Current in cart: {current_quantity}, '
+                f'Requested: {requested_quantity}'
+            ),
+            'code': 'insufficient_stock',
+            'available_stock': available,
+            'current_quantity': current_quantity,
+            'requested_quantity': requested_quantity,
+        },
+        status=status.HTTP_400_BAD_REQUEST,
+    )
+
+
 class CartViewSet(viewsets.ModelViewSet):
     serializer_class = CartSerializer
     permission_classes = [permissions.IsAuthenticated]
@@ -91,19 +118,15 @@ class CartViewSet(viewsets.ModelViewSet):
 
             if existing_item:
                 # Update existing item quantity
-                existing_item.quantity += quantity
+                new_quantity = existing_item.quantity + quantity
 
                 # Check stock availability
-                if existing_item.quantity > product.stock:
-                    return Response(
-                        {
-                            'error': f'Not enough stock. Available: {product.stock}, Requested: {existing_item.quantity}',
-                            'available_stock': product.stock,
-                            'current_quantity': existing_item.quantity - quantity
-                        },
-                        status=status.HTTP_400_BAD_REQUEST
+                if new_quantity > _available_stock(product):
+                    return _insufficient_stock_response(
+                        product, existing_item.quantity, quantity
                     )
 
+                existing_item.quantity = new_quantity
                 existing_item.save()
                 serializer = CartItemSerializer(existing_item)
 
@@ -115,14 +138,8 @@ class CartViewSet(viewsets.ModelViewSet):
             else:
                 # Create new cart item
                 # Check stock availability
-                if quantity > product.stock:
-                    return Response(
-                        {
-                            'error': f'Not enough stock. Available: {product.stock}, Requested: {quantity}',
-                            'available_stock': product.stock
-                        },
-                        status=status.HTTP_400_BAD_REQUEST
-                    )
+                if quantity > _available_stock(product):
+                    return _insufficient_stock_response(product, 0, quantity)
 
                 cart_item = CartItem.objects.create(
                     cart=cart,
@@ -216,15 +233,9 @@ class CartViewSet(viewsets.ModelViewSet):
                 new_quantity = existing_item.quantity + quantity
 
                 # Check stock availability
-                if new_quantity > product.stock:
-                    return Response(
-                        {
-                            'error': f'Not enough stock. Available: {product.stock}, Current in cart: {existing_item.quantity}, Requested: {quantity}',
-                            'available_stock': product.stock,
-                            'current_quantity': existing_item.quantity,
-                            'requested_quantity': quantity
-                        },
-                        status=status.HTTP_400_BAD_REQUEST
+                if new_quantity > _available_stock(product):
+                    return _insufficient_stock_response(
+                        product, existing_item.quantity, quantity
                     )
 
                 existing_item.quantity = new_quantity
@@ -243,14 +254,8 @@ class CartViewSet(viewsets.ModelViewSet):
             else:
                 # Create new cart item
                 # Check stock availability
-                if quantity > product.stock:
-                    return Response(
-                        {
-                            'error': f'Not enough stock. Available: {product.stock}, Requested: {quantity}',
-                            'available_stock': product.stock
-                        },
-                        status=status.HTTP_400_BAD_REQUEST
-                    )
+                if quantity > _available_stock(product):
+                    return _insufficient_stock_response(product, 0, quantity)
 
                 cart_item = CartItem.objects.create(
                     cart=cart,
@@ -275,7 +280,7 @@ class CartViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
 
-    @action(detail=False, methods=['post'])
+    @action(detail=False, methods=['post'], url_path='update-quantity')
     def update_quantity(self, request):
         """Update the quantity of an item in the cart"""
         try:
@@ -345,14 +350,9 @@ class CartViewSet(viewsets.ModelViewSet):
                 })
 
             # Check stock availability
-            if new_quantity > product.stock:
-                return Response(
-                    {
-                        'error': f'Not enough stock. Available: {product.stock}, Requested: {new_quantity}',
-                        'available_stock': product.stock,
-                        'current_quantity': cart_item.quantity
-                    },
-                    status=status.HTTP_400_BAD_REQUEST
+            if new_quantity > _available_stock(product):
+                return _insufficient_stock_response(
+                    product, cart_item.quantity, new_quantity
                 )
 
             # Update quantity

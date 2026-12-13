@@ -2,6 +2,7 @@ from decimal import Decimal
 
 import pytest
 from django.db import IntegrityError
+from django.urls import reverse
 
 from marketplace.models import WishList
 from tests.factories import (
@@ -224,11 +225,76 @@ class TestCartAPI:
         from rest_framework_simplejwt.tokens import AccessToken
         token = AccessToken.for_user(user)
         resp = client.post(
-            "/api/marketplace/cart/update_quantity/",
+            "/api/marketplace/cart/update-quantity/",
             {"product_id": product.id, "quantity": 5},
             HTTP_AUTHORIZATION=f"Bearer {token}"
         )
         assert resp.status_code == 200
+
+    def test_cart_update_quantity_url_by_name_reaches_action(self, client):
+        """The hyphenated route must not be swallowed by the router detail route."""
+        user = CustomUserFactory()
+        product = ProductFactory()
+        cart = CartFactory(user=user)
+        CartItemFactory(cart=cart, product=product, quantity=1)
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(user)
+
+        url = reverse('cart-update-quantity')
+        assert url == '/api/marketplace/cart/update-quantity/'
+
+        resp = client.post(
+            url,
+            {"product_id": product.id, "quantity": 2},
+            HTTP_AUTHORIZATION=f"Bearer {token}"
+        )
+        assert resp.status_code == 200
+        assert resp.json()['new_quantity'] == 2
+
+    def test_add_to_cart_counts_reserved_stock_as_unavailable(self, client):
+        user = CustomUserFactory()
+        product = ProductFactory(stock=5, reserved_stock=4)
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(user)
+
+        resp = client.post(
+            "/api/marketplace/cart/add/",
+            {"product_id": product.id, "quantity": 2},
+            HTTP_AUTHORIZATION=f"Bearer {token}"
+        )
+        assert resp.status_code == 400
+        body = resp.json()
+        assert body['code'] == 'insufficient_stock'
+        assert body['available_stock'] == 1
+        assert body['current_quantity'] == 0
+        assert body['requested_quantity'] == 2
+
+        resp = client.post(
+            "/api/marketplace/cart/add/",
+            {"product_id": product.id, "quantity": 1},
+            HTTP_AUTHORIZATION=f"Bearer {token}"
+        )
+        assert resp.status_code == 201
+
+    def test_update_quantity_counts_reserved_stock_as_unavailable(self, client):
+        user = CustomUserFactory()
+        product = ProductFactory(stock=5, reserved_stock=4)
+        cart = CartFactory(user=user)
+        CartItemFactory(cart=cart, product=product, quantity=1)
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(user)
+
+        resp = client.post(
+            "/api/marketplace/cart/update-quantity/",
+            {"product_id": product.id, "quantity": 2},
+            HTTP_AUTHORIZATION=f"Bearer {token}"
+        )
+        assert resp.status_code == 400
+        body = resp.json()
+        assert body['code'] == 'insufficient_stock'
+        assert body['available_stock'] == 1
+        assert body['current_quantity'] == 1
+        assert body['requested_quantity'] == 2
 
 
 class TestWishListAPI:
@@ -300,6 +366,21 @@ class TestSearchAPI:
             HTTP_AUTHORIZATION=f"Bearer {token}"
         )
         assert resp.status_code == 200
+
+    def test_search_result_exposes_available_stock(self, client):
+        user = CustomUserFactory()
+        ProductFactory(title="Reserved Textbook", stock=5, reserved_stock=4)
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(user)
+        resp = client.get(
+            "/api/marketplace/search/",
+            {"q": "Reserved Textbook"},
+            HTTP_AUTHORIZATION=f"Bearer {token}"
+        )
+        assert resp.status_code == 200
+        products = resp.json()['products']
+        assert len(products) == 1
+        assert products[0]['available_stock'] == 1
 
     def test_search_with_filters(self, client):
         user = CustomUserFactory()

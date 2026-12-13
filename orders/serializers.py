@@ -5,6 +5,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction as db_transaction
 from rest_framework import serializers
 
+from marketplace.models import CartItem
 from products.models import Product
 
 from .models import Order, OrderItem, Refund, ShippingAddress
@@ -132,6 +133,10 @@ class OrderCreateSerializer(serializers.ModelSerializer):
             order.total_amount = total
             order.stock_reserved = True
             order.save(update_fields=['total_amount', 'stock_reserved'])
+
+            # The cart lines became order items. Clear them in the same
+            # transaction so a failure above leaves the cart untouched.
+            CartItem.objects.filter(cart__user=order.user).delete()
         return order
 
 
