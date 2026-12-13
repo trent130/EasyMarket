@@ -154,6 +154,7 @@ INSTALLED_APPS = [
     'adminapp.apps.AdminappConfig',
     'staticpages.apps.StaticpagesConfig',
     'users.apps.UsersConfig',
+    'events.apps.EventsConfig',
 
     'django_daraja',
     'widget_tweaks',
