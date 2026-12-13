@@ -40,7 +40,7 @@ def create_test_data():
         user.save()
         print(f"✓ Created user: {user.email}")
     else:
-        if user.user_type != 'student':
+        if user.user_type != 'student' and not user.is_superuser:
             user.user_type = 'student'
             user.save(update_fields=['user_type'])
         print(f"✓ User already exists: {user.email}")

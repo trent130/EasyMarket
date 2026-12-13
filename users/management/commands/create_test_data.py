@@ -189,7 +189,13 @@ class Command(BaseCommand):
 
     @staticmethod
     def _ensure_user_type(user, user_type):
-        """Correct a user's role on reruns: get_or_create defaults only apply once."""
+        """Correct a user's role on reruns: get_or_create defaults only apply once.
+
+        Superusers are never demoted: their role stays admin unless the seed
+        itself is creating an admin.
+        """
+        if user.is_superuser and user_type != 'admin':
+            return user
         if user.user_type != user_type:
             user.user_type = user_type
             user.save(update_fields=['user_type'])
