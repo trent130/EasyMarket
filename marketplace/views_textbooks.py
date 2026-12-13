@@ -9,6 +9,7 @@ from rest_framework.response import Response
 from products.models import Product
 from products.serializers import ProductListSerializer
 from users.models import Student
+from users.pagination import StandardPagination
 from users.permissions import IsStudentOrAdmin
 
 
@@ -25,7 +26,18 @@ class TextbookSerializer(ProductListSerializer):
     """Textbook serializer: the seller is assigned by the view, never by the client."""
 
     class Meta(ProductListSerializer.Meta):
+        # Textbook metadata is writable here: the viewset is keyed by ISBN and
+        # the textbook exchange form submits these fields.
+        fields = ProductListSerializer.Meta.fields + [
+            'description', 'stock', 'isbn', 'author', 'edition',
+            'course_code', 'subject', 'exchange_option',
+        ]
         read_only_fields = ['student']
+        # The model accepts an empty description (Django's text default), so
+        # older clients that only send title/price keep working.
+        extra_kwargs = {
+            'description': {'required': False, 'allow_blank': True},
+        }
 
 
 class IsTextbookOwnerOrAdmin(permissions.BasePermission):
@@ -42,6 +54,7 @@ class TextbookViewSet(viewsets.ModelViewSet):
     """ViewSet for textbook-specific operations"""
     serializer_class = TextbookSerializer
     permission_classes = [IsAuthenticatedOrReadOnly]
+    pagination_class = StandardPagination
     lookup_field = 'isbn'
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
     search_fields = ['title', 'author', 'isbn', 'course_code', 'subject']
