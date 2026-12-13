@@ -1,14 +1,14 @@
-from django.shortcuts import render, redirect, get_object_or_404
-from django.contrib.auth.decorators import login_required
 from django.contrib import messages
+from django.contrib.auth.decorators import login_required
 from django.http import HttpResponseNotAllowed
-from .forms import AddToCartForm, UpdateCartForm
-from products.models import Product
-from .models import WishList
-from rest_framework.parsers import MultiPartParser, FormParser
-from rest_framework.permissions import AllowAny
+from django.shortcuts import get_object_or_404, redirect, render
 from rest_framework.decorators import permission_classes
+from rest_framework.permissions import AllowAny
 
+from products.models import Product
+
+from .forms import AddToCartForm, UpdateCartForm
+from .models import WishList
 
 # def cart_cleared(request):
 #     return render(request, 'marketplace/cart_cleared.html')

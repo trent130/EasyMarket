@@ -1,8 +1,9 @@
 from django import forms
 from django.contrib.auth.forms import UserCreationForm
-from users.model import CustomUser
-from products.models import Category
+
 from marketplace.models import UserProfile
+from products.models import Category
+from users.model import CustomUser
 
 
 class LoginForm(forms.Form):

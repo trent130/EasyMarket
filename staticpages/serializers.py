@@ -1,7 +1,9 @@
-from rest_framework import serializers
 from decimal import Decimal
-from .models import StaticPage, Faq, ContactMessage, Testimonial, FooterLinks, Address, ContactInfo
+
 from django.core.validators import EmailValidator
+from rest_framework import serializers
+
+from .models import Address, ContactInfo, ContactMessage, Faq, FooterLinks, StaticPage, Testimonial
 
 
 class StaticPageSerializer(serializers.ModelSerializer):

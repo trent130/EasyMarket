@@ -1,23 +1,22 @@
 # Ruff configuration.
 #
-# Linting is scoped to the test suite for now: application modules still carry
-# a backlog of legacy violations (unused imports, bare excepts, mutable class
-# defaults, ...) and cleaning them up is a separate refactor. `include` keeps
-# `ruff check .` green while every test module and the shared test
-# infrastructure is covered.
+# The whole Python tree is linted, application code included. Migrations and
+# generated/vendored directories are excluded (they are not hand-written).
 line-length = 120
 target-version = "py314"
 
-include = [
-    "conftest.py",
-    "tests/**/*.py",
-    "**/tests.py",
-    "**/test_*.py",
-    "**/tests/**/*.py",
+extend-exclude = [
+    "*/migrations/*",
 ]
 
 [lint]
 select = ["E4", "E7", "E9", "F", "I"]
+
+[lint.per-file-ignores]
+# Entrypoint and script modules call django.setup() before importing app code,
+# so those imports legitimately follow module-level statements.
+"students/asgi.py" = ["E402"]
+"create_test_data.py" = ["E402"]
 
 [lint.isort]
 known-first-party = [

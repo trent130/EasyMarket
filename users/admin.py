@@ -1,6 +1,8 @@
 from django.contrib import admin
-from .models import UserProfile, Student, CustomUser
 from django.contrib.admin.exceptions import NotRegistered
+
+from .models import CustomUser, Student, UserProfile
+
 
 # Register your models here.
 @admin.register(CustomUser)

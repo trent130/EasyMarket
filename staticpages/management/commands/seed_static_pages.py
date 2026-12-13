@@ -1,5 +1,6 @@
 from django.core.management.base import BaseCommand
-from staticpages.models import StaticPage, FAQ, FooterLinks, Address, ContactInfo
+
+from staticpages.models import FAQ, Address, ContactInfo, FooterLinks, StaticPage
 
 
 class Command(BaseCommand):

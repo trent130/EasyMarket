@@ -1,5 +1,7 @@
 from django.contrib import admin
-from .models import StaticPage, Footer, Testimonial, ContactMessage, Faq
+
+from .models import ContactMessage, Faq, StaticPage, Testimonial
+
 
 # Register your models here.
 class ContactMessageAdmin(admin.ModelAdmin):

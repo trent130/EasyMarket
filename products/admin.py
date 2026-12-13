@@ -1,6 +1,8 @@
 from django.contrib import admin
 from django.contrib.admin.exceptions import NotRegistered
-from .models import Product, Category, ProductVariant
+
+from .models import Category, Product, ProductVariant
+
 # from orders.models import Order
 # from users.model import CustomUser
 # from django.contrib.auth.admin import UserAdmin

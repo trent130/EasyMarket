@@ -4,7 +4,8 @@ import secrets
 import pyotp
 from django.conf import settings
 from django.contrib.auth import logout
-from django.contrib.auth.hashers import check_password as check_hash, make_password
+from django.contrib.auth.hashers import check_password as check_hash
+from django.contrib.auth.hashers import make_password
 from django.contrib.auth.models import update_last_login
 from django.contrib.auth.password_validation import validate_password
 from django.core.cache import cache
@@ -22,9 +23,9 @@ from rest_framework.decorators import (
     permission_classes,
     throttle_classes,
 )
+from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import AllowAny, IsAuthenticated
-from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.response import Response
 from rest_framework_simplejwt.serializers import (
     TokenObtainPairSerializer,
@@ -35,22 +36,22 @@ from rest_framework_simplejwt.settings import api_settings as jwt_settings
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
-from .models import Student, CustomUser, UserProfile, UserPreferences, UserSession
+from .models import CustomUser, Student, UserPreferences, UserProfile, UserSession
 from .permissions import TwoFactorVerified
 from .serializers import (
-    CustomUserSerializer,
-    CurrentUserSerializer,
-    TwoFactorVerifySerializer,
-    TwoFactorStatusSerializer,
-    TwoFactorDisableSerializer,
-    TwoFactorChallengeSerializer,
+    AvatarUploadSerializer,
     BackupCodesSerializer,
-    ValidateBackupCodeSerializer,
+    CurrentUserSerializer,
+    CustomUserSerializer,
     SignInSerializer,
     SignUpSerializer,
     StudentProfileSerializer,
+    TwoFactorChallengeSerializer,
+    TwoFactorDisableSerializer,
+    TwoFactorStatusSerializer,
+    TwoFactorVerifySerializer,
     UserProfileSerializer,
-    AvatarUploadSerializer,
+    ValidateBackupCodeSerializer,
     save_avatar,
 )
 from .throttles import (

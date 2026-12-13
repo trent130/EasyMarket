@@ -1,28 +1,27 @@
-from rest_framework import viewsets, status
-from rest_framework.decorators import action, api_view, permission_classes
-from rest_framework.response import Response
-from rest_framework.permissions import IsAuthenticated, IsAdminUser, AllowAny
-from django.core.cache import cache
+import logging
+
 from django.conf import settings
+from django.core.cache import cache
 from django.core.mail import send_mail
 from django.template.loader import render_to_string
 from django.utils.html import strip_tags
-from .models import StaticPage, Faq, ContactMessage, Testimonial, FooterLinks, ContactInfo
+from rest_framework import status, viewsets
+from rest_framework.decorators import action, api_view, permission_classes
+from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
+from rest_framework.response import Response
+
+from .models import ContactInfo, ContactMessage, Faq, FooterLinks, StaticPage, Testimonial
 from .serializers import (
-    StaticPageSerializer,
-    FaqSerializer,
-    FaqCategorySerializer,
     ContactMessageSerializer,
-    TestimonialSerializer,
-    SiteSettingsSerializer,
-    NewsletterSubscriptionSerializer,
+    FaqSerializer,
     FeedbackSerializer,
-    MetaTagSerializer,
     FooterDataSerializer,
-    FooterLinksSerializer,
-    ContactInfoSerializer
+    MetaTagSerializer,
+    NewsletterSubscriptionSerializer,
+    SiteSettingsSerializer,
+    StaticPageSerializer,
+    TestimonialSerializer,
 )
-import logging
 
 logger = logging.getLogger(__name__)
 
@@ -238,7 +237,7 @@ class FooterViewSet(viewsets.ViewSet):
     def list(self, request):
         """Get footer data including links and contact info"""
         try:
-            from .models import FooterLinks, ContactInfo, Address
+            from .models import ContactInfo, FooterLinks
 
             # Get footer links grouped by category
             quick_links = FooterLinks.objects.filter(category='quick_links')

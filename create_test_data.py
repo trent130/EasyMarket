@@ -4,6 +4,7 @@ Test script for Products API
 """
 import os
 import sys
+
 import django
 
 # Setup Django
@@ -11,10 +12,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'students.settings')
 django.setup()
 
-from django.contrib.auth import get_user_model
-from users.models import Student
-from products.models import Product, Category
 from decimal import Decimal
+
+from django.contrib.auth import get_user_model
+
+from products.models import Category, Product
+from users.models import Student
 
 User = get_user_model()
 
@@ -105,9 +108,9 @@ def create_test_data():
             print(f"✓ Product already exists: {product.title}")
     
     print("\n✅ Test data created successfully!")
-    print(f"\nTest credentials:")
-    print(f"  Email: test@example.com")
-    print(f"  Password: testpass123")
+    print("\nTest credentials:")
+    print("  Email: test@example.com")
+    print("  Password: testpass123")
     print(f"\nTotal products: {Product.objects.count()}")
     print(f"Total categories: {Category.objects.count()}")
 

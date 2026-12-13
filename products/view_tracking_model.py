@@ -1,7 +1,7 @@
-from django.db import models
-from users.model import CustomUser
-from products.models import Product
 from django.conf import settings
+from django.db import models
+
+from products.models import Product
 
 
 class ProductViewTrack(models.Model):
