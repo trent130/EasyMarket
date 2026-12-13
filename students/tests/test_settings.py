@@ -174,3 +174,36 @@ def test_redis_is_best_effort_but_auth_cache_fails_closed(tmp_path):
     )
     result = _run_settings_code(tmp_path, _PRODUCTION_ENV, code)
     assert result.returncode == 0, result.stderr
+
+
+def _parse_env_file(path):
+    values = {}
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        key, _, value = line.partition('=')
+        values[key.strip()] = value.strip()
+    return values
+
+
+def test_dev_env_example_stays_bootable(tmp_path):
+    # README step: copy .env.example and replace the SECRET_KEY placeholder.
+    values = _parse_env_file(BASE_DIR / '.env.example')
+    values['SECRET_KEY'] = 'dev-secret'
+    assert values['DEBUG'] == 'True'
+    _assert_boots(tmp_path, values)
+
+
+def test_production_env_example_is_complete(tmp_path):
+    # Fill the secrets an operator must provide; everything else must already
+    # be present in the template for a production boot to succeed.
+    values = _parse_env_file(BASE_DIR / '.env.production.example')
+    values.update({
+        'SECRET_KEY': 'prod-secret',
+        'MPESA_CONSUMER_KEY': 'prod-consumer-key',
+        'MPESA_CONSUMER_SECRET': 'prod-consumer-secret',
+        'MPESA_PASSKEY': 'prod-passkey',
+    })
+    assert values['DEBUG'] == 'False'
+    _assert_boots(tmp_path, values)
