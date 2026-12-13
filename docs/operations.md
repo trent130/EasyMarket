@@ -56,3 +56,27 @@ they can still sign in with a backup code and re-enroll their authenticator.
 Set `TWO_FACTOR_ENCRYPTION_KEY` **before** rotating `SECRET_KEY`: rotating
 `SECRET_KEY` invalidates the derived fallback for any secret that was never
 re-encrypted with a dedicated key.
+
+## Redis outage
+
+Redis backs several things with different failure policies:
+
+| Use | Alias / setting | Policy on outage |
+| --- | --- | --- |
+| Sessions | `SESSION_ENGINE` = database | Unaffected: sessions live in the database. |
+| General caching (listings, throttles, M-Pesa token) | `CACHES['default']`, `IGNORE_EXCEPTIONS=True` | Best effort: reads miss, writes are dropped. |
+| Lockout counters, 2FA challenges, TOTP replay guard | `CACHES['security']`, no `IGNORE_EXCEPTIONS` | Fail closed: the API returns 503. |
+| WebSocket channel layer | `CHANNEL_LAYERS` | WebSockets are unavailable until Redis returns. |
+
+Trade-off: failing closed means nobody can sign in - or complete a 2FA
+challenge, even with a backup code - while the security cache is down. But the
+alternative is worse: treating a cache miss as "not locked" would silently
+disable lockout and 2FA replay protection exactly when they matter, and every
+request would still pay a Redis timeout. With the policy above, a Redis outage
+degrades browsing but never weakens authentication, and it never signs anyone
+out (sessions are in the database).
+
+Operationally: keep Redis highly available, monitor it, and do **not** add
+`IGNORE_EXCEPTIONS` to the `security` alias - a silent miss is
+indistinguishable from a clean state.
+

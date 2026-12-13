@@ -8,7 +8,8 @@ more than one worker, configure a shared cache (e.g. Redis) or lockout and
 challenge single-use are only enforced within a worker.
 """
 from django.conf import settings
-from django.core.cache import cache
+
+from .security_cache import security_cache, security_cache_operation
 
 MAX_FAILURES = 5
 FAILURE_WINDOW = 15 * 60  # seconds
@@ -84,20 +85,25 @@ def account_lockout_key(request, identifier):
 
 
 def is_locked_out(key):
-    return bool(cache.get(f'{key}:locked'))
+    # Fail closed: if the cache cannot be read, raise instead of assuming
+    # the account is not locked (AuthBackendUnavailable -> HTTP 503).
+    with security_cache_operation():
+        return bool(security_cache().get(f'{key}:locked'))
 
 
 def record_failure(key):
     """Count one failed attempt and lock the key once the limit is reached."""
     count_key = f'{key}:count'
-    try:
-        count = cache.incr(count_key)
-    except ValueError:
-        cache.set(count_key, 1, FAILURE_WINDOW)
-        count = 1
-    if count >= MAX_FAILURES:
-        cache.set(f'{key}:locked', True, LOCKOUT_DURATION)
+    with security_cache_operation():
+        try:
+            count = security_cache().incr(count_key)
+        except ValueError:
+            security_cache().set(count_key, 1, FAILURE_WINDOW)
+            count = 1
+        if count >= MAX_FAILURES:
+            security_cache().set(f'{key}:locked', True, LOCKOUT_DURATION)
 
 
 def clear_failures(key):
-    cache.delete_many([f'{key}:count', f'{key}:locked'])
+    with security_cache_operation():
+        security_cache().delete_many([f'{key}:count', f'{key}:locked'])
