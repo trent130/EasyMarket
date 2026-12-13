@@ -19,13 +19,9 @@ omit =
     backend/*
     docs/*
     main/*
-    */search.py
     */routing.py
     */forms.py
-    */api.py
     */view_tracking_model.py
-    */views_textbooks.py
-    marketplace/views.py
 
 [report]
 skip_covered = True
