@@ -11,7 +11,7 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from users.permissions import TwoFactorVerified
-from .models import Order
+from .models import Order, Refund
 from .serializers import (
     OrderCreateSerializer,
     OrderDetailSerializer,
@@ -38,6 +38,25 @@ def _active_payment_attempts(order):
     return order.transactions.filter(
         Q(status='refund_pending')
         | Q(status='pending', timestamp__gte=cutoff)
+    )
+
+
+def _queue_refund_after_cancel(order):
+    """Leave a refund request behind when an already-paid order is closed.
+
+    The customer has paid but the order is canceled, so the money must go
+    back. Creating the pending Refund puts it in the admin queue instead of
+    leaving it to manual intervention.
+    """
+    if not order.payment_status:
+        return
+    if Refund.objects.filter(
+        order=order, status__in=['pending', 'approved']
+    ).exists():
+        return
+    Refund.objects.create(
+        order=order,
+        reason='Order canceled after payment; refund required.',
     )
 
 
@@ -132,6 +151,7 @@ class OrderViewSet(viewsets.ModelViewSet):
             order = serializer.save()
             if previous_status != 'canceled' and order.status == 'canceled':
                 order.release_reserved_stock()
+                _queue_refund_after_cancel(order)
 
     @action(detail=True, methods=['post'])
     def cancel(self, request, pk=None):
@@ -155,6 +175,7 @@ class OrderViewSet(viewsets.ModelViewSet):
             order.cancellation_reason = serializer.validated_data['reason']
             order.save(update_fields=['status', 'cancellation_reason'])
             order.release_reserved_stock()
+            _queue_refund_after_cancel(order)
         order.send_cancellation_notification()
         return Response(OrderDetailSerializer(order, context={'request': request}).data)
 
