@@ -1592,3 +1592,159 @@ class TestStrandedPayments:
         # The first charge still pays the order.
         assert order.payment_status is True
         assert order.status == 'pending'
+
+
+def _make_stale(transaction, seconds=25 * 60 * 60):
+    Transaction.objects.filter(pk=transaction.pk).update(
+        timestamp=timezone.now() - timedelta(seconds=seconds)
+    )
+
+
+class TestExpireStalePayments:
+    def test_unreachable_provider_expires_the_attempt_and_cancels_the_order(
+        self, client, auth_client
+    ):
+        from django.core.management import call_command
+
+        user = CustomUserFactory()
+        product = ProductFactory(stock=1)
+        created = auth_client(user).post(
+            '/api/orders/orders/',
+            {
+                'items': [{'product_id': product.id, 'quantity': 1}],
+                'payment_method': 'MPESA',
+            },
+            content_type='application/json',
+        )
+        assert created.status_code == 201
+        order_id = created.json()['id']
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.stk_push.return_value = {
+                'ResponseCode': '0',
+                'MerchantRequestID': 'MR-STALE',
+                'CheckoutRequestID': 'CR-STALE',
+            }
+            payment = auth_client(user).post(
+                '/api/payment/mpesa/',
+                {'phone_number': '254700000000', 'order_id': order_id},
+                content_type='application/json',
+            )
+        assert payment.status_code == 200
+        transaction = Transaction.objects.get(order_id=order_id)
+        _make_stale(transaction)
+
+        # The provider cannot be reached, but after the TTL the attempt is
+        # expired anyway so the order can be canceled and its stock freed.
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.side_effect = Exception('down')
+            call_command('expire_stale_payments')
+
+        transaction.refresh_from_db()
+        order = Order.objects.get(id=order_id)
+        product.refresh_from_db()
+        assert transaction.status == 'failed'
+        assert order.status == 'canceled'
+        assert product.reserved_stock == 0
+
+    def test_provider_completed_is_reconciled_not_expired(self):
+        from django.core.management import call_command
+
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='CR-STALE-OK',
+        )
+        _make_stale(transaction)
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            call_command('expire_stale_payments')
+
+        transaction.refresh_from_db()
+        order.refresh_from_db()
+        assert transaction.status == 'completed'
+        assert order.payment_status is True
+        assert order.status == 'pending'
+
+    def test_fresh_attempt_is_left_alone(self):
+        from django.core.management import call_command
+
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='CR-FRESH',
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            call_command('expire_stale_payments')
+
+        mpesa_client.assert_not_called()
+        transaction.refresh_from_db()
+        order.refresh_from_db()
+        assert transaction.status == 'pending'
+        assert order.status == 'pending'
+
+    @override_settings(PAYMENT_ATTEMPT_TTL_SECONDS=60)
+    def test_settings_ttl_is_honoured(self):
+        from django.core.management import call_command
+
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='CR-SHORT-TTL',
+        )
+        _make_stale(transaction, seconds=120)
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.return_value = 'failed'
+            call_command('expire_stale_payments')
+
+        transaction.refresh_from_db()
+        assert transaction.status == 'failed'
+
+    def test_cancel_is_allowed_when_the_pending_attempt_is_stale(
+        self, client, auth_client
+    ):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, status='pending')
+        transaction = TransactionFactory(user=user, order=order, status='pending')
+        _make_stale(transaction)
+
+        response = auth_client(user).post(
+            f'/api/orders/orders/{order.id}/cancel/',
+            {'reason': 'Changed my mind'},
+            content_type='application/json',
+        )
+
+        assert response.status_code == 200
+        order.refresh_from_db()
+        transaction.refresh_from_db()
+        assert order.status == 'canceled'
+        assert transaction.status == 'failed'
+
+    def test_admin_cancel_is_blocked_by_a_fresh_pending_attempt(
+        self, client, auth_client
+    ):
+        admin = CustomUserFactory(is_staff=True)
+        order = OrderFactory(user=admin, status='pending')
+        TransactionFactory(user=admin, order=order, status='pending')
+
+        response = auth_client(admin).patch(
+            f'/api/orders/orders/{order.id}/',
+            {'status': 'canceled'},
+            content_type='application/json',
+        )
+
+        assert response.status_code == 400
+        order.refresh_from_db()
+        assert order.status == 'pending'
