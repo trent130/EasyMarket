@@ -8,14 +8,33 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt test-requirements.txt constraints.txt ./
+# Runtime dependencies only: test-requirements.txt belongs to CI/dev, not the image.
+COPY requirements.txt constraints.txt ./
 
-RUN pip install --no-cache-dir -r requirements.txt -r test-requirements.txt -c constraints.txt
+RUN pip install --no-cache-dir -r requirements.txt -c constraints.txt
 
 COPY . .
 
-RUN python manage.py collectstatic --noinput --clear 2>/dev/null || true
+# collectstatic imports settings in production mode, so give the build step a
+# throwaway SECRET_KEY plus explicit fallback opt-ins. None of these values are
+# used at runtime: the container must be started with real configuration.
+RUN SECRET_KEY=build-only-collectstatic \
+    ALLOWED_HOSTS=localhost \
+    FRONTEND_URL=http://localhost \
+    CORS_ALLOWED_ORIGINS=http://localhost \
+    ALLOW_SQLITE=1 \
+    ALLOW_IN_MEMORY_CHANNEL_LAYER=1 \
+    python manage.py collectstatic --noinput --clear
+
+# Run as an unprivileged user.
+RUN useradd --create-home --uid 10001 appuser \
+    && chown -R appuser:appuser /app
+USER appuser
 
 EXPOSE 8000
 
-CMD ["sh", "-c", "python manage.py migrate --run-syncdb 2>/dev/null; daphne -b 0.0.0.0 -p 8000 students.asgi:application"]
+# Migrations are a deploy step, not a container start step. Run them once per
+# release before rolling out the new image, e.g.:
+#   docker run --rm --env-file .env easymarket python manage.py migrate
+# See README.md ("Running with Docker") for details.
+CMD ["daphne", "-b", "0.0.0.0", "-p", "8000", "students.asgi:application"]
