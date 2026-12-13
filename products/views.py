@@ -6,6 +6,7 @@ from django.db.models import Avg, F, Count, Sum, Q
 from django.db import models
 from django.db.models import Prefetch
 from marketplace.models import Review
+from django.http import Http404
 from django.shortcuts import get_object_or_404
 from django.core.cache import cache
 from django.conf import settings
@@ -130,8 +131,6 @@ class ProductViewSet(viewsets.ModelViewSet):
         logger.debug(f"Looking up product with value: {lookup_value}")
 
         # Try to get by slug first, then by ID
-        from django.http import Http404
-
         try:
             queryset = self.get_queryset()
             if lookup_value.isdigit():
@@ -156,7 +155,7 @@ class ProductViewSet(viewsets.ModelViewSet):
                 except (ValueError, Http404):
                     logger.error(f"Fallback also failed for {lookup_value}")
                     pass
-            raise Product.DoesNotExist(f"Product with identifier '{lookup_value}' not found")
+            raise Http404(f"Product with identifier '{lookup_value}' not found")
 
     def retrieve(self, request, *args, **kwargs):
         """Retrieve a product with caching and view count increment"""
@@ -196,7 +195,7 @@ class ProductViewSet(viewsets.ModelViewSet):
 
             return Response(serializer.data)
 
-        except Product.DoesNotExist:
+        except Http404:
             lookup_value = self.kwargs.get(self.lookup_url_kwarg or self.lookup_field, 'unknown')
             logger.warning(f"Product not found for: {lookup_value}")
             return Response({
