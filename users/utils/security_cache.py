@@ -9,8 +9,7 @@ Policy and trade-offs: docs/operations.md ("Redis outage").
 """
 from contextlib import contextmanager
 
-from django.conf import settings
-from django.core.cache import cache, caches
+from django.core.cache import caches
 
 
 class AuthBackendUnavailable(Exception):
@@ -18,10 +17,15 @@ class AuthBackendUnavailable(Exception):
 
 
 def security_cache():
-    """Return the auth-critical cache (the 'security' alias when configured)."""
-    if 'security' in settings.CACHES:
-        return caches['security']
-    return cache
+    """Return the auth-critical cache.
+
+    There is deliberately no fallback to the best-effort ``default`` alias: it
+    is configured with ``IGNORE_EXCEPTIONS``, so a Redis outage there would
+    look like "no failures recorded" and quietly disable the lockout. A
+    missing alias raises inside ``security_cache_operation`` and therefore
+    becomes a 503 too.
+    """
+    return caches['security']
 
 
 @contextmanager

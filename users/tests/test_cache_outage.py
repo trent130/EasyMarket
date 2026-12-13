@@ -110,6 +110,15 @@ class TestUtilitiesFailClosed:
         with pytest.raises(AuthBackendUnavailable):
             tf_utils.consume_totp(student, pyotp.TOTP(secret).now())
 
+    def test_missing_security_alias_fails_closed(self, settings):
+        # No silent fallback to the best-effort default cache.
+        settings.CACHES = {
+            'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache'},
+        }
+
+        with pytest.raises(AuthBackendUnavailable):
+            lockout.is_locked_out('auth-lockout:1.2.3.4:user:1')
+
 
 class TestSessionsSurviveOutage:
     def test_sessions_are_database_backed(self):
