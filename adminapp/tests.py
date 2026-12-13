@@ -3,7 +3,6 @@ import pytest
 from adminapp.views import is_staff_or_admin
 from users.models import CustomUser
 
-
 pytestmark = pytest.mark.django_db
 
 

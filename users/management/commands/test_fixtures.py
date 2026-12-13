@@ -1,11 +1,12 @@
-from django.core.management.base import BaseCommand
-from django.core.management import call_command
 from django.contrib.auth import get_user_model
-from users.models import Student
-from products.models import Category, Product
+from django.core.management import call_command
+from django.core.management.base import BaseCommand
+
 from marketplace.models import Cart, Review
 from orders.models import Order
 from payment.models import Transaction
+from products.models import Category, Product
+from users.models import Student
 
 CustomUser = get_user_model()
 

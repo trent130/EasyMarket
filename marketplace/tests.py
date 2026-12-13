@@ -1,13 +1,19 @@
-import pytest
 from decimal import Decimal
-from django.db import IntegrityError
-from marketplace.models import Message, Reaction, Review, Cart, CartItem, WishList
-from tests.factories import (
-    MessageFactory, ReactionFactory, ReviewFactory,
-    CartFactory, CartItemFactory, ProductFactory, CustomUserFactory,
-    CategoryFactory
-)
 
+import pytest
+from django.db import IntegrityError
+
+from marketplace.models import WishList
+from tests.factories import (
+    CartFactory,
+    CartItemFactory,
+    CategoryFactory,
+    CustomUserFactory,
+    MessageFactory,
+    ProductFactory,
+    ReactionFactory,
+    ReviewFactory,
+)
 
 pytestmark = pytest.mark.django_db
 

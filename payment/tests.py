@@ -1,13 +1,15 @@
-import pytest
 from datetime import timedelta
 from decimal import Decimal
 from unittest.mock import patch
+
+import pytest
 from django.core.exceptions import ValidationError
 from django.test import override_settings
 from django.utils import timezone
+
 from orders.models import Order
-from payment.models import PaymentAuditLog, Transaction
 from payment import utils as payment_utils
+from payment.models import PaymentAuditLog, Transaction
 from tests.factories import (
     CustomUserFactory,
     OrderFactory,
@@ -15,7 +17,6 @@ from tests.factories import (
     RefundFactory,
     TransactionFactory,
 )
-
 
 pytestmark = pytest.mark.django_db
 
@@ -1090,6 +1091,7 @@ class TestPaymentAPI:
 
     def test_refund_is_editable_in_django_admin(self):
         from django.contrib import admin
+
         from orders.models import Refund
 
         assert Refund in admin.site._registry

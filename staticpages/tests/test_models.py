@@ -1,10 +1,7 @@
 import pytest
-from staticpages.models import (
-    StaticPage, Faq, ContactMessage, Testimonial,
-    FooterLinks, Address, ContactInfo, Footer
-)
-from tests.factories import CustomUserFactory
 
+from staticpages.models import Address, ContactInfo, ContactMessage, Faq, Footer, FooterLinks, StaticPage, Testimonial
+from tests.factories import CustomUserFactory
 
 pytestmark = pytest.mark.django_db
 
