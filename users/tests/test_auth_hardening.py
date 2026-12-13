@@ -1008,6 +1008,32 @@ class TestAccountLockoutKey:
             request, f'user:{expected_pk}'
         )
 
+    def test_case_variant_bucket_matches_the_account_authenticate_checks(self, rf):
+        import uuid
+
+        # Identifiers that differ only by case: exact matching would check the
+        # username owner while case-insensitive keying punishes the email
+        # owner. Both sides must resolve the same row for every casing.
+        CustomUserFactory(
+            id=uuid.UUID('00000000-0000-0000-0000-000000000001'),
+            username='emailowner',
+            email='Bob@Example.com',
+        )
+        CustomUserFactory(
+            id=uuid.UUID('00000000-0000-0000-0000-000000000002'),
+            username='bob@example.com',
+            email='usernameowner@example.com',
+        )
+        request = rf.get('/')
+
+        resolved = EmailOrUsernameModelBackend().authenticate(
+            request=None, username='bob@example.com', password='testpass123'
+        )
+        assert resolved is not None
+        assert account_lockout_key(request, 'bob@example.com') == lockout_key(
+            request, f'user:{resolved.pk}'
+        )
+
 
 class TestClientIpTrust:
     def test_default_ignores_forwarded_for(self, rf):
