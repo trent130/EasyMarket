@@ -1,15 +1,19 @@
 import base64
 import io
+import logging
 import secrets
 import string
 
 import pyotp
 import qrcode
+from cryptography.fernet import InvalidToken
 from django.conf import settings
 from django.core import signing
 from django.core.cache import cache
 
 from ..models import CustomUser
+
+logger = logging.getLogger(__name__)
 
 ISSUER_NAME = getattr(settings, 'TWO_FACTOR_ISSUER_NAME', 'EasyMarket')
 CHALLENGE_SALT = 'users.two_factor.challenge'
@@ -96,8 +100,20 @@ def consume_totp(student, token):
 
     A code stays valid for its time step (plus the accepted window), so the
     same code must not be accepted twice for the same account.
+
+    When the stored secret cannot be decrypted (every configured encryption
+    key was rotated out) this returns False instead of raising, so callers can
+    still accept a backup code.
     """
-    if not verify_student_totp(student, token):
+    try:
+        verified = verify_student_totp(student, token)
+    except InvalidToken:
+        logger.warning(
+            'TOTP secret for user %s cannot be decrypted; falling back to backup codes',
+            student.user_id,
+        )
+        return False
+    if not verified:
         return False
     key = f'{TOTP_REPLAY_PREFIX}{student.user_id}:{token}'
     # cache.add is a single atomic operation (locmem lock / Redis SETNX).

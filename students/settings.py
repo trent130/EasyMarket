@@ -102,6 +102,14 @@ def _env_flag(name):
     return os.getenv(name, '').strip().lower() in {'1', 'true', 'yes', 'on'}
 
 
+# Key material for encrypting 2FA secrets at rest (users.utils.crypto).
+# Comma-separated list: the first key encrypts new values, every key is tried
+# when decrypting, so a key can be rotated by prepending the new one. When
+# unset, a SECRET_KEY-derived key is used (existing data keeps decrypting
+# either way). See docs/operations.md for the rotation procedure.
+TWO_FACTOR_ENCRYPTION_KEYS = _env_list('TWO_FACTOR_ENCRYPTION_KEY')
+
+
 # Explicit escape hatches for production. Without them, DEBUG=False refuses to
 # fall back silently to SQLite or in-memory channel layers/cache.
 ALLOW_SQLITE = _env_flag('ALLOW_SQLITE')
