@@ -1,5 +1,7 @@
 from django import forms
 from django.contrib import admin
+from django.contrib.admin.options import ActionLocation
+from django.db import transaction as db_transaction
 
 from .models import Order, OrderItem, Refund, ShippingAddress
 from .views import (
@@ -48,31 +50,83 @@ class OrderAdmin(admin.ModelAdmin):
         'payment_date', 'stock_reserved',
     ]
     inlines = [OrderItemInline]
+    actions = ['delete_selected_orders']
+
+    def get_actions(self, request, action_location=ActionLocation.CHANGE_LIST):
+        actions = super().get_actions(request, action_location)
+        # Replaced by delete_selected_orders, which reports what it skipped.
+        actions.pop('delete_selected', None)
+        return actions
+
+    @admin.action(permissions=['delete'], description='Delete selected orders')
+    def delete_selected_orders(self, request, queryset):
+        deleted, skipped = self._delete_guarded(queryset)
+        self.message_user(
+            request,
+            f'{deleted} order(s) deleted; {skipped} skipped '
+            '(payment in progress or refundable).',
+        )
+
+    def _delete_guarded(self, queryset):
+        """Delete only orders the API would also let go of."""
+        deleted = skipped = 0
+        for order in queryset:
+            with db_transaction.atomic():
+                locked = Order.objects.select_for_update().get(pk=order.pk)
+                _expire_stale_attempts(locked)
+                if (
+                    _active_payment_attempts(locked).exists()
+                    or _has_refundable_charge(locked)
+                ):
+                    skipped += 1
+                    continue
+                if locked.status != 'canceled':
+                    locked.release_reserved_stock()
+                locked.delete()
+                deleted += 1
+        return deleted, skipped
+
+    def delete_queryset(self, request, queryset):
+        self._delete_guarded(queryset)
+
+    def delete_model(self, request, obj):
+        with db_transaction.atomic():
+            locked = Order.objects.select_for_update().get(pk=obj.pk)
+            _expire_stale_attempts(locked)
+            if (
+                _active_payment_attempts(locked).exists()
+                or _has_refundable_charge(locked)
+            ):
+                return
+            if locked.status != 'canceled':
+                locked.release_reserved_stock()
+            super().delete_model(request, locked)
 
     def save_model(self, request, obj, form, change):
-        previous_status = None
-        if change:
+        if not change:
+            super().save_model(request, obj, form, change)
+            return
+        with db_transaction.atomic():
+            # Serialise with the cancel API, which locks the same row.
             previous_status = (
-                Order.objects.filter(pk=obj.pk)
+                Order.objects.select_for_update()
+                .filter(pk=obj.pk)
                 .values_list('status', flat=True)
                 .first()
             )
-        super().save_model(request, obj, form, change)
-        if previous_status != 'canceled' and obj.status == 'canceled':
-            _expire_stale_attempts(obj)
-            obj.release_reserved_stock()
-            _queue_refund_after_cancel(obj)
+            super().save_model(request, obj, form, change)
+            if previous_status != 'canceled' and obj.status == 'canceled':
+                _expire_stale_attempts(obj)
+                obj.release_reserved_stock()
+                _queue_refund_after_cancel(obj)
 
     def has_delete_permission(self, request, obj=None):
-        if obj is not None and _has_refundable_charge(obj):
+        if obj is not None and (
+            _active_payment_attempts(obj).exists()
+            or _has_refundable_charge(obj)
+        ):
             return False
         return super().has_delete_permission(request, obj)
-
-    def delete_queryset(self, request, queryset):
-        protected = [
-            order.pk for order in queryset if _has_refundable_charge(order)
-        ]
-        super().delete_queryset(request, queryset.exclude(pk__in=protected))
 
 
 class ShippingAddressAdmin(admin.ModelAdmin):

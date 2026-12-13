@@ -165,6 +165,8 @@ class OrderAdminUpdateSerializer(serializers.ModelSerializer):
     class Meta:
         model = Order
         fields = ['status', 'payment_status', 'payment_date', 'notes']
+        # Money state is written by the payment flows only, never by hand.
+        read_only_fields = ['payment_status', 'payment_date']
 
 
 class OrderCancellationSerializer(serializers.Serializer):

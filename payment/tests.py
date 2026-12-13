@@ -1646,6 +1646,68 @@ class TestStrandedPayments:
             transaction=transaction, action='refund_required'
         ).exists()
 
+    def test_success_callback_for_a_closed_order_keeps_the_receipt(self, client):
+        user = CustomUserFactory()
+        order = OrderFactory(
+            user=user, payment_method='MPESA', status='canceled'
+        )
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='R-CLOSED',
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            response = client.post(
+                '/api/payment/mpesa-callback/',
+                self._success_payload(
+                    'R-CLOSED', transaction.amount, 'R-CLOSED-RECEIPT'
+                ),
+                content_type='application/json',
+            )
+
+        assert response.status_code == 200
+        transaction.refresh_from_db()
+        order.refresh_from_db()
+        assert transaction.status == 'pending'
+        assert transaction.mpesa_receipt == 'R-CLOSED-RECEIPT'
+        assert transaction.refund_required is True
+        assert order.payment_status is False
+
+    def test_reversal_timed_out_description_without_result_type_keeps_claim(
+        self, client
+    ):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_status=True)
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            status='refund_pending',
+            mpesa_receipt='R-TIMED-OUT',
+            reversal_conversation_id='CONV-TIMED-OUT',
+            refund_amount=Decimal('100.00'),
+        )
+
+        response = client.post(
+            '/api/payment/webhooks/mpesa/reversal/',
+            {'Result': {
+                'ConversationID': 'CONV-TIMED-OUT',
+                'TransactionID': 'R-TIMED-OUT',
+                'ResultCode': 1,
+                'ResultDesc': 'The service request timed out.',
+            }},
+            content_type='application/json',
+        )
+
+        assert response.status_code == 200
+        transaction.refresh_from_db()
+        assert transaction.status == 'refund_pending'
+        assert PaymentAuditLog.objects.filter(
+            transaction=transaction, action='refund_timeout'
+        ).exists()
+
     def test_reversal_timeout_keeps_the_claim_for_a_later_success(self, client):
         user = CustomUserFactory()
         order = OrderFactory(user=user, payment_status=True)
