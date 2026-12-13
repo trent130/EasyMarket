@@ -139,4 +139,4 @@ class FooterLinksSerializer(serializers.ModelSerializer):
 class FooterDataSerializer(serializers.Serializer):
     quickLinks = FooterLinksSerializer(many=True)
     categories = FooterLinksSerializer(many=True)
-    contactInfo = ContactInfoSerializer()
+    contactInfo = ContactInfoSerializer(allow_null=True, required=False)
