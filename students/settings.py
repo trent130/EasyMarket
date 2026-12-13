@@ -245,6 +245,23 @@ STATIC_ROOT = BASE_DIR / 'staticfiles'
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / "media"
 
+# Media layout:
+# - MEDIA_ROOT holds public uploads (product images, avatars, ...).
+# - MEDIA_PRIVATE_PREFIX is a sub-directory of MEDIA_ROOT that holds
+#   sensitive uploads (e.g. verification documents). It must NEVER be
+#   served directly: students/urls.py excludes it even in DEBUG, and the
+#   production web server / object storage must only expose MEDIA_URL
+#   without this prefix. Sensitive files are downloaded through
+#   authenticated views instead (e.g. adminapp verification download).
+# - In production Django does not serve media at all; a fronting web
+#   server (or object storage) serves the public part of MEDIA_ROOT.
+#   WhiteNoise only serves STATIC_ROOT.
+# - Ops: `manage.py migrate` runs adminapp migration 0003, which moves
+#   legacy verification documents from the public
+#   verification_documents/ directory into the private prefix and
+#   updates their rows. It is idempotent and safe to re-run on deploy.
+MEDIA_PRIVATE_PREFIX = 'private'
+
 STATICFILES_STORAGE = (
     'django.contrib.staticfiles.storage.StaticFilesStorage'
     if DEBUG
