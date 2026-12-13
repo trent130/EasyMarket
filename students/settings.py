@@ -304,6 +304,10 @@ if DEBUG:
 STATIC_URL = "/static/"
 STATIC_ROOT = BASE_DIR / 'staticfiles'
 
+# Under daphne (used in development via watcher.py) nothing else serves
+# static files, so in DEBUG let WhiteNoise use the staticfiles finders.
+WHITENOISE_USE_FINDERS = DEBUG
+
 # Media locations are deployment configuration: MEDIA_ROOT points at a
 # mounted volume (or any persistent path) so uploads survive redeploys.
 MEDIA_URL = os.getenv('MEDIA_URL') or '/media/'
