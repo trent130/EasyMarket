@@ -20,14 +20,8 @@ omit =
     docs/*
     main/*
     */search.py
-    */mpesa.py
-    */authentication.py
-    */consumers.py
     */routing.py
-    adminapp/*
-    chat/*
     */forms.py
-    */utils.py
     */api.py
     */view_tracking_model.py
     */views_textbooks.py
