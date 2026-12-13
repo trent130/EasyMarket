@@ -98,7 +98,7 @@ class TextbookViewSet(viewsets.ModelViewSet):
         if course_code:
             queryset = queryset.filter(course_code__icontains=course_code)
 
-        return queryset
+        return queryset.with_stats(self.request.user)
 
     def get_permissions(self):
         """Set permissions based on action"""
@@ -199,7 +199,7 @@ class TextbookViewSet(viewsets.ModelViewSet):
         """Lookup textbook by ISBN (newest visible listing)."""
         textbook = Product.objects.visible().filter(
             isbn=isbn
-        ).order_by('-created_at', 'id').first()
+        ).with_stats(request.user).order_by('-created_at', 'id').first()
         if textbook is None:
             return Response(
                 {'error': 'Textbook not found'},

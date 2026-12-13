@@ -556,6 +556,50 @@ class TestReviewViewSetAuthorization:
         assert resp.status_code == 404
 
 
+class TestProductReviewFeed:
+    """``/marketplace/products/<id>/reviews/`` lists that product's reviews."""
+
+    def _url(self, product):
+        return f'/api/marketplace/products/{product.id}/reviews/'
+
+    def test_lists_the_product_reviews_publicly(self, client):
+        product = ProductFactory()
+        other = ProductFactory()
+        review = ReviewFactory(product=product, reviewer=CustomUserFactory())
+        ReviewFactory(product=other, reviewer=CustomUserFactory())
+
+        resp = client.get(self._url(product))
+
+        assert resp.status_code == 200
+        assert [row['id'] for row in resp.json()['results']] == [review.id]
+
+    def test_feed_is_paginated(self, client):
+        product = ProductFactory()
+        for _ in range(12):
+            ReviewFactory(product=product, reviewer=CustomUserFactory())
+
+        body = client.get(self._url(product)).json()
+
+        assert body['count'] == 12
+        assert len(body['results']) == 10
+        assert body['next'] is not None
+
+    def test_mutation_stays_author_only(self, client):
+        product = ProductFactory()
+        author = CustomUserFactory()
+        review = ReviewFactory(product=product, reviewer=author)
+        outsider = CustomUserFactory()
+
+        resp = client.patch(
+            f'/api/marketplace/reviews/{review.pk}/',
+            {'comment': 'Not mine'},
+            content_type='application/json',
+            **_auth(outsider),
+        )
+
+        assert resp.status_code == 404
+
+
 class TestSearchVisibilityAndValidation:
     def test_search_hides_inactive_and_draft_products(self, client):
         user = CustomUserFactory()

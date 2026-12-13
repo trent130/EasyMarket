@@ -1285,7 +1285,9 @@ def analytics_dashboard(request):
                 sales_data.append({
                     'name': entry['month'].strftime('%b'),
                     'sales': rev,
-                    'profit': round(rev * 0.2, 2),
+                    # No cost data is recorded anywhere, so profit is unknown
+                    # rather than revenue times an invented margin.
+                    'profit': None,
                     'orders': entry['orders'],
                 })
         else:
@@ -1296,7 +1298,7 @@ def analytics_dashboard(request):
                 sales_data.append({
                     'name': date.strftime(label_fmt),
                     'sales': rev,
-                    'profit': round(rev * 0.2, 2),
+                    'profit': None,  # no cost data is recorded
                     'orders': day_qs.count(),
                 })
 
