@@ -714,3 +714,39 @@ class TestOrderListFilters:
 
         assert client.get(self.URL, {'start_date': 'not-a-date'}).status_code == 400
         assert client.get(self.URL, {'end_date': '2024-13-40'}).status_code == 400
+
+    def test_page_size_controls_page_length(self, jwt_client_factory):
+        user = CustomUserFactory()
+        for _ in range(3):
+            self._orders(user)
+        client = jwt_client_factory(user)
+
+        resp = client.get(self.URL, {'page_size': 2})
+
+        assert resp.status_code == 200
+        assert resp.json()['count'] == 3
+        assert len(resp.json()['results']) == 2
+
+    def test_admin_can_filter_orders_by_user(self, jwt_client_factory):
+        admin = CustomUserFactory(user_type='admin')
+        customer = CustomUserFactory()
+        wanted = self._orders(customer)
+        self._orders(admin)
+        client = jwt_client_factory(admin)
+
+        resp = client.get(self.URL, {'user': customer.id})
+
+        assert resp.status_code == 200
+        assert [row['id'] for row in resp.json()['results']] == [wanted.id]
+
+    def test_non_admin_user_param_is_ignored(self, jwt_client_factory):
+        user = CustomUserFactory()
+        other = CustomUserFactory()
+        self._orders(user)
+        self._orders(other)
+        client = jwt_client_factory(user)
+
+        resp = client.get(self.URL, {'user': other.id})
+
+        assert resp.status_code == 200
+        assert resp.json()['count'] == 1
