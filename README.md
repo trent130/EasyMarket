@@ -1,67 +1,102 @@
 # EasyMarket
 
-EasyMarket is a student marketplace where students can buy and sell items within their school community.
+EasyMarket is a student-focused marketplace that enables students to buy and sell products within their school community.
+
+The platform provides a dedicated marketplace where students can discover items, connect with sellers, manage listings, and conduct transactions within a familiar community.
 
 ## Features
 
-- CustomUser Registration: Students can create an account to start buying or selling.
-- Item Listing: Sellers can list their items with details and images.
-- Search and Filter: Buyers can search for items and filter results based on categories.
-- Secure Transactions: The platform ensures secure transactions between buyers and sellers.
+* **User Accounts** — Students can register, authenticate, and manage their accounts.
+* **Product Listings** — Sellers can create listings with product details, pricing, categories, and images.
+* **Search & Filtering** — Buyers can search the marketplace and filter products by category.
+* **Buyer & Seller Experience** — Users can browse available products and manage their own listings.
+* **Real-Time Support** — Built with Django Channels and Daphne for asynchronous and real-time functionality.
+* **API Support** — REST API functionality powered by Django REST Framework.
+* **Authentication & Security** — Includes JWT and OTP-related authentication capabilities.
+* **Payment Integration** — Includes support for M-Pesa integration through Daraja.
+
+## Tech Stack
+
+* **Backend:** Python 3.14, Django 6.1
+* **API:** Django REST Framework
+* **ASGI:** Django Channels, Daphne
+* **Database:** SQLite for local development, PostgreSQL in production
+* **Caching / Messaging:** Redis (in-memory fallbacks for local development)
+* **Authentication:** JWT, Django OTP
+* **Payments:** M-Pesa / Daraja
+* **Frontend:** Next.js application in the separate EasyMarket-frontend repository; Django admin and legacy templates for back-office views
+* **Media:** Pillow
 
 ## Getting Started
 
-These instructions will get you a copy of the project up and running on your local machine for development and testing purposes.
-
 ### Prerequisites
-- git config --global http.postBuffer 524288000
 
-- Python 3.14
-- [uv](https://docs.astral.sh/uv/)
-- sql
+* Python 3.14
+* [uv](https://docs.astral.sh/uv/) (recommended) or pip
+* Git
+* PostgreSQL and Redis only if you run with production-like settings (development defaults use SQLite and in-memory channels)
 
 ### Installation
 
-1. Clone the repo
-   ```
-   git clone https://github.com/trent130/Easymarket.git
-   ```
-2. Create a Python 3.14 environment and install packages
-   ```
-   uv venv --python 3.14 easymarket
-   source easymarket/bin/activate
-   uv pip install -r requirements.txt -r test-requirements.txt -c constraints.txt
-   ```
-3. Create local configuration from the example and replace the placeholder
-   `SECRET_KEY` with a random value:
-   ```bash
-   cp .env.example .env
-   python -c "import secrets; print(secrets.token_urlsafe(50))"
-   ```
-   The example ships `DEBUG=True`, which boots with SQLite and in-memory
-   fallbacks. A `DEBUG=False` boot requires the full production configuration
-   described in [Running with Docker](#running-with-docker).
+1. Clone the repository:
 
-## Usage
+```bash
+git clone https://github.com/trent130/EasyMarket.git
+cd EasyMarket
+```
 
-After setting up, run the development server:
+2. Create a Python 3.14 environment and install the pinned dependencies:
+
+```bash
+uv venv --python 3.14 easymarket
+source easymarket/bin/activate
+uv pip install -r requirements.txt -r test-requirements.txt -c constraints.txt
+```
+
+3. Create your local configuration and replace the placeholder `SECRET_KEY` with a random value:
+
+```bash
+cp .env.example .env
+python -c "import secrets; print(secrets.token_urlsafe(50))"
+```
+
+The example ships `DEBUG=True`, which boots with SQLite and in-memory fallbacks. A `DEBUG=False` boot requires the full production configuration described in [Running with Docker](#running-with-docker).
+
+4. Apply database migrations:
+
+```bash
+python manage.py migrate
+```
+
+5. Start the development server:
 
 ```bash
 python manage.py runserver
 ```
 
-For ASGI and WebSocket support, use Daphne instead:
+The application will be available at:
+
+```text
+http://localhost:8000
+```
+
+### Running with Daphne
+
+Because EasyMarket supports ASGI (HTTP and WebSockets), you can also run it with Daphne:
 
 ```bash
 daphne -p 8000 students.asgi:application
 ```
 
-Open your browser and visit `http://localhost:8000/`.
+or use the development auto-reloader:
+
+```bash
+python3 watcher.py
+```
 
 ## Running with Docker
 
-The image runs as an unprivileged user and only serves the application; it
-does **not** migrate the database on start.
+The image runs as an unprivileged user and only serves the application; it does **not** migrate the database on start.
 
 ```bash
 docker build -t easymarket .
@@ -70,34 +105,55 @@ docker run --rm --env-file .env easymarket python manage.py migrate
 docker run --env-file .env -p 8000:8000 easymarket
 ```
 
-With `DEBUG=False` the settings refuse to start unless the production
-configuration is complete: `SECRET_KEY`, `ALLOWED_HOSTS`, `FRONTEND_URL`,
-`CORS_ALLOWED_ORIGINS`, `DB_NAME` (PostgreSQL) and `REDIS_HOST` must be set.
-`ALLOW_SQLITE=1` / `ALLOW_IN_MEMORY_CHANNEL_LAYER=1` are explicit opt-ins for
-the local-dev fallbacks and should not be used in production. Set
-`TRUSTED_PROXY_COUNT` when running behind a reverse proxy so
-`X-Forwarded-Proto` is trusted.
+With `DEBUG=False` the settings refuse to start unless the production configuration is complete: `SECRET_KEY`, `ALLOWED_HOSTS`, `FRONTEND_URL`, `CORS_ALLOWED_ORIGINS`, `DB_NAME` (PostgreSQL) and `REDIS_HOST` must be set. `ALLOW_SQLITE=1` / `ALLOW_IN_MEMORY_CHANNEL_LAYER=1` are explicit opt-ins for the local-dev fallbacks and should not be used in production. Set `TRUSTED_PROXY_COUNT` when running behind a reverse proxy so `X-Forwarded-Proto` is trusted.
+
+## Project Structure
+
+EasyMarket is built around Django's application architecture, separating marketplace functionality, user management, persistence, authentication, and supporting services into maintainable components: `users`, `products`, `marketplace`, `orders`, `payment`, `chat`, `events`, `adminapp`, `staticpages`, with the project configuration in `students/`.
+
+## Testing
+
+See `docs/testing.md` for the exact commands (targeted tests, full suite, linting, coverage, migration check).
 
 ## Contributing
 
-Contributions are what make the open source community such an amazing place to learn, inspire, and create. Any contributions you make are **greatly appreciated**.
+Contributions are welcome.
 
-1. Fork the Project
-2. Create your Feature Branch (`git checkout -b feature/AmazingFeature`)
-3. Commit your Changes (`git commit -m 'Add some AmazingFeature'`)
-4. Push to the Branch (`git push origin feature/AmazingFeature`)
-5. Open a Pull Request
+1. Fork the repository.
+2. Create a feature branch:
+
+```bash
+git checkout -b feature/my-feature
+```
+
+3. Commit your changes:
+
+```bash
+git commit -m "Add my feature"
+```
+
+4. Push your branch:
+
+```bash
+git push origin feature/my-feature
+```
+
+5. Open a pull request.
+
+For larger changes, consider opening an issue first to discuss the proposed implementation.
 
 ## License
 
-Distributed under the MIT License. See `LICENSE` for more information.
+This project is distributed under the MIT License. See the `LICENSE` file for details.
 
-## Contact
+## Author
 
-trent130 - lawrencewafula408@gmail.com - email
+**Lawrence Nyongesa**
 
-Project Link: [https://github.com/trent130/Easymarket.git](https://github.com/trent130/Easymarket.git)
+* GitHub: `trent130`
+* Website: `nyyongesa.me`
+* Email: `nyyongesa@gmail.com`
 
-## Acknowledgements
+## Repository
 
-- [greyworm](http://127.0.0.1:8000)
+EasyMarket is available on GitHub under `trent130/EasyMarket`.
