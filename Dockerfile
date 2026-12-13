@@ -22,6 +22,11 @@ RUN SECRET_KEY=build-only-collectstatic \
     ALLOWED_HOSTS=localhost \
     FRONTEND_URL=http://localhost \
     CORS_ALLOWED_ORIGINS=http://localhost \
+    PAYMENT_HOST=https://localhost \
+    MPESA_ENVIRONMENT=sandbox \
+    MPESA_CONSUMER_KEY=build-only \
+    MPESA_CONSUMER_SECRET=build-only \
+    MPESA_PASSKEY=build-only \
     ALLOW_SQLITE=1 \
     ALLOW_IN_MEMORY_CHANNEL_LAYER=1 \
     python manage.py collectstatic --noinput --clear
