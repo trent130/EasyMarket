@@ -1017,3 +1017,115 @@ class TestProductViewCounter:
         body = client.get(f'/api/products/products/slug/{product.slug}/').json()
 
         assert body['views_count'] == 1
+
+
+def _png_upload(name='product.png'):
+    import io
+
+    from django.core.files.uploadedfile import SimpleUploadedFile
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new('RGB', (2, 2), 'red').save(buffer, format='PNG')
+    return SimpleUploadedFile(name, buffer.getvalue(), content_type='image/png')
+
+
+class TestProductImageRoundtrip:
+    def test_upload_then_delete_removes_the_file(
+        self, client, jwt_client_factory, settings, tmp_path
+    ):
+        from django.core.files.storage import default_storage
+
+        settings.MEDIA_ROOT = tmp_path
+        student = StudentFactory()
+        product = ProductFactory(student=student)
+        client = jwt_client_factory(student.user)
+
+        upload = client.post(
+            '/api/products/products/my-products/upload-image/',
+            {'image': _png_upload()},
+        )
+
+        assert upload.status_code == 201
+        url = upload.json()['url']
+        file_path = url.split('/media/', 1)[-1]
+        assert default_storage.exists(file_path)
+
+        # delete-image only removes files referenced by the seller's product.
+        product.image = file_path
+        product.save(update_fields=['image'])
+
+        delete = client.delete(
+            '/api/products/products/my-products/delete-image/',
+            {'image_url': url},
+            content_type='application/json',
+        )
+
+        assert delete.status_code == 204
+        assert not default_storage.exists(file_path)
+
+    def test_upload_requires_a_student_profile(self, api_client, jwt_client_factory):
+        customer = CustomUserFactory(user_type='customer')
+
+        resp = jwt_client_factory(customer).post(
+            '/api/products/products/my-products/upload-image/',
+            {'image': _png_upload()},
+        )
+
+        assert resp.status_code == 403
+
+
+class TestProductCaching:
+    SEARCH = '/api/products/products/search/'
+
+    def test_anonymous_search_is_cached(self, client):
+        category = CategoryFactory()
+        ProductFactory(category=category)
+
+        first = client.get(self.SEARCH, {'category': category.id})
+        ProductFactory(category=category)
+        second = client.get(self.SEARCH, {'category': category.id})
+
+        assert first.status_code == 200
+        assert second.status_code == 200
+        assert len(second.json()['results']) == len(first.json()['results']) == 1
+
+    def test_authenticated_search_bypasses_the_cache(self, client, jwt_client_factory):
+        category = CategoryFactory()
+        ProductFactory(category=category)
+        client.get(self.SEARCH, {'category': category.id})  # warm the anon entry
+        ProductFactory(category=category)
+
+        resp = jwt_client_factory(CustomUserFactory()).get(
+            self.SEARCH, {'category': category.id}
+        )
+
+        assert resp.status_code == 200
+        assert len(resp.json()['results']) == 2
+
+    def test_different_filters_do_not_share_cache_entries(self, client):
+        cheap = CategoryFactory()
+        other = CategoryFactory()
+        ProductFactory(category=cheap, price=Decimal('10.00'))
+        ProductFactory(category=other, price=Decimal('10.00'))
+
+        by_category = client.get(self.SEARCH, {'category': cheap.id})
+        by_price = client.get(self.SEARCH, {'max_price': '20.00'})
+
+        assert len(by_category.json()['results']) == 1
+        assert len(by_price.json()['results']) == 2
+
+    def test_product_update_invalidates_the_detail_cache(self, client, jwt_client_factory):
+        student = StudentFactory()
+        product = ProductFactory(student=student, title='Old title')
+        detail_url = f'/api/products/products/{product.slug}/'
+        assert client.get(detail_url).json()['title'] == 'Old title'
+
+        update = jwt_client_factory(student.user).patch(
+            detail_url,
+            {'title': 'New title'},
+            content_type='application/json',
+        )
+        assert update.status_code == 200
+
+        assert client.get(detail_url).json()['title'] == 'New title'
