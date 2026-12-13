@@ -97,9 +97,7 @@ class AdminUserCreateSerializer(serializers.Serializer):
     password = serializers.CharField(write_only=True)
     first_name = serializers.CharField(max_length=50, required=False, allow_blank=True, default='')
     last_name = serializers.CharField(max_length=50, required=False, allow_blank=True, default='')
-    user_type = serializers.ChoiceField(
-        choices=ADMIN_MANAGED_USER_TYPES, required=False, default='student'
-    )
+    user_type = serializers.ChoiceField(choices=ADMIN_MANAGED_USER_TYPES)
 
     def validate_username(self, value):
         if CustomUser.objects.filter(username__iexact=value).exists():

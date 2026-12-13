@@ -287,7 +287,7 @@ class SignUpSerializer(serializers.ModelSerializer):
         model = CustomUser
         fields = ['username', 'email', 'first_name', 'last_name', 'password', 'password_confirm', 'user_type']
         extra_kwargs = {
-            'user_type': {'default': 'student'}
+            'user_type': {'default': 'customer'}
         }
 
     def validate(self, data):
@@ -409,8 +409,8 @@ class CurrentUserSerializer(serializers.ModelSerializer):
         model = CustomUser
         fields = [
             'id', 'username', 'first_name', 'last_name', 'full_name', 'email',
-            'user_type', 'user_type_display', 'is_active', 'date_joined',
-            'email_verified', 'avatar',
+            'user_type', 'user_type_display', 'is_active', 'is_staff', 'is_superuser',
+            'date_joined', 'email_verified', 'avatar',
             'bio', 'phone_number', 'university', 'student_id', 'two_factor_enabled',
         ]
         read_only_fields = fields

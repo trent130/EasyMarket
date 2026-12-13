@@ -40,6 +40,9 @@ def create_test_data():
         user.save()
         print(f"✓ Created user: {user.email}")
     else:
+        if user.user_type != 'student':
+            user.user_type = 'student'
+            user.save(update_fields=['user_type'])
         print(f"✓ User already exists: {user.email}")
     
     # Create student profile
