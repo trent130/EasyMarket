@@ -1,0 +1,34 @@
+# Ruff configuration.
+#
+# Linting is scoped to the test suite for now: application modules still carry
+# a backlog of legacy violations (unused imports, bare excepts, mutable class
+# defaults, ...) and cleaning them up is a separate refactor. `include` keeps
+# `ruff check .` green while every test module and the shared test
+# infrastructure is covered.
+line-length = 120
+target-version = "py314"
+
+include = [
+    "conftest.py",
+    "tests/**/*.py",
+    "**/tests.py",
+    "**/test_*.py",
+    "**/tests/**/*.py",
+]
+
+[lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[lint.isort]
+known-first-party = [
+    "adminapp",
+    "chat",
+    "marketplace",
+    "orders",
+    "payment",
+    "products",
+    "staticpages",
+    "students",
+    "tests",
+    "users",
+]
