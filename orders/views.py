@@ -3,6 +3,7 @@ from datetime import date, timedelta
 from django.conf import settings
 from django.db import transaction as db_transaction
 from django.db.models import Count, Q
+from django.db.models.deletion import ProtectedError
 from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework import status, viewsets
@@ -181,15 +182,25 @@ class OrderViewSet(viewsets.ModelViewSet):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
             if _has_refundable_charge(order):
-                # Deleting cascades the Refund rows and drops the payment
-                # evidence: the customer's money must be returned first.
+                # Refunds and payment audit rows are PROTECTed: deleting the
+                # order would drop the payment evidence. The customer's money
+                # must be returned first.
                 return Response(
                     {'error': 'Cannot delete an order with a completed payment; refund it first.'},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
-            if order.status != 'canceled':
-                order.release_reserved_stock()
-            order.delete()
+            try:
+                with db_transaction.atomic():
+                    if order.status != 'canceled':
+                        order.release_reserved_stock()
+                    order.delete()
+            except ProtectedError:
+                # Refund rows are PROTECTed; the savepoint also rolled back
+                # the stock release.
+                return Response(
+                    {'error': 'Cannot delete an order with refund or audit records. Resolve them first.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
         return Response(status=status.HTTP_204_NO_CONTENT)
 
     def perform_update(self, serializer):

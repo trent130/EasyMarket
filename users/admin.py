@@ -1,6 +1,8 @@
 from django.contrib import admin, messages
 from django.contrib.admin.exceptions import NotRegistered
-from django.contrib.admin.options import ActionLocation
+from django.contrib.admin.options import IS_POPUP_VAR, ActionLocation
+from django.http import HttpResponseRedirect
+from django.urls import reverse
 
 from .models import CustomUser, Student, UserProfile
 from .services import (
@@ -56,8 +58,8 @@ class CustomUserAdmin(admin.ModelAdmin):
         if blocked:
             self.message_user(
                 request,
-                f'{blocked} user(s) kept: they have financial history. '
-                'Deactivate or anonymize them instead.',
+                f'{blocked} user(s) kept: protected financial/order records '
+                'exist. Deactivate or anonymize them instead.',
                 messages.WARNING,
             )
 
@@ -65,7 +67,21 @@ class CustomUserAdmin(admin.ModelAdmin):
         try:
             delete_user(obj)
         except ProtectedUserError as exc:
-            self.message_user(request, str(exc), messages.ERROR)
+            # delete_view() reports success after delete_model() no matter
+            # what; response_delete() shows this warning instead.
+            request._protected_user_delete = str(exc)
+
+    def response_delete(self, request, obj_display, obj_id):
+        blocked = getattr(request, '_protected_user_delete', None)
+        if blocked is None or IS_POPUP_VAR in request.POST:
+            return super().response_delete(request, obj_display, obj_id)
+        self.message_user(request, blocked, messages.WARNING)
+        return HttpResponseRedirect(
+            reverse(
+                f'admin:{self.opts.app_label}_{self.opts.model_name}_changelist',
+                current_app=self.admin_site.name,
+            )
+        )
 
     def delete_queryset(self, request, queryset):
         # Same guarantee for any code path that still calls the stock delete.

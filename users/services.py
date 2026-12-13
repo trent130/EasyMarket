@@ -10,6 +10,7 @@ the admin and by code that needs to retire an account:
   (and their foreign keys) stay intact.
 """
 from django.db import transaction
+from django.db.models.deletion import ProtectedError
 
 from .utils.sessions import revoke_user_tokens
 
@@ -47,7 +48,17 @@ def delete_user(user):
             f'User {user.pk} has financial history ({details}) and cannot be '
             'deleted. Deactivate or anonymize the account instead.'
         )
-    user.delete()
+    try:
+        user.delete()
+    except ProtectedError as exc:
+        # E.g. a seller whose product is referenced by order items: the
+        # database refuses the cascade, so report it like any other block
+        # instead of letting the admin 500.
+        raise ProtectedUserError(
+            f'User {user.pk} is referenced by protected records (orders, '
+            'refunds, payments or sold products) and cannot be deleted. '
+            'Deactivate or anonymize the account instead.'
+        ) from exc
 
 
 @transaction.atomic
