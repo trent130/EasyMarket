@@ -57,7 +57,8 @@ def _result_receipt(result):
             continue
         if item.get('Key') in {'ReceiptNo', 'MpesaReceiptNumber'}:
             value = item.get('Value')
-            return str(value) if value else None
+            # Same bound as Transaction.mpesa_receipt.
+            return str(value)[:50] if value else None
     return None
 
 
@@ -97,6 +98,10 @@ class MpesaClient:
         self.access_token_url = MPESA_AUTH_URL
         self.stk_push_url = MPESA_STK_PUSH_URL
         self.query_url = MPESA_QUERY_URL
+        # The provider's own receipt from the last status query, when Daraja
+        # sent one. Callback-body receipts must not be treated as confirmed
+        # unless they match it.
+        self.last_receipt = None
         # Get access token on initialization
         self.access_token = self._get_access_token()
 
@@ -215,9 +220,10 @@ class MpesaClient:
             )
             response.raise_for_status()
             result = response.json()
+            self.last_receipt = _result_receipt(result)
             return {
                 'status': map_result_code(result.get('ResultCode')),
-                'receipt': _result_receipt(result),
+                'receipt': self.last_receipt,
             }
         except requests.exceptions.RequestException as e:
             logger.error(f"Payment status check error: {str(e)}")

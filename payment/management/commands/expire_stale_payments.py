@@ -112,8 +112,13 @@ class Command(BaseCommand):
         now = timezone.now()
         max_age = getattr(
             settings,
-            'PAYMENT_UNVERIFIED_RETRY_SECONDS',
+            'PAYMENT_UNVERIFIED_RETRY_MAX_AGE_SECONDS',
             UNVERIFIED_RETRY_MAX_AGE_SECONDS,
+        )
+        retry_interval = getattr(
+            settings,
+            'PAYMENT_UNVERIFIED_RETRY_INTERVAL_SECONDS',
+            UNVERIFIED_RETRY_INTERVAL_SECONDS,
         )
         candidates = Transaction.objects.filter(
             status='failed', audit_logs__action='unverified_success'
@@ -146,7 +151,7 @@ class Command(BaseCommand):
             ).first()
             if last_retry is not None and (
                 now - last_retry.created_at
-            ).total_seconds() < UNVERIFIED_RETRY_INTERVAL_SECONDS:
+            ).total_seconds() < retry_interval:
                 continue
             provider_status = _query_provider_status(attempt)
             if provider_status == 'completed':
@@ -166,6 +171,19 @@ class Command(BaseCommand):
                     )
                 if done:
                     reconciled += 1
+                else:
+                    # The provider says it was paid but nothing could be
+                    # applied (duplicate, already settled): close the retry
+                    # so it is not queried forever.
+                    PaymentAuditLog.objects.create(
+                        transaction=attempt,
+                        order=attempt.order,
+                        action='unverified_success_closed',
+                        details={
+                            'provider_status': provider_status,
+                            'reason': 'not_applied',
+                        },
+                    )
             elif provider_status == 'failed':
                 # Definitive answer: the money was not taken. Keep the audit
                 # trail so this attempt is not queried forever.
