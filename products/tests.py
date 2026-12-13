@@ -4,7 +4,7 @@ import pytest
 from django.core.exceptions import ValidationError
 
 from products.models import Product
-from products.serializers import ProductVariantSerializer
+from products.serializers import ProductDetailSerializer, ProductListSerializer, ProductVariantSerializer
 from tests.factories import CategoryFactory, ProductFactory, ProductVariantFactory, StudentFactory
 
 pytestmark = pytest.mark.django_db
@@ -168,6 +168,95 @@ class TestProductProperties:
     def test_review_count_no_reviews(self):
         p = ProductFactory()
         assert p.review_count == 0
+
+
+class TestProductStatusFields:
+    """Read-only is_active / is_draft / status fields used by the my-products page."""
+
+    def test_list_status_active(self):
+        product = ProductFactory(is_active=True, is_draft=False, stock=5)
+        data = ProductListSerializer(product).data
+        assert data['is_active'] is True
+        assert data['is_draft'] is False
+        assert data['status'] == 'active'
+
+    def test_list_status_sold_when_out_of_stock(self):
+        product = ProductFactory(stock=0)
+        assert ProductListSerializer(product).data['status'] == 'sold'
+
+    def test_list_status_draft(self):
+        product = ProductFactory(is_draft=True)
+        assert ProductListSerializer(product).data['status'] == 'draft'
+
+    def test_list_status_inactive(self):
+        product = ProductFactory(is_active=False)
+        assert ProductListSerializer(product).data['status'] == 'inactive'
+
+    def test_status_precedence_sold_over_draft(self):
+        product = ProductFactory(stock=0, is_draft=True)
+        assert ProductListSerializer(product).data['status'] == 'sold'
+
+    def test_status_precedence_draft_over_inactive(self):
+        product = ProductFactory(is_draft=True, is_active=False)
+        assert ProductListSerializer(product).data['status'] == 'draft'
+
+    def test_detail_exposes_status_fields(self):
+        product = ProductFactory(is_active=False, is_draft=False, stock=3)
+        data = ProductDetailSerializer(product).data
+        assert data['is_active'] is False
+        assert data['is_draft'] is False
+        assert data['status'] == 'inactive'
+
+    def test_detail_status_draft(self):
+        product = ProductFactory(is_draft=True)
+        assert ProductDetailSerializer(product).data['status'] == 'draft'
+
+    def test_list_status_fields_are_read_only(self):
+        product = ProductFactory(is_active=True, is_draft=False, stock=5)
+        serializer = ProductListSerializer(
+            product,
+            data={'is_active': False, 'is_draft': True, 'status': 'sold'},
+            partial=True,
+        )
+        assert serializer.is_valid(), serializer.errors
+        serializer.save()
+        product.refresh_from_db()
+        assert product.is_active is True
+        assert product.is_draft is False
+        assert product.stock == 5
+
+    def test_detail_status_fields_are_read_only(self):
+        product = ProductFactory(is_active=True, is_draft=False, stock=5)
+        serializer = ProductDetailSerializer(
+            product,
+            data={'is_active': False, 'is_draft': True, 'status': 'sold'},
+            partial=True,
+        )
+        assert serializer.is_valid(), serializer.errors
+        serializer.save()
+        product.refresh_from_db()
+        assert product.is_active is True
+        assert product.is_draft is False
+        assert product.stock == 5
+
+    def test_my_products_api_exposes_status(self, client, jwt_client_factory):
+        student = StudentFactory()
+        ProductFactory(student=student, title="Available", is_active=True, is_draft=False, stock=3)
+        ProductFactory(student=student, title="Sold Out", is_active=True, is_draft=False, stock=0)
+        ProductFactory(student=student, title="Unpublished", is_active=True, is_draft=True, stock=3)
+        ProductFactory(student=student, title="Hidden", is_active=False, is_draft=False, stock=3)
+        client = jwt_client_factory(student.user)
+
+        resp = client.get("/api/products/products/my-products/")
+
+        assert resp.status_code == 200
+        by_title = {item['title']: item for item in resp.json()['results']}
+        assert by_title['Available']['status'] == 'active'
+        assert by_title['Sold Out']['status'] == 'sold'
+        assert by_title['Unpublished']['status'] == 'draft'
+        assert by_title['Hidden']['status'] == 'inactive'
+        assert by_title['Hidden']['is_active'] is False
+        assert by_title['Unpublished']['is_draft'] is True
 
 
 class TestProductAPI:
