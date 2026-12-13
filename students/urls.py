@@ -43,4 +43,5 @@ urlpatterns = [
     path('api/admin/', include('adminapp.urls')),
     path('api/users/', include('users.urls')),
     path('api/chat/', include('chat.urls')),
+    path('api/calendar/', include('events.urls')),
 ]
