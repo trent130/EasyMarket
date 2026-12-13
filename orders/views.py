@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import date, timedelta
 
 from django.conf import settings
 from django.db import transaction as db_transaction
@@ -77,6 +77,14 @@ def _queue_refund_after_cancel(order):
     )
 
 
+def _parse_iso_date(value, field):
+    """Parse an ISO date query parameter, rejecting malformed input with 400."""
+    try:
+        return date.fromisoformat(value)
+    except (TypeError, ValueError):
+        raise ValidationError({field: 'Expected an ISO date (YYYY-MM-DD).'})
+
+
 def _expire_stale_attempts(order):
     """Fail pending attempts past the TTL so the order can be closed.
 
@@ -98,13 +106,41 @@ class OrderViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated, TwoFactorVerified]
 
     def get_queryset(self):
-        return (
+        queryset = (
             Order.objects
             .filter(user=self.request.user)
             .select_related('user', 'shipping_address')
             .prefetch_related('items__product')
             .order_by('-created_at')
         )
+        params = self.request.query_params
+
+        status_filter = params.get('status')
+        if status_filter:
+            if status_filter not in {choice for choice, _ in Order.STATUS_CHOICES}:
+                raise ValidationError({'status': 'Unknown order status.'})
+            queryset = queryset.filter(status=status_filter)
+
+        search = params.get('search')
+        if search:
+            queryset = queryset.filter(
+                Q(reference__icontains=search)
+                | Q(items__product__title__icontains=search)
+            ).distinct()
+
+        start_date = params.get('start_date')
+        if start_date:
+            queryset = queryset.filter(
+                created_at__date__gte=_parse_iso_date(start_date, 'start_date')
+            )
+
+        end_date = params.get('end_date')
+        if end_date:
+            queryset = queryset.filter(
+                created_at__date__lte=_parse_iso_date(end_date, 'end_date')
+            )
+
+        return queryset
 
     def get_serializer_class(self):
         if self.action == 'create':
