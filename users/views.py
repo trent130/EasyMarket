@@ -914,7 +914,9 @@ class CustomTokenRefreshSerializer(TokenRefreshSerializer):
             except Exception:
                 new_jti = None
             if new_jti:
-                UserSession.objects.filter(jti=old_jti).update(jti=new_jti)
+                UserSession.objects.filter(jti=old_jti).update(
+                    jti=new_jti, last_active=timezone.now()
+                )
         return data
 
 
