@@ -4,9 +4,11 @@ from datetime import datetime
 
 import requests
 from django.conf import settings
+from django.core.cache import cache
 from requests.auth import HTTPBasicAuth
 
 from .config import (
+    CACHE_SETTINGS,
     MPESA_AUTH_URL,
     MPESA_QUERY_URL,
     MPESA_REVERSAL_URL,
@@ -31,7 +33,24 @@ class MpesaClient:
         self.access_token = self._get_access_token()
 
     def _get_access_token(self):
-        """Get OAuth access token from Safaricom"""
+        """Get the OAuth access token, reusing a cached one when possible.
+
+        Daraja tokens are valid for about an hour, so fetching a new one for
+        every client instance would add a request to each payment action and
+        invite rate limiting. Any cache failure (e.g. Redis down) falls back
+        to fetching a fresh token instead of breaking payments.
+        """
+        cache_key = CACHE_SETTINGS['access_token_key']
+        try:
+            cached = cache.get(cache_key)
+        except Exception:
+            logger.warning(
+                'M-Pesa token cache unavailable; fetching a fresh token',
+                exc_info=True,
+            )
+            cached = None
+        if cached:
+            return cached
         try:
             response = requests.get(
                 self.access_token_url,
@@ -43,10 +62,22 @@ class MpesaClient:
             )
             response.raise_for_status()
             result = response.json()
-            return result.get('access_token')
+            token = result.get('access_token')
         except requests.exceptions.RequestException as e:
             logger.error(f"Error getting access token: {str(e)}")
             raise
+        if token:
+            try:
+                cache.set(
+                    cache_key,
+                    token,
+                    CACHE_SETTINGS['access_token_timeout'],
+                )
+            except Exception:
+                logger.warning(
+                    'Could not cache the M-Pesa access token', exc_info=True
+                )
+        return token
 
     def _generate_password(self):
         """Generate password for STK push"""
