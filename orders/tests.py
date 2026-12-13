@@ -319,6 +319,20 @@ class TestOrderAPI:
         )
         assert resp.status_code == 200
 
+    def test_cancel_paid_order_queues_a_refund(self, client):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, status="pending", payment_status=True)
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(user)
+        resp = client.post(
+            f"/api/orders/orders/{order.id}/cancel/",
+            {"reason": "Changed my mind"},
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {token}"
+        )
+        assert resp.status_code == 200
+        assert Refund.objects.filter(order=order, status='pending').exists()
+
     def test_cancel_shipped_order(self, client):
         user = CustomUserFactory()
         order = OrderFactory(user=user, status="shipped")
