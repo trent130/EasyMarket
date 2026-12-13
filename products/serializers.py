@@ -91,6 +91,9 @@ def product_status(product):
 class ProductListSerializer(serializers.ModelSerializer):
     category_name = serializers.CharField(source='category.name', read_only=True)
     student_name = serializers.CharField(source='student.user.username', read_only=True)
+    # CustomUser id of the seller, for actions (chat) that resolve users by
+    # account id rather than by Student profile id.
+    seller_user_id = serializers.UUIDField(source='student.user_id', read_only=True)
     average_rating = serializers.FloatField(read_only=True)
     is_wishlisted = serializers.SerializerMethodField()
     available_stock = serializers.IntegerField(read_only=True)
@@ -106,7 +109,7 @@ class ProductListSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'title', 'slug', 'price', 'category',
             'category_name', 'image_url', 'student', 'student_name',
-            'average_rating', 'is_wishlisted', 'available_stock',
+            'seller_user_id', 'average_rating', 'is_wishlisted', 'available_stock',
             'condition', 'created_at', 'total_sales', 'has_variants',
             'is_active', 'is_draft', 'status',
         ]
@@ -144,6 +147,7 @@ class ProductListSerializer(serializers.ModelSerializer):
 class ProductDetailSerializer(serializers.ModelSerializer):
     category = CategorySerializer()
     student = serializers.SerializerMethodField()
+    seller_user_id = serializers.UUIDField(source='student.user_id', read_only=True)
     reviews = serializers.SerializerMethodField()
     is_wishlisted = serializers.SerializerMethodField()
     available_stock = serializers.IntegerField(read_only=True)
@@ -159,7 +163,7 @@ class ProductDetailSerializer(serializers.ModelSerializer):
         model = Product
         fields = [
             'id', 'title', 'slug', 'description', 'price',
-            'category', 'image_url', 'student', 'reviews',
+            'category', 'image_url', 'student', 'seller_user_id', 'reviews',
             'is_wishlisted', 'available_stock', 'condition',
             'created_at', 'updated_at', 'related_products',
             'views_count', 'variants', 'statistics',
