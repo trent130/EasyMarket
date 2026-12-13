@@ -135,9 +135,17 @@ def is_path_protected(path):
 # configure a shared cache (Redis) when running multiple workers.
 
 def create_challenge_token(user):
-    """Create a signed, short-lived, single-use token bound to ``user``."""
+    """Create a signed, short-lived, single-use token bound to ``user``.
+
+    The payload records the user's ``token_version`` so a challenge issued
+    before a password reset (or any session revocation) cannot be redeemed
+    after it.
+    """
     jti = secrets.token_urlsafe(16)
-    token = signing.dumps({'uid': str(user.pk), 'jti': jti}, salt=CHALLENGE_SALT)
+    token = signing.dumps(
+        {'uid': str(user.pk), 'jti': jti, 'ver': user.token_version},
+        salt=CHALLENGE_SALT,
+    )
     with security_cache_operation():
         security_cache().set(f'{CHALLENGE_CACHE_PREFIX}{jti}', str(user.pk), CHALLENGE_MAX_AGE)
     return token
@@ -166,6 +174,10 @@ def get_challenge_user(token):
         return None, None
     user = CustomUser.objects.filter(pk=uid, is_active=True).first()
     if user is None:
+        return None, None
+    # A token minted before a password reset / logout carries an older
+    # token_version and must not be redeemable any more.
+    if payload.get('ver', 0) != (user.token_version or 0):
         return None, None
     return user, jti
 
