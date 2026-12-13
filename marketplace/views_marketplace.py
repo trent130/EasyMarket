@@ -391,7 +391,9 @@ class WishListViewSet(viewsets.ModelViewSet):
     def list(self, request):
         """Get user's wishlist with products and seller information"""
         try:
-            wishlist, created = WishList.objects.get_or_create(user=request.user)
+            wishlist, created = WishList.objects.prefetch_related(
+                Prefetch('products', queryset=Product.objects.with_stats(request.user))
+            ).get_or_create(user=request.user)
             serializer = self.get_serializer(wishlist, context={'request': request})
             return Response(serializer.data)
         except Exception as e:
@@ -680,7 +682,20 @@ class ReviewViewSet(viewsets.ModelViewSet):
     serializer_class = ReviewSerializer
     permission_classes = [IsAuthenticated, IsReviewAuthorOrReadOnly]
 
+    def get_permissions(self):
+        # The per-product review feed is public; everything else, and every
+        # mutation, stays behind authentication.
+        if self.action == 'list' and self.kwargs.get('product_id') is not None:
+            return [permissions.AllowAny()]
+        return [permission() for permission in self.permission_classes]
+
     def get_queryset(self):
+        product_id = self.kwargs.get('product_id')
+        if self.action == 'list' and product_id is not None:
+            return Review.objects.filter(
+                product_id=product_id,
+                product__is_active=True,
+            ).select_related('reviewer').order_by('-timestamp')
         return Review.objects.filter(
             Q(reviewer=self.request.user) |
             Q(product__student__user=self.request.user)
