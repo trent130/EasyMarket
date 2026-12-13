@@ -143,13 +143,11 @@ class TestPaymentAPI:
         resp = client.get("/api/payment/transactions/")
         assert resp.status_code == 401
 
-    def test_list_authenticated(self, client):
+    def test_list_authenticated(self, client, auth_client):
         user = CustomUserFactory()
-        from rest_framework_simplejwt.tokens import AccessToken
-        token = AccessToken.for_user(user)
+        client = auth_client(user)
         resp = client.get(
             "/api/payment/transactions/",
-            HTTP_AUTHORIZATION=f"Bearer {token}"
         )
         assert resp.status_code == 200
 
@@ -157,13 +155,11 @@ class TestPaymentAPI:
         resp = client.get("/api/payment/transactions/history/")
         assert resp.status_code == 401
 
-    def test_history_authenticated(self, client):
+    def test_history_authenticated(self, client, auth_client):
         user = CustomUserFactory()
-        from rest_framework_simplejwt.tokens import AccessToken
-        token = AccessToken.for_user(user)
+        client = auth_client(user)
         resp = client.get(
             "/api/payment/transactions/history/",
-            HTTP_AUTHORIZATION=f"Bearer {token}"
         )
         assert resp.status_code == 200
 
@@ -171,29 +167,26 @@ class TestPaymentAPI:
         resp = client.get("/api/payment/transactions/1/receipt/")
         assert resp.status_code == 401
 
-    def test_verify_payment_validation(self, client):
+    def test_verify_payment_validation(self, client, auth_client):
         user = CustomUserFactory()
-        from rest_framework_simplejwt.tokens import AccessToken
-        token = AccessToken.for_user(user)
+        client = auth_client(user)
         resp = client.post(
             "/api/payment/verify/",
             {},
             content_type="application/json",
-            HTTP_AUTHORIZATION=f"Bearer {token}"
         )
         assert resp.status_code == 400
 
-    def test_refund_nonexistent_transaction(self, client):
+    def test_refund_nonexistent_transaction(self, client, auth_client):
         admin = CustomUserFactory(is_staff=True)
-        response = client.post(
+        response = auth_client(admin).post(
             "/api/payment/transactions/does-not-exist/refund/",
             {"reason": "Defective"},
             content_type="application/json",
-            **self._auth_headers(admin),
         )
         assert response.status_code == 404
 
-    def test_refund_requires_admin(self, client):
+    def test_refund_requires_admin(self, client, auth_client):
         user = CustomUserFactory()
         order = OrderFactory(user=user, payment_status=True)
         RefundFactory(order=order, status='approved')
@@ -202,11 +195,10 @@ class TestPaymentAPI:
         )
 
         with patch('payment.views.MpesaClient') as mpesa_client:
-            response = client.post(
+            response = auth_client(user).post(
                 f'/api/payment/transactions/{transaction.transaction_id}/refund/',
                 {'reason': 'Defective item'},
                 content_type='application/json',
-                **self._auth_headers(user),
             )
 
         assert response.status_code == 403
@@ -214,7 +206,7 @@ class TestPaymentAPI:
         transaction.refresh_from_db()
         assert transaction.status == 'completed'
 
-    def test_refund_requires_an_approved_refund_record(self, client):
+    def test_refund_requires_an_approved_refund_record(self, client, auth_client):
         admin = CustomUserFactory(is_staff=True)
         order = OrderFactory(user=admin, payment_status=True)
         RefundFactory(order=order, status='pending')
@@ -223,11 +215,10 @@ class TestPaymentAPI:
         )
 
         with patch('payment.views.MpesaClient') as mpesa_client:
-            response = client.post(
+            response = auth_client(admin).post(
                 f'/api/payment/transactions/{transaction.transaction_id}/refund/',
                 {'reason': 'Defective item'},
                 content_type='application/json',
-                **self._auth_headers(admin),
             )
 
         assert response.status_code == 400
@@ -235,7 +226,7 @@ class TestPaymentAPI:
         transaction.refresh_from_db()
         assert transaction.status == 'completed'
 
-    def test_refund_is_finalised_by_the_reversal_callback(self, client):
+    def test_refund_is_finalised_by_the_reversal_callback(self, client, auth_client):
         admin = CustomUserFactory(is_staff=True)
         order = OrderFactory(user=admin, payment_status=True)
         RefundFactory(order=order, status='approved')
@@ -252,11 +243,10 @@ class TestPaymentAPI:
                 'refund_id': 'CONV-1',
                 'conversation_id': 'CONV-1',
             }
-            response = client.post(
+            response = auth_client(admin).post(
                 f'/api/payment/transactions/{transaction.transaction_id}/refund/',
                 {'reason': 'Defective item'},
                 content_type='application/json',
-                **self._auth_headers(admin),
             )
 
         assert response.status_code == 202
@@ -292,7 +282,7 @@ class TestPaymentAPI:
         )
         assert audit.details['conversation_id'] == 'CONV-1'
 
-    def test_refund_rejected_by_provider_keeps_state(self, client):
+    def test_refund_rejected_by_provider_keeps_state(self, client, auth_client):
         admin = CustomUserFactory(is_staff=True)
         order = OrderFactory(user=admin, payment_status=True)
         RefundFactory(order=order, status='approved')
@@ -305,11 +295,10 @@ class TestPaymentAPI:
                 'success': False,
                 'message': 'Reversal rejected',
             }
-            response = client.post(
+            response = auth_client(admin).post(
                 f'/api/payment/transactions/{transaction.transaction_id}/refund/',
                 {'reason': 'Defective item'},
                 content_type='application/json',
-                **self._auth_headers(admin),
             )
 
         assert response.status_code == 400
@@ -321,7 +310,7 @@ class TestPaymentAPI:
             transaction=transaction, action='refund_confirmed'
         ).exists()
 
-    def test_refund_requires_a_stored_mpesa_receipt(self, client):
+    def test_refund_requires_a_stored_mpesa_receipt(self, client, auth_client):
         admin = CustomUserFactory(is_staff=True)
         order = OrderFactory(user=admin, payment_status=True)
         RefundFactory(order=order, status='approved')
@@ -330,11 +319,10 @@ class TestPaymentAPI:
         )
 
         with patch('payment.views.MpesaClient') as mpesa_client:
-            response = client.post(
+            response = auth_client(admin).post(
                 f'/api/payment/transactions/{transaction.transaction_id}/refund/',
                 {'reason': 'Defective item'},
                 content_type='application/json',
-                **self._auth_headers(admin),
             )
 
         assert response.status_code == 400
@@ -342,7 +330,7 @@ class TestPaymentAPI:
         transaction.refresh_from_db()
         assert transaction.status == 'completed'
 
-    def test_concurrent_refund_is_claimed_once(self, client):
+    def test_concurrent_refund_is_claimed_once(self, client, auth_client):
         admin = CustomUserFactory(is_staff=True)
         order = OrderFactory(user=admin, payment_status=True)
         RefundFactory(order=order, status='approved')
@@ -356,26 +344,25 @@ class TestPaymentAPI:
                 'success': True,
                 'conversation_id': 'CONV-1',
             }
-            first = client.post(
+            first = auth_client(admin).post(
                 url, {'reason': 'Defective'},
-                content_type='application/json', **self._auth_headers(admin),
+                content_type='application/json',
             )
-            second = client.post(
+            second = auth_client(admin).post(
                 url, {'reason': 'Defective'},
-                content_type='application/json', **self._auth_headers(admin),
+                content_type='application/json',
             )
 
         assert first.status_code == 202
         assert second.status_code == 400
         assert mpesa_client.return_value.process_refund.call_count == 1
 
-    def test_receipt_exposes_the_serializer_contract(self, client):
+    def test_receipt_exposes_the_serializer_contract(self, client, auth_client):
         user = CustomUserFactory()
         transaction = TransactionFactory(user=user, status='completed')
 
-        response = client.get(
+        response = auth_client(user).get(
             f'/api/payment/transactions/{transaction.transaction_id}/receipt/',
-            **self._auth_headers(user),
         )
 
         assert response.status_code == 200
@@ -384,27 +371,21 @@ class TestPaymentAPI:
         assert response.data['customer_name'] == user.full_name
         assert response.data['payment_method_details']['type'] == 'M-Pesa'
 
-    def _auth_headers(self, user):
-        from rest_framework_simplejwt.tokens import AccessToken
-        token = AccessToken.for_user(user)
-        return {'HTTP_AUTHORIZATION': f'Bearer {token}'}
-
-    def test_mpesa_initiation_rejects_another_users_order(self, client):
+    def test_mpesa_initiation_rejects_another_users_order(self, client, auth_client):
         user = CustomUserFactory()
         order = OrderFactory(user=CustomUserFactory(), payment_method='MPESA')
 
         with patch('payment.views.MpesaClient') as mpesa_client:
-            response = client.post(
+            response = auth_client(user).post(
                 '/api/payment/mpesa/',
                 {'phone_number': '254700000000', 'order_id': order.id},
                 content_type='application/json',
-                **self._auth_headers(user),
             )
 
         assert response.status_code == 400
         mpesa_client.assert_not_called()
 
-    def test_mpesa_initiation_returns_canonical_pending_response(self, client):
+    def test_mpesa_initiation_returns_canonical_pending_response(self, client, auth_client):
         user = CustomUserFactory()
         order = OrderFactory(user=user, payment_method='MPESA')
 
@@ -414,11 +395,10 @@ class TestPaymentAPI:
                 'MerchantRequestID': 'MR-1',
                 'CheckoutRequestID': 'CR-1',
             }
-            response = client.post(
+            response = auth_client(user).post(
                 '/api/payment/mpesa/',
                 {'phone_number': '254700000000', 'order_id': order.id},
                 content_type='application/json',
-                **self._auth_headers(user),
             )
 
         assert response.status_code == 200
@@ -430,7 +410,7 @@ class TestPaymentAPI:
         assert response.data['checkout_request_id'] == 'CR-1'
         assert response.data['status'] == 'pending'
 
-    def test_payment_verification_rejects_another_users_transaction(self, client):
+    def test_payment_verification_rejects_another_users_transaction(self, client, auth_client):
         owner = CustomUserFactory()
         attacker = CustomUserFactory()
         order = OrderFactory(user=owner, payment_method='MPESA')
@@ -441,20 +421,19 @@ class TestPaymentAPI:
         )
 
         with patch('payment.views.MpesaClient') as mpesa_client:
-            response = client.post(
+            response = auth_client(attacker).post(
                 '/api/payment/verify/',
                 {
                     'transaction_id': transaction.transaction_id,
                     'order_id': order.id,
                 },
                 content_type='application/json',
-                **self._auth_headers(attacker),
             )
 
         assert response.status_code == 404
         mpesa_client.assert_not_called()
 
-    def test_payment_verification_pending_is_lowercase(self, client):
+    def test_payment_verification_pending_is_lowercase(self, client, auth_client):
         user = CustomUserFactory()
         order = OrderFactory(user=user, payment_method='MPESA')
         transaction = TransactionFactory(
@@ -465,14 +444,13 @@ class TestPaymentAPI:
 
         with patch('payment.views.MpesaClient') as mpesa_client:
             mpesa_client.return_value.check_payment_status.return_value = 'PENDING'
-            response = client.post(
+            response = auth_client(user).post(
                 '/api/payment/verify/',
                 {
                     'transaction_id': transaction.transaction_id,
                     'order_id': order.id,
                 },
                 content_type='application/json',
-                **self._auth_headers(user),
             )
 
         assert response.status_code == 200
@@ -482,7 +460,7 @@ class TestPaymentAPI:
         assert transaction.status == 'pending'
         assert order.payment_status is False
 
-    def test_stale_pending_payment_asks_the_provider_before_failing(self, client):
+    def test_stale_pending_payment_asks_the_provider_before_failing(self, client, auth_client):
         user = CustomUserFactory()
         order = OrderFactory(user=user, payment_method='MPESA')
         transaction = TransactionFactory(
@@ -497,14 +475,13 @@ class TestPaymentAPI:
 
         with patch('payment.views.MpesaClient') as mpesa_client:
             mpesa_client.return_value.check_payment_status.return_value = 'completed'
-            response = client.post(
+            response = auth_client(user).post(
                 '/api/payment/verify/',
                 {
                     'transaction_id': transaction.transaction_id,
                     'order_id': order.id,
                 },
                 content_type='application/json',
-                **self._auth_headers(user),
             )
 
         assert response.status_code == 200
@@ -514,7 +491,7 @@ class TestPaymentAPI:
         assert transaction.status == 'completed'
         assert order.payment_status is True
 
-    def test_stale_pending_payment_stays_pending_when_provider_is_unreachable(self, client):
+    def test_stale_pending_payment_stays_pending_when_provider_is_unreachable(self, client, auth_client):
         user = CustomUserFactory()
         order = OrderFactory(user=user, payment_method='MPESA')
         transaction = TransactionFactory(
@@ -529,14 +506,13 @@ class TestPaymentAPI:
 
         with patch('payment.views.MpesaClient') as mpesa_client:
             mpesa_client.return_value.check_payment_status.side_effect = Exception('down')
-            response = client.post(
+            response = auth_client(user).post(
                 '/api/payment/verify/',
                 {
                     'transaction_id': transaction.transaction_id,
                     'order_id': order.id,
                 },
                 content_type='application/json',
-                **self._auth_headers(user),
             )
 
         assert response.status_code == 502
@@ -893,16 +869,15 @@ class TestPaymentAPI:
         transaction.refresh_from_db()
         assert transaction.status == 'pending'
 
-    def test_cancel_is_refused_while_a_payment_is_pending(self, client):
+    def test_cancel_is_refused_while_a_payment_is_pending(self, client, auth_client):
         user = CustomUserFactory()
         order = OrderFactory(user=user, status='pending')
         TransactionFactory(user=user, order=order, status='pending')
 
-        response = client.post(
+        response = auth_client(user).post(
             f'/api/orders/orders/{order.id}/cancel/',
             {'reason': 'Changed my mind'},
             content_type='application/json',
-            **self._auth_headers(user),
         )
 
         assert response.status_code == 400
@@ -947,7 +922,7 @@ class TestPaymentAPI:
             transaction=second, action='duplicate_payment'
         ).exists()
 
-    def test_receipt_is_recovered_when_verification_completed_first(self, client):
+    def test_receipt_is_recovered_when_verification_completed_first(self, client, auth_client):
         user = CustomUserFactory()
         order = OrderFactory(user=user, payment_method='MPESA')
         transaction = TransactionFactory(
@@ -957,14 +932,13 @@ class TestPaymentAPI:
 
         with patch('payment.views.MpesaClient') as mpesa_client:
             mpesa_client.return_value.check_payment_status.return_value = 'completed'
-            verify = client.post(
+            verify = auth_client(user).post(
                 '/api/payment/verify/',
                 {
                     'transaction_id': transaction.transaction_id,
                     'order_id': order.id,
                 },
                 content_type='application/json',
-                **self._auth_headers(user),
             )
         assert verify.status_code == 200
         transaction.refresh_from_db()
@@ -1044,7 +1018,7 @@ class TestPaymentAPI:
         assert order.status == 'pending'
         assert order.payment_status is True
 
-    def test_ambiguous_reversal_error_does_not_allow_a_second_call(self, client):
+    def test_ambiguous_reversal_error_does_not_allow_a_second_call(self, client, auth_client):
         admin = CustomUserFactory(is_staff=True)
         order = OrderFactory(user=admin, payment_status=True)
         RefundFactory(order=order, status='approved')
@@ -1055,13 +1029,13 @@ class TestPaymentAPI:
 
         with patch('payment.views.MpesaClient') as mpesa_client:
             mpesa_client.return_value.process_refund.side_effect = Exception('timeout')
-            first = client.post(
+            first = auth_client(admin).post(
                 url, {'reason': 'Defective'},
-                content_type='application/json', **self._auth_headers(admin),
+                content_type='application/json',
             )
-            second = client.post(
+            second = auth_client(admin).post(
                 url, {'reason': 'Defective'},
-                content_type='application/json', **self._auth_headers(admin),
+                content_type='application/json',
             )
 
         assert first.status_code == 502
@@ -1070,7 +1044,7 @@ class TestPaymentAPI:
         transaction.refresh_from_db()
         assert transaction.status == 'refund_pending'
 
-    def test_partial_refund_does_not_finalise_the_transaction(self, client):
+    def test_partial_refund_does_not_finalise_the_transaction(self, client, auth_client):
         admin = CustomUserFactory(is_staff=True)
         order = OrderFactory(user=admin, payment_status=True)
         RefundFactory(order=order, status='approved')
@@ -1087,11 +1061,10 @@ class TestPaymentAPI:
                 'success': True,
                 'conversation_id': 'CONV-PART',
             }
-            response = client.post(
+            response = auth_client(admin).post(
                 f'/api/payment/transactions/{transaction.transaction_id}/refund/',
                 {'amount': '10.00', 'reason': 'Partial damage'},
                 content_type='application/json',
-                **self._auth_headers(admin),
             )
         assert response.status_code == 202
 
@@ -1147,7 +1120,7 @@ class TestPaymentAPI:
         assert transaction.status == 'pending'
         assert order.payment_status is False
 
-    def test_payment_verification_completion_updates_order_atomically(self, client):
+    def test_payment_verification_completion_updates_order_atomically(self, client, auth_client):
         user = CustomUserFactory()
         order = OrderFactory(user=user, payment_method='MPESA')
         transaction = TransactionFactory(
@@ -1158,14 +1131,13 @@ class TestPaymentAPI:
 
         with patch('payment.views.MpesaClient') as mpesa_client:
             mpesa_client.return_value.check_payment_status.return_value = 'COMPLETED'
-            response = client.post(
+            response = auth_client(user).post(
                 '/api/payment/verify/',
                 {
                     'transaction_id': transaction.transaction_id,
                     'order_id': order.id,
                 },
                 content_type='application/json',
-                **self._auth_headers(user),
             )
 
         assert response.status_code == 200
@@ -1176,7 +1148,7 @@ class TestPaymentAPI:
         assert order.payment_status is True
         assert order.payment_date is not None
 
-    def test_transaction_evidence_cannot_be_modified_or_deleted(self, client):
+    def test_transaction_evidence_cannot_be_modified_or_deleted(self, client, auth_client):
         user = CustomUserFactory()
         transaction = TransactionFactory(user=user)
         original = {
@@ -1190,7 +1162,7 @@ class TestPaymentAPI:
         }
         url = f'/api/payment/transactions/{transaction.transaction_id}/'
 
-        patch_response = client.patch(
+        patch_response = auth_client(user).patch(
             url,
             {
                 'amount': '999.99',
@@ -1202,10 +1174,9 @@ class TestPaymentAPI:
                 'description': 'changed-description',
             },
             content_type='application/json',
-            **self._auth_headers(user),
         )
-        delete_response = client.delete(
-            url, **self._auth_headers(user)
+        delete_response = auth_client(user).delete(
+            url,
         )
 
         assert patch_response.status_code == 405
@@ -1214,17 +1185,16 @@ class TestPaymentAPI:
         for field, value in original.items():
             assert getattr(transaction, field) == value
 
-    def test_payment_failure_keeps_reservation_so_retry_cannot_oversell(self, client):
+    def test_payment_failure_keeps_reservation_so_retry_cannot_oversell(self, client, auth_client):
         user = CustomUserFactory()
         product = ProductFactory(stock=1)
-        created = client.post(
+        created = auth_client(user).post(
             '/api/orders/orders/',
             {
                 'items': [{'product_id': product.id, 'quantity': 1}],
                 'payment_method': 'MPESA',
             },
             content_type='application/json',
-            **self._auth_headers(user),
         )
         assert created.status_code == 201
         order_id = created.json()['id']
@@ -1235,11 +1205,10 @@ class TestPaymentAPI:
                 'MerchantRequestID': 'MR-F2',
                 'CheckoutRequestID': 'CR-F2',
             }
-            payment = client.post(
+            payment = auth_client(user).post(
                 '/api/payment/mpesa/',
                 {'phone_number': '254700000000', 'order_id': order_id},
                 content_type='application/json',
-                **self._auth_headers(user),
             )
         assert payment.status_code == 200
 
@@ -1256,31 +1225,29 @@ class TestPaymentAPI:
         assert product.reserved_stock == 1
         # A second order cannot reserve the same unit while the first order
         # can still retry and pay.
-        second = client.post(
+        second = auth_client(user).post(
             '/api/orders/orders/',
             {
                 'items': [{'product_id': product.id, 'quantity': 1}],
                 'payment_method': 'MPESA',
             },
             content_type='application/json',
-            **self._auth_headers(user),
         )
         assert second.status_code == 400
 
-    def test_cannot_delete_order_with_payment_in_progress(self, client):
+    def test_cannot_delete_order_with_payment_in_progress(self, client, auth_client):
         user = CustomUserFactory()
         order = OrderFactory(user=user, status='pending')
         TransactionFactory(user=user, order=order, status='pending')
 
-        response = client.delete(
+        response = auth_client(user).delete(
             f'/api/orders/orders/{order.id}/',
-            **self._auth_headers(user),
         )
 
         assert response.status_code == 400
         assert Order.objects.filter(id=order.id).exists()
 
-    def test_second_payment_attempt_for_the_same_order_is_allowed(self, client):
+    def test_second_payment_attempt_for_the_same_order_is_allowed(self, client, auth_client):
         user = CustomUserFactory()
         order = OrderFactory(user=user, payment_method='MPESA')
 
@@ -1297,17 +1264,15 @@ class TestPaymentAPI:
                     'CheckoutRequestID': 'CR-RETRY-2',
                 },
             ]
-            first = client.post(
+            first = auth_client(user).post(
                 '/api/payment/mpesa/',
                 {'phone_number': '254700000000', 'order_id': order.id},
                 content_type='application/json',
-                **self._auth_headers(user),
             )
-            second = client.post(
+            second = auth_client(user).post(
                 '/api/payment/mpesa/',
                 {'phone_number': '254700000000', 'order_id': order.id},
                 content_type='application/json',
-                **self._auth_headers(user),
             )
 
         assert first.status_code == 200
@@ -1318,7 +1283,7 @@ class TestPaymentAPI:
             attempt.checkout_request_id for attempt in attempts
         } == {'CR-RETRY-1', 'CR-RETRY-2'}
 
-    def test_transaction_is_created_before_stk_push_and_amount_is_a_string(self, client):
+    def test_transaction_is_created_before_stk_push_and_amount_is_a_string(self, client, auth_client):
         user = CustomUserFactory()
         order = OrderFactory(
             user=user, payment_method='MPESA', total_amount=Decimal('100.00')
@@ -1338,11 +1303,10 @@ class TestPaymentAPI:
 
         with patch('payment.views.MpesaClient') as mpesa_client:
             mpesa_client.return_value.stk_push.side_effect = fake_push
-            response = client.post(
+            response = auth_client(user).post(
                 '/api/payment/mpesa/',
                 {'phone_number': '254700000000', 'order_id': order.id},
                 content_type='application/json',
-                **self._auth_headers(user),
             )
 
         assert response.status_code == 200
@@ -1351,17 +1315,16 @@ class TestPaymentAPI:
             'amount': '100.00',
         }
 
-    def test_failed_stk_push_is_recorded(self, client):
+    def test_failed_stk_push_is_recorded(self, client, auth_client):
         user = CustomUserFactory()
         order = OrderFactory(user=user, payment_method='MPESA')
 
         with patch('payment.views.MpesaClient') as mpesa_client:
             mpesa_client.return_value.stk_push.side_effect = Exception('provider down')
-            response = client.post(
+            response = auth_client(user).post(
                 '/api/payment/mpesa/',
                 {'phone_number': '254700000000', 'order_id': order.id},
                 content_type='application/json',
-                **self._auth_headers(user),
             )
 
         assert response.status_code == 500
