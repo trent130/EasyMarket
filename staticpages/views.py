@@ -35,7 +35,7 @@ def get_footer_data(request):
     data = FooterDataSerializer({
         "quickLinks": links,
         "categories": links,
-        "contactInfo": contact or {},
+        "contactInfo": contact,
     }).data
     return Response(data)
 
