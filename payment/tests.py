@@ -346,6 +346,51 @@ class TestPaymentAPI:
         transaction.refresh_from_db()
         assert transaction.status == 'completed'
 
+    def test_refund_requires_two_factor_verification(self, client, jwt_client_factory):
+        from rest_framework_simplejwt.tokens import AccessToken
+
+        from users.models import Student
+
+        admin = CustomUserFactory(is_staff=True, user_type='student')
+        student = Student.objects.get(user=admin)
+        student.two_factor_enabled = True
+        student.save(update_fields=['two_factor_enabled'])
+        order = OrderFactory(user=admin, payment_status=True)
+        RefundFactory(order=order, status='approved')
+        transaction = TransactionFactory(
+            user=admin, order=order, status='completed', mpesa_receipt='R-2FA'
+        )
+        url = f'/api/payment/transactions/{transaction.transaction_id}/refund/'
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            denied = jwt_client_factory(admin).post(
+                url, {'reason': 'Defective item'},
+                content_type='application/json',
+            )
+        assert denied.status_code == 403
+        mpesa_client.assert_not_called()
+        transaction.refresh_from_db()
+        assert transaction.status == 'completed'
+
+        from rest_framework.test import APIClient
+
+        token = AccessToken.for_user(admin)
+        token['2fa'] = True
+        verified_client = APIClient()
+        verified_client.credentials(HTTP_AUTHORIZATION=f'Bearer {token}')
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.process_refund.return_value = {
+                'success': True,
+                'conversation_id': 'CONV-2FA',
+            }
+            allowed = verified_client.post(
+                url, {'reason': 'Defective item'},
+                content_type='application/json',
+            )
+        assert allowed.status_code == 202
+        transaction.refresh_from_db()
+        assert transaction.status == 'refund_pending'
+
     def test_refund_requires_an_approved_refund_record(self, client, jwt_client_factory):
         admin = CustomUserFactory(is_staff=True)
         order = OrderFactory(user=admin, payment_status=True)

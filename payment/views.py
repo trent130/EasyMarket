@@ -492,7 +492,9 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
     @action(
         detail=True,
         methods=['post'],
-        permission_classes=[IsAdminUser],
+        # Overriding the viewset permissions must not drop the per-login
+        # 2FA check: a refund moves money out of the merchant account.
+        permission_classes=[IsAdminUser, TwoFactorVerified],
     )
     def refund(self, request, transaction_id=None):
         # Staff can refund any transaction, so do not scope this to the
