@@ -808,9 +808,22 @@ class TestSystemAPI:
         assert resp.status_code == 200
         body = resp.json()
         assert body['database_status'] == 'healthy'
+        assert body['cache_status'] == 'healthy'
         assert 'total' in body['storage_usage']
         assert 'total' in body['memory_usage']
         assert body['active_users'] == 0
+
+    def test_system_health_reports_cache_failure(self, admin_client, monkeypatch):
+        class _BrokenCache:
+            def set(self, *args, **kwargs):
+                raise RuntimeError('cache down')
+
+        monkeypatch.setattr('adminapp.views.cache', _BrokenCache())
+
+        resp = admin_client.get(f'{ADMIN}/system/health/')
+
+        assert resp.status_code == 200
+        assert resp.json()['cache_status'] == 'error'
 
     def test_backup_and_restore_are_audited(self, admin_client):
         resp = admin_client.post(f'{ADMIN}/system/backup/', {}, format='json')

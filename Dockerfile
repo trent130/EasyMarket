@@ -36,6 +36,11 @@ USER appuser
 
 EXPOSE 8000
 
+# /healthz checks database and cache; it is exempt from the HTTPS redirect so
+# the probe can use plain HTTP on the container network.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4)"
+
 # Migrations are a deploy step, not a container start step. Run them once per
 # release before rolling out the new image, e.g.:
 #   docker run --rm --env-file .env easymarket python manage.py migrate

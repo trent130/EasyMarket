@@ -10,6 +10,7 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.decorators import user_passes_test
 from django.contrib.auth.mixins import LoginRequiredMixin, UserPassesTestMixin
 from django.contrib.auth.models import Group, Permission
+from django.core.cache import cache
 from django.core.management import call_command
 from django.core.paginator import Paginator
 from django.db import transaction
@@ -1121,8 +1122,15 @@ def system_health(request):
         except Exception:
             database_status = "error"
 
-        # Cache status (simplified)
-        cache_status = "healthy"  # Would need Redis/cache implementation
+        # Cache status: round-trip a value through the configured backend
+        # (Redis in production, locmem in development).
+        try:
+            cache.set('admin_health_check', 'ok', 5)
+            cache_status = (
+                'healthy' if cache.get('admin_health_check') == 'ok' else 'error'
+            )
+        except Exception:
+            cache_status = 'error'
 
         # Storage usage
         try:
