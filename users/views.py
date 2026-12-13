@@ -956,9 +956,11 @@ def two_factor_challenge(request):
         record_failure(key)
         return Response({'error': 'Invalid two-factor token'}, status=status.HTTP_401_UNAUTHORIZED)
 
-    clear_failures(key)
+    # Claim the single-use challenge before resetting the shared budget: a
+    # replayed or raced challenge must not clear accumulated failures.
     if not consume_challenge_token(jti):
         return Response({'error': 'Challenge already used'}, status=status.HTTP_401_UNAUTHORIZED)
+    clear_failures(key)
     refresh = _issue_tokens(user, two_factor_verified=True)
     _record_session(request, user, refresh)
     return Response(_auth_payload(user, refresh), status=status.HTTP_200_OK)
