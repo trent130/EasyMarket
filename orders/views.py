@@ -1,7 +1,9 @@
+from django.db import transaction as db_transaction
 from django.db.models import Count
 from django.http import HttpResponse
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from users.permissions import TwoFactorVerified
@@ -56,7 +58,42 @@ class OrderViewSet(viewsets.ModelViewSet):
                 {'error': 'Only pending or canceled orders can be deleted.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        return super().destroy(request, *args, **kwargs)
+        with db_transaction.atomic():
+            order = Order.objects.select_for_update().get(pk=order.pk)
+            if order.transactions.filter(
+                status__in=['pending', 'refund_pending']
+            ).exists():
+                # Deleting would orphan an in-flight payment (the FK is
+                # SET_NULL) and its callback could no longer be reconciled.
+                return Response(
+                    {'error': 'Cannot delete an order with a payment in progress.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if order.status != 'canceled':
+                order.release_reserved_stock()
+            order.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    def perform_update(self, serializer):
+        previous_status = serializer.instance.status
+        with db_transaction.atomic():
+            locked = Order.objects.select_for_update().get(
+                pk=serializer.instance.pk
+            )
+            if (
+                locked.status != 'canceled'
+                and serializer.validated_data.get('status') == 'canceled'
+                and locked.transactions.filter(
+                    status__in=['pending', 'refund_pending']
+                ).exists()
+            ):
+                raise ValidationError(
+                    {'error': 'Cannot cancel an order with a payment in progress.'}
+                )
+            serializer.instance = locked
+            order = serializer.save()
+            if previous_status != 'canceled' and order.status == 'canceled':
+                order.release_reserved_stock()
 
     @action(detail=True, methods=['post'])
     def cancel(self, request, pk=None):
@@ -66,9 +103,21 @@ class OrderViewSet(viewsets.ModelViewSet):
             context={'order': order},
         )
         serializer.is_valid(raise_exception=True)
-        order.status = 'canceled'
-        order.cancellation_reason = serializer.validated_data['reason']
-        order.save(update_fields=['status', 'cancellation_reason'])
+        with db_transaction.atomic():
+            order = Order.objects.select_for_update().get(pk=order.pk)
+            if order.transactions.filter(
+                status__in=['pending', 'refund_pending']
+            ).exists():
+                # A late STK approval would otherwise charge the customer for
+                # a canceled order with released stock.
+                return Response(
+                    {'error': 'Cannot cancel an order with a payment in progress.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            order.status = 'canceled'
+            order.cancellation_reason = serializer.validated_data['reason']
+            order.save(update_fields=['status', 'cancellation_reason'])
+            order.release_reserved_stock()
         order.send_cancellation_notification()
         return Response(OrderDetailSerializer(order, context={'request': request}).data)
 

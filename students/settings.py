@@ -68,6 +68,13 @@ MPESA_SHORTCODE_TYPE = os.getenv('MPESA_SHORTCODE_TYPE', 'paybill')
 MPESA_PASSKEY = os.getenv('MPESA_PASSKEY')
 MPESA_INITIATOR_USERNAME = os.getenv('MPESA_INITIATOR_USERNAME')
 MPESA_INITIATOR_SECURITY_CREDENTIALS = os.getenv('MPESA_INITIATOR_SECURITY_CREDENTIALS')
+# Optional comma-separated allowlist of source IPs for M-Pesa callbacks.
+# When empty the allowlist check is disabled (e.g. local development).
+MPESA_CALLBACK_IP_ALLOWLIST = [
+    ip.strip()
+    for ip in os.getenv('MPESA_CALLBACK_IP_ALLOWLIST', '').split(',')
+    if ip.strip()
+]
 
 TIME_ZONE = 'UTC'
 LANGUAGE_CODE = 'en-us'

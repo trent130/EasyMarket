@@ -1,5 +1,5 @@
 from django.contrib import admin
-from .models import Order, OrderItem, ShippingAddress
+from .models import Order, OrderItem, Refund, ShippingAddress
 
 
 class OrderItemInline(admin.TabularInline):
@@ -22,6 +22,14 @@ class ShippingAddressAdmin(admin.ModelAdmin):
     search_fields = ['user__username', 'address']
 
 
-# Temporarily disable admin registrations to debug
+class RefundAdmin(admin.ModelAdmin):
+    list_display = ('id', 'order', 'status', 'created_at')
+    list_filter = ('status', 'created_at')
+    list_editable = ('status',)
+    search_fields = ['order__id', 'order__user__username', 'reason']
+    readonly_fields = ['created_at']
+
+
 admin.site.register(Order, OrderAdmin)
 admin.site.register(ShippingAddress, ShippingAddressAdmin)
+admin.site.register(Refund, RefundAdmin)
