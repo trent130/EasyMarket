@@ -57,6 +57,12 @@ def _mark_payment_completed(
     """
     completed_at = timezone.now()
     with db_transaction.atomic():
+        # Lock the order before its transactions, the same order as the
+        # cancel path, so the two cannot deadlock on PostgreSQL.
+        locked_order = Order.objects.select_for_update().get(
+            id=order.id,
+            user=user,
+        )
         locked_transaction = Transaction.objects.select_for_update().get(
             id=transaction.id,
             user=user,
@@ -64,10 +70,6 @@ def _mark_payment_completed(
         allowed_statuses = {'pending', 'failed'} if reconcile else {'pending'}
         if locked_transaction.status not in allowed_statuses:
             return False
-        locked_order = Order.objects.select_for_update().get(
-            id=order.id,
-            user=user,
-        )
         if locked_order.status in CLOSED_ORDER_STATUSES:
             logger.warning(
                 'Refusing to complete payment %s for closed order %s (%s)',
@@ -75,12 +77,21 @@ def _mark_payment_completed(
                 locked_order.id,
                 locked_order.status,
             )
+            # The money was really taken: keep the evidence and make the
+            # charge refundable even though the order stays closed.
+            _record_refund_required(
+                locked_transaction,
+                locked_order,
+                mpesa_receipt,
+                f'late payment for {locked_order.status} order',
+            )
             return False
         if locked_order.payment_status:
             # A second attempt was paid for an already-paid order. Never
             # complete it silently: keep it as evidence for a refund.
             locked_transaction.status = 'failed'
-            duplicate_fields = ['status', 'updated_at']
+            locked_transaction.refund_required = True
+            duplicate_fields = ['status', 'refund_required', 'updated_at']
             if mpesa_receipt and not locked_transaction.mpesa_receipt:
                 locked_transaction.mpesa_receipt = mpesa_receipt
                 duplicate_fields.append('mpesa_receipt')
@@ -201,6 +212,42 @@ def _fail_pending_transaction(transaction):
         return True
 
 
+def _record_refund_required(transaction, order, mpesa_receipt, reason):
+    """Persist a charge that can no longer be applied to its order.
+
+    The provider confirmed that the money was taken, but the order is closed
+    or gone. Store the receipt (when known) and flag the transaction so the
+    refund endpoint can reverse the charge without marking the order paid.
+    """
+    with db_transaction.atomic():
+        locked = Transaction.objects.select_for_update().get(pk=transaction.pk)
+        if locked.refund_required:
+            # A later callback may know the receipt the first record did not.
+            if mpesa_receipt and not locked.mpesa_receipt:
+                locked.mpesa_receipt = mpesa_receipt
+                locked.save(update_fields=['mpesa_receipt', 'updated_at'])
+            return False
+        update_fields = ['refund_required', 'updated_at']
+        locked.refund_required = True
+        if mpesa_receipt and not locked.mpesa_receipt:
+            locked.mpesa_receipt = mpesa_receipt
+            update_fields.append('mpesa_receipt')
+        locked.save(update_fields=update_fields)
+        PaymentAuditLog.objects.create(
+            transaction=locked,
+            order=order,
+            action='refund_required',
+            details={
+                'reason': reason,
+                'mpesa_receipt': mpesa_receipt or '',
+            },
+        )
+    logger.error(
+        'Payment %s requires a refund (%s)', transaction.transaction_id, reason
+    )
+    return True
+
+
 def _query_provider_status(transaction):
     """Ask Daraja for the real status; None when it cannot be determined."""
     try:
@@ -286,6 +333,23 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
         # provider identifiers on the same row. The HTTP call stays outside
         # the atomic block so no database lock is held during network I/O.
         with db_transaction.atomic():
+            # Re-read under the row lock: a cancel between the lookup above
+            # and this create would otherwise let the STK push run for a
+            # canceled order (its callback would then be refused).
+            order = (
+                Order.objects.select_for_update()
+                .filter(
+                    id=order_id,
+                    user=request.user,
+                    payment_status=False,
+                )
+                .exclude(status__in=CLOSED_ORDER_STATUSES)
+                .first()
+            )
+            if order is None:
+                return Response({
+                    'error': 'Order is no longer payable'
+                }, status=status.HTTP_400_BAD_REQUEST)
             payment = Transaction.objects.create(
                 user=request.user,
                 order=order,
@@ -444,7 +508,7 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
             return Response(
                 serializer.errors, status=status.HTTP_400_BAD_REQUEST
             )
-        amount = serializer.validated_data.get('amount', transaction.amount)
+        requested_amount = serializer.validated_data.get('amount')
         reason = serializer.validated_data['reason']
 
         order = transaction.order or _order_for_transaction(transaction)
@@ -456,7 +520,10 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
                 .order_by('-created_at')
                 .first()
             )
-        if refund_request is None:
+        # A charge flagged refund_required (late payment after cancel/delete,
+        # duplicate payment) is already proven to be owed back; it does not
+        # need a customer-initiated Refund request first.
+        if refund_request is None and not transaction.refund_required:
             return Response({
                 'error': 'No approved refund request exists for this order'
             }, status=status.HTTP_400_BAD_REQUEST)
@@ -483,13 +550,27 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
                 }, status=status.HTTP_409_CONFLICT)
             if locked.status == 'refunded':
                 return Response({'message': 'Refund already processed'})
-            if locked.status != 'completed':
+            if locked.status != 'completed' and not locked.refund_required:
                 return Response({
                     'error': 'Only completed transactions can be refunded'
                 }, status=status.HTTP_400_BAD_REQUEST)
+            # Checked again under the lock: a concurrent partial refund may
+            # have increased refunded_amount since the serializer ran.
+            remaining = locked.amount - locked.refunded_amount
+            amount = requested_amount if requested_amount is not None else remaining
+            if amount > remaining:
+                return Response({
+                    'error': 'Refund amount exceeds the remaining refundable amount'
+                }, status=status.HTTP_400_BAD_REQUEST)
             locked.status = 'refund_pending'
             locked.refund_amount = amount
-            locked.save(update_fields=['status', 'refund_amount', 'updated_at'])
+            # Never let a delayed callback from a previous reversal match
+            # this claim.
+            locked.reversal_conversation_id = ''
+            locked.save(update_fields=[
+                'status', 'refund_amount', 'reversal_conversation_id',
+                'updated_at',
+            ])
             PaymentAuditLog.objects.create(
                 transaction=locked,
                 order=order,
@@ -497,8 +578,12 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
                 actor=request.user,
                 details={
                     'amount': str(amount),
+                    'already_refunded': str(locked.refunded_amount),
+                    'remaining_after': str(remaining - amount),
                     'reason': reason,
-                    'refund_request': refund_request.id,
+                    'refund_request': (
+                        refund_request.id if refund_request else None
+                    ),
                 },
             )
 
@@ -648,14 +733,21 @@ def mpesa_callback(request):
         ):
             provider_status = _query_provider_status(transaction)
             if provider_status == 'completed':
+                receipt = _callback_receipt(callback_data)
                 order = _order_for_transaction(transaction)
                 if order is not None:
                     _mark_payment_completed(
                         transaction,
                         order,
                         transaction.user,
-                        mpesa_receipt=_callback_receipt(callback_data),
+                        mpesa_receipt=receipt,
                         reconcile=True,
+                    )
+                else:
+                    # The order was deleted after the attempt failed: the
+                    # charge is real, so keep it refundable.
+                    _record_refund_required(
+                        transaction, None, receipt, 'order_missing'
                     )
         return Response(status=status.HTTP_200_OK)
 
@@ -667,7 +759,12 @@ def mpesa_callback(request):
         if provider_status == 'completed':
             order = _order_for_transaction(transaction)
             if order is not None:
-                _mark_payment_completed(transaction, order, transaction.user)
+                _mark_payment_completed(
+                    transaction,
+                    order,
+                    transaction.user,
+                    mpesa_receipt=_callback_receipt(callback_data),
+                )
         elif provider_status == 'failed':
             _fail_pending_transaction(transaction)
         else:
@@ -686,14 +783,6 @@ def mpesa_callback(request):
         )
         return Response(status=status.HTTP_200_OK)
 
-    order = _order_for_transaction(transaction)
-    if order is None:
-        logger.error(
-            'M-Pesa callback matched transaction %s but no matching order was found',
-            transaction.transaction_id,
-        )
-        return Response(status=status.HTTP_200_OK)
-
     provider_status = _query_provider_status(transaction)
     if provider_status is None:
         return Response(status=status.HTTP_502_BAD_GATEWAY)
@@ -706,11 +795,25 @@ def mpesa_callback(request):
         )
         return Response(status=status.HTTP_200_OK)
 
+    receipt = _callback_receipt(callback_data)
+    order = _order_for_transaction(transaction)
+    if order is None:
+        # The money was taken but the order is gone: keep the receipt and
+        # make the charge refundable instead of dropping it.
+        logger.error(
+            'M-Pesa callback matched transaction %s but no matching order was found',
+            transaction.transaction_id,
+        )
+        _record_refund_required(
+            transaction, None, receipt, 'order_missing'
+        )
+        return Response(status=status.HTTP_200_OK)
+
     _mark_payment_completed(
         transaction,
         order,
         transaction.user,
-        mpesa_receipt=_callback_receipt(callback_data),
+        mpesa_receipt=receipt,
     )
     return Response(status=status.HTTP_200_OK)
 
@@ -763,6 +866,15 @@ def mpesa_reversal_callback(request):
         result.get('ConversationID') or result.get('OriginatorConversationID')
     )
     result_code = str(result.get('ResultCode'))
+    # Daraja uses ResultType 1 for a queue timeout; a timeout is not a
+    # rejection and must not release the refund claim. Match the description
+    # too, including "timed out", because ResultType is not always present.
+    result_desc = str(result.get('ResultDesc') or '').lower()
+    is_timeout = (
+        str(result.get('ResultType', '0')) == '1'
+        or 'timeout' in result_desc
+        or 'timed out' in result_desc
+    )
     logger.info(
         'M-Pesa reversal callback ConversationID=%s ResultCode=%s TransactionID=%s',
         conversation_id,
@@ -782,7 +894,16 @@ def mpesa_reversal_callback(request):
         return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
 
     result_transaction_id = str(result.get('TransactionID') or '')
+    # Resolve the order before locking and lock it first: the cancel path
+    # locks Order then Transaction, so the reverse could deadlock.
+    order = transaction.order or _order_for_transaction(transaction)
+    order_id = order.pk if order is not None else None
     with db_transaction.atomic():
+        locked_order = (
+            Order.objects.select_for_update().filter(pk=order_id).first()
+            if order_id is not None
+            else None
+        )
         locked = Transaction.objects.select_for_update().get(pk=transaction.pk)
         if locked.status != 'refund_pending':
             return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
@@ -799,17 +920,38 @@ def mpesa_reversal_callback(request):
                 locked.transaction_id,
             )
             return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
-        order = locked.order or _order_for_transaction(locked)
-        if result_code == '0':
-            is_full_refund = (
-                locked.refund_amount is None
-                or locked.refund_amount >= locked.amount
+        if is_timeout:
+            # The reversal may still complete after a timeout. Keep the
+            # claim so a later success callback can finalise it and a retry
+            # cannot issue a second reversal.
+            PaymentAuditLog.objects.create(
+                transaction=locked,
+                order=locked_order,
+                action='refund_timeout',
+                details={
+                    'conversation_id': conversation_id,
+                    'result_code': result_code,
+                    'result_desc': result.get('ResultDesc'),
+                },
             )
+            return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
+        if result_code == '0':
+            # The reversal callback carries no amount: accumulate what was
+            # claimed so partial refunds add up instead of resetting.
+            refunded_now = locked.refund_amount
+            if refunded_now is None:
+                refunded_now = locked.amount - locked.refunded_amount
+            locked.refunded_amount = locked.refunded_amount + refunded_now
+            is_full_refund = locked.refunded_amount >= locked.amount
             if is_full_refund:
                 locked.status = 'refunded'
-                locked.save(update_fields=['status', 'updated_at'])
-                if order is not None:
-                    locked_order = Order.objects.select_for_update().get(pk=order.pk)
+                locked.save(update_fields=[
+                    'status', 'refunded_amount', 'updated_at',
+                ])
+                # A refund_required charge never paid its order (duplicate or
+                # late payment after cancel/delete): reversing it must not
+                # change the order's state.
+                if locked_order is not None and not locked.refund_required:
                     locked_order.status = 'refunded'
                     locked_order.payment_status = False
                     locked_order.save(update_fields=[
@@ -818,35 +960,39 @@ def mpesa_reversal_callback(request):
                     _release_order_stock(locked_order)
                 PaymentAuditLog.objects.create(
                     transaction=locked,
-                    order=order,
+                    order=locked_order,
                     action='refund_confirmed',
                     details={
                         'conversation_id': conversation_id,
                         'result_code': result_code,
-                        'amount': str(locked.refund_amount or locked.amount),
+                        'amount': str(refunded_now),
+                        'refunded_total': str(locked.refunded_amount),
                     },
                 )
             else:
                 # Partial refund: the payment is still (partly) valid.
-                locked.status = 'completed'
-                locked.save(update_fields=['status', 'updated_at'])
+                locked.status = 'failed' if locked.refund_required else 'completed'
+                locked.save(update_fields=[
+                    'status', 'refunded_amount', 'updated_at',
+                ])
                 PaymentAuditLog.objects.create(
                     transaction=locked,
-                    order=order,
+                    order=locked_order,
                     action='partial_refund_confirmed',
                     details={
                         'conversation_id': conversation_id,
-                        'amount': str(locked.refund_amount),
+                        'amount': str(refunded_now),
+                        'refunded_total': str(locked.refunded_amount),
                         'transaction_amount': str(locked.amount),
                     },
                 )
         else:
             # Reversal rejected: the payment remains valid.
-            locked.status = 'completed'
+            locked.status = 'failed' if locked.refund_required else 'completed'
             locked.save(update_fields=['status', 'updated_at'])
             PaymentAuditLog.objects.create(
                 transaction=locked,
-                order=order,
+                order=locked_order,
                 action='refund_failed',
                 details={
                     'conversation_id': conversation_id,

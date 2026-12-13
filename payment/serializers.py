@@ -104,13 +104,14 @@ class RefundSerializer(serializers.Serializer):
         submitted_id = data.get('transaction_id')
         if submitted_id and submitted_id != transaction.transaction_id:
             raise serializers.ValidationError("Transaction does not match the URL")
-        if transaction.status != 'completed':
+        if transaction.status != 'completed' and not transaction.refund_required:
             raise serializers.ValidationError(
                 "Can only refund completed transactions"
             )
-        if data.get('amount') and data['amount'] > transaction.amount:
+        remaining = transaction.amount - transaction.refunded_amount
+        if data.get('amount') and data['amount'] > remaining:
             raise serializers.ValidationError(
-                "Refund amount cannot exceed transaction amount"
+                "Refund amount cannot exceed the remaining refundable amount"
             )
         return data
 
