@@ -85,7 +85,12 @@ class AdminUserSummarySerializer(serializers.ModelSerializer):
 
 
 class AdminUserCreateSerializer(serializers.Serializer):
-    """Validate and create a user from the admin dashboard."""
+    """Validate and create a user from the admin dashboard.
+
+    ``user_type`` is the role source of truth: an account created as an
+    admin also gets ``is_staff`` so it can actually use the admin API.
+    ``is_superuser`` is never granted here.
+    """
 
     username = serializers.CharField(max_length=50)
     email = serializers.EmailField(max_length=254)
@@ -120,6 +125,8 @@ class AdminUserCreateSerializer(serializers.Serializer):
         return attrs
 
     def create(self, validated_data):
+        if validated_data.get('user_type') == 'admin':
+            validated_data['is_staff'] = True
         return CustomUser.objects.create_user(**validated_data)
 
 
@@ -130,6 +137,14 @@ class AdminUserUpdateSerializer(serializers.Serializer):
     is_active = serializers.BooleanField(required=False)
     first_name = serializers.CharField(max_length=50, required=False, allow_blank=True)
     last_name = serializers.CharField(max_length=50, required=False, allow_blank=True)
+
+    def to_internal_value(self, data):
+        unknown = sorted(set(data) - set(self.fields))
+        if unknown:
+            raise serializers.ValidationError(
+                {field: ['Unknown field.'] for field in unknown}
+            )
+        return super().to_internal_value(data)
 
 
 class AdminRecentOrderUserSerializer(serializers.ModelSerializer):

@@ -921,6 +921,8 @@ class TestSessionRevocation:
         student = make_student()
         tokens = self._signin(client, student)
         session = UserSession.objects.get(jti=RefreshToken(tokens['refresh'])['jti'])
+        stale = timezone.now() - timedelta(days=5)
+        UserSession.objects.filter(pk=session.pk).update(last_active=stale)
 
         resp = client.post(
             '/api/users/auth/token/refresh/',
@@ -932,6 +934,8 @@ class TestSessionRevocation:
         new_refresh = resp.json()['refresh']
         session.refresh_from_db()
         assert session.jti == RefreshToken(new_refresh)['jti']
+        # Rotation writes last_active explicitly (auto_now is bypassed by update()).
+        assert session.last_active > stale
 
     def test_signout_blacklists_rotated_refresh_token(self, client):
         student = make_student()
