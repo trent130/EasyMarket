@@ -55,6 +55,8 @@ class TransactionAdmin(admin.ModelAdmin):
     )
 
     def user_info(self, obj):
+        if obj.user is None:
+            return 'deleted user'
         return f"{obj.user.username} ({obj.user.email})"
     user_info.short_description = "CustomUser"
 
@@ -72,6 +74,8 @@ class TransactionAdmin(admin.ModelAdmin):
     status_badge.short_description = "Status"
 
     def user_details(self, obj):
+        if obj.user is None:
+            return 'deleted user'
         return format_html(
             "<strong>Username:</strong> {}<br>"
             "<strong>Email:</strong> {}<br>"

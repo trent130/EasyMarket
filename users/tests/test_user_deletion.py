@@ -104,6 +104,23 @@ class TestDeleteUserService:
         log.refresh_from_db()
         assert log.user_id is None
 
+    def test_audit_log_serializer_handles_a_deleted_user(self):
+        from adminapp.serializers import AuditLogSerializer
+
+        user = make_user()
+        log = AuditLog.objects.create(user=user, action='login', model_name='CustomUser')
+        user.delete()
+
+        log.refresh_from_db()
+        assert AuditLogSerializer(log).data['user_name'] is None
+
+    def test_payment_receipt_serializer_handles_a_deleted_user(self):
+        from payment.serializers import PaymentReceiptSerializer
+
+        transaction = TransactionFactory(user=None)
+
+        assert PaymentReceiptSerializer(transaction).data['customer_name'] == 'Deleted customer'
+
 
 class TestRetireInsteadOfDelete:
     def test_deactivate_signs_out_and_keeps_records(self):
