@@ -67,6 +67,11 @@ class Transaction(models.Model):
     # order (late success after cancel/delete, duplicate charge). The refund
     # endpoint accepts these transactions without touching the order.
     refund_required = models.BooleanField(default=False)
+    # Cumulative total already reversed. Partial refunds add up here so a
+    # second refund can never exceed what was actually paid.
+    refunded_amount = models.DecimalField(
+        max_digits=10, decimal_places=2, default=Decimal('0.00')
+    )
     timestamp = models.DateTimeField(auto_now_add=True)  # Renamed from created_at
     updated_at = models.DateTimeField(auto_now=True)
 

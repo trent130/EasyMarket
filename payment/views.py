@@ -486,7 +486,7 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
             return Response(
                 serializer.errors, status=status.HTTP_400_BAD_REQUEST
             )
-        amount = serializer.validated_data.get('amount', transaction.amount)
+        requested_amount = serializer.validated_data.get('amount')
         reason = serializer.validated_data['reason']
 
         order = transaction.order or _order_for_transaction(transaction)
@@ -532,9 +532,23 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
                 return Response({
                     'error': 'Only completed transactions can be refunded'
                 }, status=status.HTTP_400_BAD_REQUEST)
+            # Checked again under the lock: a concurrent partial refund may
+            # have increased refunded_amount since the serializer ran.
+            remaining = locked.amount - locked.refunded_amount
+            amount = requested_amount if requested_amount is not None else remaining
+            if amount > remaining:
+                return Response({
+                    'error': 'Refund amount exceeds the remaining refundable amount'
+                }, status=status.HTTP_400_BAD_REQUEST)
             locked.status = 'refund_pending'
             locked.refund_amount = amount
-            locked.save(update_fields=['status', 'refund_amount', 'updated_at'])
+            # Never let a delayed callback from a previous reversal match
+            # this claim.
+            locked.reversal_conversation_id = ''
+            locked.save(update_fields=[
+                'status', 'refund_amount', 'reversal_conversation_id',
+                'updated_at',
+            ])
             PaymentAuditLog.objects.create(
                 transaction=locked,
                 order=order,
@@ -542,6 +556,8 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
                 actor=request.user,
                 details={
                     'amount': str(amount),
+                    'already_refunded': str(locked.refunded_amount),
+                    'remaining_after': str(remaining - amount),
                     'reason': reason,
                     'refund_request': (
                         refund_request.id if refund_request else None
@@ -855,13 +871,18 @@ def mpesa_reversal_callback(request):
             return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
         order = locked.order or _order_for_transaction(locked)
         if result_code == '0':
-            is_full_refund = (
-                locked.refund_amount is None
-                or locked.refund_amount >= locked.amount
-            )
+            # The reversal callback carries no amount: accumulate what was
+            # claimed so partial refunds add up instead of resetting.
+            refunded_now = locked.refund_amount
+            if refunded_now is None:
+                refunded_now = locked.amount - locked.refunded_amount
+            locked.refunded_amount = locked.refunded_amount + refunded_now
+            is_full_refund = locked.refunded_amount >= locked.amount
             if is_full_refund:
                 locked.status = 'refunded'
-                locked.save(update_fields=['status', 'updated_at'])
+                locked.save(update_fields=[
+                    'status', 'refunded_amount', 'updated_at',
+                ])
                 # A refund_required charge never paid its order (duplicate or
                 # late payment after cancel/delete): reversing it must not
                 # change the order's state.
@@ -880,20 +901,24 @@ def mpesa_reversal_callback(request):
                     details={
                         'conversation_id': conversation_id,
                         'result_code': result_code,
-                        'amount': str(locked.refund_amount or locked.amount),
+                        'amount': str(refunded_now),
+                        'refunded_total': str(locked.refunded_amount),
                     },
                 )
             else:
                 # Partial refund: the payment is still (partly) valid.
                 locked.status = 'failed' if locked.refund_required else 'completed'
-                locked.save(update_fields=['status', 'updated_at'])
+                locked.save(update_fields=[
+                    'status', 'refunded_amount', 'updated_at',
+                ])
                 PaymentAuditLog.objects.create(
                     transaction=locked,
                     order=order,
                     action='partial_refund_confirmed',
                     details={
                         'conversation_id': conversation_id,
-                        'amount': str(locked.refund_amount),
+                        'amount': str(refunded_now),
+                        'refunded_total': str(locked.refunded_amount),
                         'transaction_amount': str(locked.amount),
                     },
                 )

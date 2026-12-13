@@ -1461,6 +1461,80 @@ class TestStrandedPayments:
             )
         assert refund.status_code == 202
 
+    def test_partial_refunds_are_cumulative(self, client, auth_client):
+        admin = CustomUserFactory(is_staff=True)
+        order = OrderFactory(user=admin, payment_status=True)
+        RefundFactory(order=order, status='approved')
+        transaction = TransactionFactory(
+            user=admin,
+            order=order,
+            status='completed',
+            amount=Decimal('100.00'),
+            mpesa_receipt='R-CUM',
+        )
+        url = f'/api/payment/transactions/{transaction.transaction_id}/refund/'
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.process_refund.return_value = {
+                'success': True,
+                'conversation_id': 'CONV-P1',
+            }
+            first = auth_client(admin).post(
+                url,
+                {'amount': '10.00', 'reason': 'Partial damage'},
+                content_type='application/json',
+            )
+        assert first.status_code == 202
+        client.post(
+            '/api/payment/webhooks/mpesa/reversal/',
+            self._reversal_payload('CONV-P1', 'R-CUM'),
+            content_type='application/json',
+        )
+        transaction.refresh_from_db()
+        assert transaction.status == 'completed'
+        assert transaction.refunded_amount == Decimal('10.00')
+        audit = PaymentAuditLog.objects.get(
+            transaction=transaction, action='partial_refund_confirmed'
+        )
+        assert audit.details['refunded_total'] == '10.00'
+
+        # 95.00 is more than the 90.00 that is still refundable.
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            over = auth_client(admin).post(
+                url,
+                {'amount': '95.00', 'reason': 'Partial damage'},
+                content_type='application/json',
+            )
+        assert over.status_code == 400
+        mpesa_client.assert_not_called()
+
+        # Omitting the amount defaults to what is still refundable.
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.process_refund.return_value = {
+                'success': True,
+                'conversation_id': 'CONV-P2',
+            }
+            second = auth_client(admin).post(
+                url,
+                {'reason': 'Rest of the money'},
+                content_type='application/json',
+            )
+        assert second.status_code == 202
+        assert mpesa_client.return_value.process_refund.call_args.kwargs[
+            'amount'
+        ] == Decimal('90.00')
+
+        client.post(
+            '/api/payment/webhooks/mpesa/reversal/',
+            self._reversal_payload('CONV-P2', 'R-CUM'),
+            content_type='application/json',
+        )
+        transaction.refresh_from_db()
+        order.refresh_from_db()
+        assert transaction.status == 'refunded'
+        assert transaction.refunded_amount == Decimal('100.00')
+        assert order.status == 'refunded'
+
     def test_duplicate_payment_is_marked_refundable(self, client, auth_client):
         user = CustomUserFactory()
         order = OrderFactory(
