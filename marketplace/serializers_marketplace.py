@@ -98,6 +98,7 @@ class WishListItemSerializer(serializers.ModelSerializer):
     """Enhanced product serializer for wishlist items with seller information"""
     category_name = serializers.CharField(source='category.name', read_only=True)
     seller = serializers.SerializerMethodField()
+    seller_user_id = serializers.UUIDField(source='student.user_id', read_only=True)
     average_rating = serializers.FloatField(read_only=True)
     available_stock = serializers.IntegerField(read_only=True)
     image_url = serializers.SerializerMethodField()
@@ -108,7 +109,7 @@ class WishListItemSerializer(serializers.ModelSerializer):
         model = Product
         fields = [
             'id', 'title', 'slug', 'price', 'category',
-            'category_name', 'image_url', 'seller',
+            'category_name', 'image_url', 'seller', 'seller_user_id',
             'average_rating', 'available_stock',
             'condition', 'created_at', 'total_sales', 'has_variants',
         ]
