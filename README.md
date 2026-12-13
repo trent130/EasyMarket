@@ -107,6 +107,62 @@ docker run --env-file .env -p 8000:8000 easymarket
 
 With `DEBUG=False` the settings refuse to start unless the production configuration is complete: `SECRET_KEY`, `ALLOWED_HOSTS`, `FRONTEND_URL`, `CORS_ALLOWED_ORIGINS`, `DB_NAME` (PostgreSQL) and `REDIS_HOST` must be set. `ALLOW_SQLITE=1` / `ALLOW_IN_MEMORY_CHANNEL_LAYER=1` are explicit opt-ins for the local-dev fallbacks and should not be used in production. Set `TRUSTED_PROXY_COUNT` when running behind a reverse proxy so `X-Forwarded-Proto` is trusted.
 
+## Media storage and backups
+
+Uploads live under `MEDIA_ROOT` (default `./media`, overridable with the
+`MEDIA_ROOT` environment variable) and `MEDIA_URL` (default `/media/`). In
+production mount a persistent volume there - otherwise every redeploy loses
+product images, avatars and verification documents:
+
+```bash
+docker volume create easymarket-media
+# One-off deploy step: migrate, then run the app with the volume attached.
+docker run --rm --env-file .env easymarket python manage.py migrate
+docker run --env-file .env -p 8000:8000 -v easymarket-media:/app/media easymarket
+```
+
+S3-compatible object storage is an alternative, but it needs the optional
+`django-storages[s3]` package and storage wiring that this repository does not
+ship; the volume setup above is the supported configuration.
+
+The public part of `MEDIA_ROOT` may be served by a reverse proxy, but the
+`private/` sub-directory (verification documents, backups) must never be
+exposed - those files are only downloaded through authenticated views. Example
+nginx configuration:
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name example.com;
+
+    # Longest prefix wins: block the private media before the public alias.
+    location /media/private/ {
+        return 404;
+    }
+    location /media/ {
+        alias /srv/easymarket/media/;
+        add_header X-Content-Type-Options nosniff;
+        expires 7d;
+    }
+    location /static/ {
+        alias /srv/easymarket/staticfiles/;
+        expires 30d;
+    }
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+}
+```
+
+Admin backups (the `system/backup/` API) are JSON `dumpdata` files written
+under `MEDIA_ROOT/private/backups/` and restored from there, so they survive
+redeploys together with the media volume. Copy that volume off-host regularly;
+an on-disk backup is not a disaster-recovery plan.
+
+
 ## Project Structure
 
 EasyMarket is built around Django's application architecture, separating marketplace functionality, user management, persistence, authentication, and supporting services into maintainable components: `users`, `products`, `marketplace`, `orders`, `payment`, `chat`, `events`, `adminapp`, `staticpages`, with the project configuration in `students/`.

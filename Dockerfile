@@ -26,8 +26,11 @@ RUN SECRET_KEY=build-only-collectstatic \
     ALLOW_IN_MEMORY_CHANNEL_LAYER=1 \
     python manage.py collectstatic --noinput --clear
 
-# Run as an unprivileged user.
+# Run as an unprivileged user. /app/media is the mount point for the
+# persistent media volume; creating it here lets a fresh named volume inherit
+# the runtime user's ownership.
 RUN useradd --create-home --uid 10001 appuser \
+    && mkdir -p /app/media \
     && chown -R appuser:appuser /app
 USER appuser
 
