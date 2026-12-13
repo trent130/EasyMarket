@@ -67,8 +67,8 @@ from .utils.lockout import (
     clear_failures,
     client_ip,
     is_locked_out,
-    lockout_key,
     record_failure,
+    user_lockout_key,
 )
 from .utils.sessions import blacklist_jti, revoke_user_tokens
 from .utils.two_factor import (
@@ -925,7 +925,7 @@ def two_factor_challenge(request):
     if user is None:
         return Response({'error': 'Invalid or expired challenge'}, status=status.HTTP_401_UNAUTHORIZED)
 
-    key = lockout_key(request, str(user.pk))
+    key = user_lockout_key(request, user.pk)
     if is_locked_out(key):
         return Response(
             {'error': 'Too many failed attempts. Try again later.'},
