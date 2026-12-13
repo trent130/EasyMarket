@@ -6,18 +6,56 @@ from rest_framework_simplejwt.exceptions import AuthenticationFailed
 
 CustomUser = get_user_model()
 
+
+def normalize_identifier(identifier):
+    """Coerce an untrusted identifier to the stripped string used for lookup.
+
+    DRF trims string fields before authenticating, so the pre-auth lockout must
+    trim too or a padded spelling would get its own bucket. Non-string values
+    (arbitrary JSON) are stringified instead of crashing the request.
+    """
+    if identifier is None:
+        return ''
+    return str(identifier).strip()
+
+
+def resolve_identifier(identifier):
+    """Resolve a username-or-email identifier to the one account it names.
+
+    Usernames and emails live in two namespaces that can collide (one user's
+    username equals another user's email), so the policy is deterministic:
+
+    1. an exact email match wins - email is the ``USERNAME_FIELD`` and the
+       only identifier accepted by the token and 2FA flows, so the account
+       that can only sign in by email must never be shadowed;
+    2. then an exact username match;
+    3. then a case-insensitive match on either field, lowest primary key
+       first.
+
+    This is the single source of truth shared by password authentication and
+    the pre-authentication lockout key, so failures are always counted against
+    the account whose credentials ``authenticate`` checks, for any spelling.
+    """
+    identifier = normalize_identifier(identifier)
+    if not identifier:
+        return None
+    user = CustomUser.objects.filter(email=identifier).first()
+    if user is None:
+        user = CustomUser.objects.filter(username=identifier).first()
+    if user is None:
+        user = CustomUser.objects.filter(
+            Q(username__iexact=identifier) | Q(email__iexact=identifier)
+        ).order_by('pk').first()
+    return user
+
+
 class EmailOrUsernameModelBackend(ModelBackend):
     def authenticate(self, request, username=None, password=None, **kwargs):
         if username is None:
             username = kwargs.get(CustomUser.USERNAME_FIELD)
         if username is None or password is None:
             return None
-        # One query for either identifier. Ordering by pk makes the collision
-        # case (one user's username equals another user's email) deterministic
-        # and identical to the pre-auth lockout resolver in utils.lockout.
-        user = CustomUser.objects.filter(
-            Q(username=username) | Q(email=username)
-        ).order_by('pk').first()
+        user = resolve_identifier(username)
         if user is None:
             # Run the password hasher anyway so a missing account takes the
             # same time as a wrong password (prevents enumeration by timing).

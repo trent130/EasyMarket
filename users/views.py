@@ -861,9 +861,12 @@ class CustomTokenObtainPairView(TokenObtainPairView):
     throttle_classes = [TokenObtainThrottle]
 
     def post(self, request, *args, **kwargs):
+        # Key on the field the serializer authenticates (USERNAME_FIELD), not
+        # on any extra untrusted field: a caller can rotate `username` while
+        # the password being checked belongs to the email account.
         key = account_lockout_key(
             request,
-            request.data.get('username', '') or request.data.get('email', ''),
+            request.data.get(CustomUser.USERNAME_FIELD, ''),
         )
         if is_locked_out(key):
             return Response(
@@ -953,9 +956,11 @@ def two_factor_challenge(request):
         record_failure(key)
         return Response({'error': 'Invalid two-factor token'}, status=status.HTTP_401_UNAUTHORIZED)
 
-    clear_failures(key)
+    # Claim the single-use challenge before resetting the shared budget: a
+    # replayed or raced challenge must not clear accumulated failures.
     if not consume_challenge_token(jti):
         return Response({'error': 'Challenge already used'}, status=status.HTTP_401_UNAUTHORIZED)
+    clear_failures(key)
     refresh = _issue_tokens(user, two_factor_verified=True)
     _record_session(request, user, refresh)
     return Response(_auth_payload(user, refresh), status=status.HTTP_200_OK)
