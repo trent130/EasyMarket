@@ -18,7 +18,12 @@ from users import views as user_views
 from users.authentication import EmailOrUsernameModelBackend
 from users.models import CustomUser, Student, UserSession
 from users.utils import two_factor as tf_utils
-from users.utils.lockout import account_lockout_key, client_ip, lockout_key
+from users.utils.lockout import (
+    account_lockout_key,
+    client_ip,
+    lockout_key,
+    user_lockout_key,
+)
 
 pytestmark = pytest.mark.django_db
 
@@ -810,13 +815,16 @@ class TestThrottlingAndLockout:
         )
         assert resp.status_code == 200
 
-        # Count restarted at 1, so this is a 400, not a lockout.
-        resp = client.post(
-            '/api/users/auth/signin/',
-            {'username_or_email': student.user.email, 'password': 'wrong-password'},
-            content_type='application/json',
-        )
-        assert resp.status_code == 400
+        # Count restarted at 1, so this is a 400, not a lockout. A second
+        # failure must also be a 400: if the bucket had not been cleared, the
+        # first one would have locked it and this one would be 429.
+        for _ in range(2):
+            resp = client.post(
+                '/api/users/auth/signin/',
+                {'username_or_email': student.user.email, 'password': 'wrong-password'},
+                content_type='application/json',
+            )
+            assert resp.status_code == 400
 
     def test_password_success_clears_when_2fa_is_disabled(self, client):
         cache.clear()
@@ -1106,29 +1114,86 @@ class TestAccountLockoutKey:
         import uuid
 
         # The email owner has the higher pk, so email-first resolution and
-        # pk-order resolution disagree unless both use the same tie-break.
-        first = CustomUserFactory(
+        # pk-order resolution disagree unless both use the same policy.
+        CustomUserFactory(
             id=uuid.UUID('00000000-0000-0000-0000-000000000001'),
             username='collision@example.com',
             email='first@example.com',
         )
-        second = CustomUserFactory(
+        email_owner = CustomUserFactory(
             id=uuid.UUID('00000000-0000-0000-0000-000000000002'),
             username='second',
             email='collision@example.com',
         )
-        expected_pk = min(first.pk, second.pk)
         request = rf.get('/')
 
-        # authenticate() and the pre-auth lockout resolver pick the same row
-        # (lowest pk), so the bucket punished is the one whose password is
-        # checked.
+        # Email is USERNAME_FIELD, so the exact email match wins the collision
+        # and the pre-auth lockout bucket follows the same row.
         resolved = EmailOrUsernameModelBackend().authenticate(
             request=None, username='collision@example.com', password='testpass123'
         )
-        assert resolved.pk == expected_pk
+        assert resolved.pk == email_owner.pk
         assert account_lockout_key(request, 'collision@example.com') == lockout_key(
-            request, f'user:{expected_pk}'
+            request, f'user:{email_owner.pk}'
+        )
+
+    def test_full_authenticate_and_bucket_agree_on_collision(self, rf):
+        import uuid
+
+        from django.contrib.auth import authenticate
+
+        # One user's username equals another user's email. The email owner has
+        # the higher pk, so pk-order resolution would check the username owner
+        # first while a fallback backend could still return the email owner.
+        username_owner = CustomUserFactory(
+            id=uuid.UUID('00000000-0000-0000-0000-000000000001'),
+            username='shared@example.com',
+            email='usernameowner@example.com',
+        )
+        email_owner = CustomUserFactory(
+            id=uuid.UUID('00000000-0000-0000-0000-000000000002'),
+            username='emailowner',
+            email='shared@example.com',
+        )
+        username_owner.set_password('username-pass')
+        username_owner.save()
+        email_owner.set_password('email-pass')
+        email_owner.save()
+        request = rf.get('/')
+
+        resolved = authenticate(
+            request=request, username='shared@example.com', password='email-pass'
+        )
+        assert resolved is not None
+        assert resolved.pk == email_owner.pk
+        assert account_lockout_key(request, 'shared@example.com') == user_lockout_key(
+            request, resolved.pk
+        )
+
+    def test_exact_match_wins_over_case_variant(self, rf):
+        import uuid
+
+        # A case variant of the username has the lower pk; the exact email
+        # spelling must still resolve to the email owner.
+        CustomUserFactory(
+            id=uuid.UUID('00000000-0000-0000-0000-000000000001'),
+            username='bob@example.com',
+            email='usernameowner@example.com',
+        )
+        email_owner = CustomUserFactory(
+            id=uuid.UUID('00000000-0000-0000-0000-000000000002'),
+            username='emailowner',
+            email='Bob@Example.com',
+        )
+        request = rf.get('/')
+
+        resolved = EmailOrUsernameModelBackend().authenticate(
+            request=None, username='Bob@Example.com', password='testpass123'
+        )
+        assert resolved is not None
+        assert resolved.pk == email_owner.pk
+        assert account_lockout_key(request, 'Bob@Example.com') == user_lockout_key(
+            request, resolved.pk
         )
 
     def test_case_variant_bucket_matches_the_account_authenticate_checks(self, rf):

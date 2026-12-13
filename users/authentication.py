@@ -8,12 +8,17 @@ CustomUser = get_user_model()
 
 
 def resolve_identifier(identifier):
-    """Resolve a username-or-email identifier to the account it names.
+    """Resolve a username-or-email identifier to the one account it names.
 
-    A user can sign in with either the username or the email, and the two
-    namespaces can collide (one user's username equals another user's email),
-    so the tie-break is deterministic: lowest primary key wins. Matching is
-    case-insensitive.
+    Usernames and emails live in two namespaces that can collide (one user's
+    username equals another user's email), so the policy is deterministic:
+
+    1. an exact email match wins - email is the ``USERNAME_FIELD`` and the
+       only identifier accepted by the token and 2FA flows, so the account
+       that can only sign in by email must never be shadowed;
+    2. then an exact username match;
+    3. then a case-insensitive match on either field, lowest primary key
+       first.
 
     This is the single source of truth shared by password authentication and
     the pre-authentication lockout key, so failures are always counted against
@@ -21,9 +26,14 @@ def resolve_identifier(identifier):
     """
     if not identifier:
         return None
-    return CustomUser.objects.filter(
-        Q(username__iexact=identifier) | Q(email__iexact=identifier)
-    ).order_by('pk').first()
+    user = CustomUser.objects.filter(email=identifier).first()
+    if user is None:
+        user = CustomUser.objects.filter(username=identifier).first()
+    if user is None:
+        user = CustomUser.objects.filter(
+            Q(username__iexact=identifier) | Q(email__iexact=identifier)
+        ).order_by('pk').first()
+    return user
 
 
 class EmailOrUsernameModelBackend(ModelBackend):
