@@ -70,6 +70,18 @@ class OrderCreateSerializer(serializers.ModelSerializer):
     def validate_items(self, value):
         if not value:
             raise serializers.ValidationError('At least one item is required.')
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if user is not None and user.is_authenticated:
+            # Defense in depth: the cart is client-manipulable, so the order
+            # itself must refuse a seller buying their own listing.
+            product_ids = [item['product_id'] for item in value]
+            if Product.objects.filter(
+                id__in=product_ids, student__user=user
+            ).exists():
+                raise serializers.ValidationError(
+                    'You cannot buy your own listing.'
+                )
         return value
 
     def create(self, validated_data):
