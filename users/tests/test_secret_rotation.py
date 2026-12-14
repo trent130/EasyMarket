@@ -10,7 +10,7 @@ import pytest
 from cryptography.fernet import InvalidToken
 from django.core.management import call_command
 
-from users.models import CustomUser, Student
+from users.models import CustomUser
 from users.utils import two_factor as tf_utils
 from users.utils.crypto import decrypt_secret, encrypt_secret
 
@@ -24,26 +24,25 @@ def fast_hashers(settings):
     settings.PASSWORD_HASHERS = ['django.contrib.auth.hashers.MD5PasswordHasher']
 
 
-def make_student(enable_2fa=True, secret=None):
+def make_user(enable_2fa=True, secret=None):
     user = CustomUser.objects.create_user(
         email='rotation@example.com',
         username='rotation',
         password=PASSWORD,
         user_type='student',
     )
-    student = Student.objects.get(user=user)
     if enable_2fa:
         secret = secret or pyotp.random_base32()
-        student.set_totp_secret(secret)
-        student.two_factor_enabled = True
-        student.save()
-    return student, secret
+        user.set_totp_secret(secret)
+        user.two_factor_enabled = True
+        user.save()
+    return user, secret
 
 
-def challenge_for(client, student):
+def challenge_for(client, user):
     resp = client.post(
         '/api/users/auth/signin/',
-        {'username_or_email': student.user.username, 'password': PASSWORD},
+        {'username_or_email': user.username, 'password': PASSWORD},
         content_type='application/json',
     )
     assert resp.status_code == 200
@@ -96,16 +95,16 @@ class TestKeyRotation:
 class TestUndecryptableSecret:
     def test_consume_totp_returns_false_instead_of_raising(self, settings):
         settings.TWO_FACTOR_ENCRYPTION_KEYS = ['old-key']
-        student, secret = make_student()
+        user, secret = make_user()
         settings.TWO_FACTOR_ENCRYPTION_KEYS = ['some-other-key']
 
-        assert tf_utils.consume_totp(student, pyotp.TOTP(secret).now()) is False
+        assert tf_utils.consume_totp(user, pyotp.TOTP(secret).now()) is False
 
     def test_challenge_accepts_backup_code_instead_of_500(self, client, settings):
         settings.TWO_FACTOR_ENCRYPTION_KEYS = ['old-key']
-        student, secret = make_student()
-        backup_codes = student.generate_backup_codes()
-        challenge = challenge_for(client, student)
+        user, secret = make_user()
+        backup_codes = user.generate_backup_codes()
+        challenge = challenge_for(client, user)
 
         # The TOTP secret can no longer be decrypted: the TOTP attempt is a
         # clean 401, not a server error.
@@ -129,26 +128,26 @@ class TestUndecryptableSecret:
 class TestReencryptCommand:
     def test_reencrypts_secrets_for_rotation(self, settings):
         settings.TWO_FACTOR_ENCRYPTION_KEYS = ['old-key']
-        student, secret = make_student()
+        user, secret = make_user()
 
         settings.TWO_FACTOR_ENCRYPTION_KEYS = ['new-key', 'old-key']
         out = StringIO()
         call_command('reencrypt_2fa_secrets', stdout=out)
 
-        student.refresh_from_db()
+        user.refresh_from_db()
         settings.TWO_FACTOR_ENCRYPTION_KEYS = ['new-key']
-        assert student.get_totp_secret() == secret
+        assert user.get_totp_secret() == secret
         assert 'Re-encrypted 1 secret(s), skipped 0.' in out.getvalue()
 
     def test_skips_secrets_no_key_can_decrypt(self, settings):
         settings.TWO_FACTOR_ENCRYPTION_KEYS = ['old-key']
-        student, _ = make_student()
+        user, _ = make_user()
         settings.TWO_FACTOR_ENCRYPTION_KEYS = ['some-other-key']
 
         err = StringIO()
         call_command('reencrypt_2fa_secrets', stderr=err)
 
-        student.refresh_from_db()
+        user.refresh_from_db()
         with pytest.raises(InvalidToken):
-            student.get_totp_secret()
-        assert 'Skipping student' in err.getvalue()
+            user.get_totp_secret()
+        assert 'Skipping user' in err.getvalue()
