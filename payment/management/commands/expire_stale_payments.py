@@ -124,20 +124,24 @@ class Command(BaseCommand):
             status='failed', audit_logs__action='unverified_success'
         ).distinct()
         for attempt in candidates.iterator():
-            success_audit = attempt.audit_logs.filter(
+            success_audits = attempt.audit_logs.filter(
                 action='unverified_success'
-            ).first()
-            if success_audit is None:
+            )
+            first_success = success_audits.order_by('created_at').first()
+            latest_success = success_audits.order_by('-created_at').first()
+            if first_success is None:
                 continue
             if attempt.audit_logs.filter(
                 action__in=(
                     'unverified_success_closed',
                     'unverified_success_expired',
                 ),
-                created_at__gt=success_audit.created_at,
+                created_at__gt=latest_success.created_at,
             ).exists():
                 continue
-            age = (now - success_audit.created_at).total_seconds()
+            # Measured from the first evidence: a replayed callback must not
+            # reset the retry bound.
+            age = (now - first_success.created_at).total_seconds()
             if age > max_age:
                 PaymentAuditLog.objects.create(
                     transaction=attempt,

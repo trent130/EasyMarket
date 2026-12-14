@@ -5,6 +5,7 @@ from decimal import Decimal, InvalidOperation
 
 from django.conf import settings
 from django.db import transaction as db_transaction
+from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status, viewsets
@@ -498,15 +499,26 @@ def _reopen_refund(
     )
 
 
-def _reversal_already_settled(transaction, conversation_id):
+def _reversal_already_settled(transaction, callback_ids):
     """True when a reversal callback belongs to an earlier settled reversal.
 
     The M-Pesa receipt is shared by every reversal of the same payment, so it
-    alone cannot tell a delayed callback from one for the current claim. A
-    ConversationID already recorded by a previous reversal (or a callback
-    without one once a previous reversal was settled) must not settle the
-    current claim: that would count the same reversal twice.
+    alone cannot tell a delayed callback from one for the current claim.
+    Callbacks may carry the ConversationID or the OriginatorConversationID,
+    so both are compared against every settled reversal. Settlements recorded
+    before the current claim started (its refund_requested audit) are the
+    only ones that count: the claim's own timeout is not a settlement.
     """
+    callback_ids = {
+        str(value) for value in callback_ids if value
+    }
+    claim_ids = {
+        transaction.reversal_conversation_id,
+        transaction.reversal_originator_conversation_id,
+    } - {''}
+    if callback_ids & claim_ids:
+        # It names the reversal this claim is waiting for.
+        return False
     # Every action that settles or releases a reversal, whichever path wrote
     # it: callbacks and the reconcile_refunds command.
     settled = PaymentAuditLog.objects.filter(
@@ -519,13 +531,32 @@ def _reversal_already_settled(transaction, conversation_id):
             'refund_reopened',
         ),
     )
-    if conversation_id:
+    claim_start = (
+        PaymentAuditLog.objects.filter(
+            transaction=transaction, action='refund_requested'
+        )
+        .order_by('-created_at')
+        .values_list('created_at', flat=True)
+        .first()
+    )
+    if claim_start is not None:
+        # A callback for a reversal settled before this claim began is stale.
+        settled = settled.filter(created_at__lt=claim_start)
+    if not callback_ids:
+        # Neither id: keep the conservative rule once a reversal was settled.
         return settled.filter(
-            details__conversation_id=conversation_id
+            action__in=('refund_confirmed', 'partial_refund_confirmed')
         ).exists()
-    return settled.filter(
-        action__in=('refund_confirmed', 'partial_refund_confirmed')
-    ).exists()
+    for details in settled.values_list('details', flat=True):
+        if not isinstance(details, dict):
+            continue
+        recorded = {
+            str(details.get('conversation_id') or ''),
+            str(details.get('originator_conversation_id') or ''),
+        }
+        if callback_ids & recorded:
+            return True
+    return False
 
 
 def _query_reversal_status(transaction):
@@ -573,11 +604,16 @@ def _reconcile_refund(transaction, outcome, source, reason='', details=None):
         locked = Transaction.objects.select_for_update().get(pk=transaction.pk)
         if locked.status != 'refund_pending':
             return False
-        # Record the reversal this settlement belongs to: the receipt is
-        # shared by every reversal of a payment, so a later delayed callback
-        # can only be attributed to the old reversal through its id.
+        # Record both ids of the reversal this settlement belongs to: the
+        # receipt is shared by every reversal of a payment, so a later
+        # delayed callback can only be attributed to the old reversal
+        # through its ids (Daraja may send either one).
         settlement_details.setdefault(
             'conversation_id', locked.reversal_conversation_id
+        )
+        settlement_details.setdefault(
+            'originator_conversation_id',
+            locked.reversal_originator_conversation_id,
         )
         if outcome == 'reversed':
             reversed_amount = locked.refund_amount
@@ -883,9 +919,10 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
             # Never let a delayed callback from a previous reversal match
             # this claim.
             locked.reversal_conversation_id = ''
+            locked.reversal_originator_conversation_id = ''
             locked.save(update_fields=[
                 'status', 'refund_amount', 'reversal_conversation_id',
-                'updated_at',
+                'reversal_originator_conversation_id', 'updated_at',
             ])
             PaymentAuditLog.objects.create(
                 transaction=locked,
@@ -955,10 +992,17 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
 
         with db_transaction.atomic():
             locked = Transaction.objects.select_for_update().get(pk=transaction.pk)
-            locked.reversal_conversation_id = (
-                refund_response.get('conversation_id') or ''
+            locked.reversal_conversation_id = _bounded_text(
+                refund_response.get('conversation_id'), 100
             )
-            locked.save(update_fields=['reversal_conversation_id', 'updated_at'])
+            locked.reversal_originator_conversation_id = _bounded_text(
+                refund_response.get('originator_conversation_id'), 100
+            )
+            locked.save(update_fields=[
+                'reversal_conversation_id',
+                'reversal_originator_conversation_id',
+                'updated_at',
+            ])
         return Response({
             'message': 'Refund request accepted; awaiting provider confirmation',
             'refund_id': refund_response.get('refund_id'),
@@ -1215,11 +1259,11 @@ def mpesa_reversal_callback(request):
         logger.warning('Malformed M-Pesa reversal callback')
         return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
     # The callback is unauthenticated: every value copied into an audit row
-    # is bounded to the stored field sizes.
-    conversation_id = _bounded_text(
-        result.get('ConversationID') or result.get('OriginatorConversationID'),
-        100,
-    )
+    # is bounded to the stored field sizes. Daraja may send either id field,
+    # so both are kept separate and both are matched.
+    conversation_id = _bounded_text(result.get('ConversationID'), 100)
+    originator_id = _bounded_text(result.get('OriginatorConversationID'), 100)
+    callback_id = conversation_id or originator_id
     result_code = _bounded_text(result.get('ResultCode'), 20)
     # Daraja uses ResultType 1 for a queue timeout; a timeout is not a
     # rejection and must not release the refund claim. Match the description
@@ -1231,23 +1275,26 @@ def mpesa_reversal_callback(request):
         or 'timed out' in result_desc
     )
     logger.info(
-        'M-Pesa reversal callback ConversationID=%s ResultCode=%s TransactionID=%s',
+        'M-Pesa reversal callback ConversationID=%s OriginatorConversationID=%s '
+        'ResultCode=%s TransactionID=%s',
         conversation_id,
+        originator_id,
         result.get('ResultCode'),
         result.get('TransactionID'),
     )
     result_transaction_id = _bounded_text(result.get('TransactionID'), 50)
     transaction = None
-    matched_by = 'conversation_id'
-    if conversation_id:
+    matched_by = 'conversation_id' if conversation_id else 'originator_conversation_id'
+    if callback_id:
         transaction = Transaction.objects.filter(
-            reversal_conversation_id=conversation_id
+            Q(reversal_conversation_id=callback_id)
+            | Q(reversal_originator_conversation_id=callback_id)
         ).first()
     if transaction is None and result_transaction_id:
-        # Daraja does not always echo the ConversationID. While a refund is
-        # in flight the stored receipt still identifies the claim; the
-        # receipt check under the lock below runs either way.
-        candidate = (
+        # Daraja does not always echo the ids. While a refund is in flight
+        # the stored receipt still identifies the claim; the checks under
+        # the lock below decide whether the callback is really for it.
+        transaction = (
             Transaction.objects.filter(
                 status='refund_pending',
                 mpesa_receipt=result_transaction_id,
@@ -1255,24 +1302,12 @@ def mpesa_reversal_callback(request):
             .order_by('-updated_at')
             .first()
         )
-        if candidate is not None and _reversal_already_settled(
-            candidate, conversation_id
-        ):
-            # A delayed/replayed callback from an earlier reversal: the
-            # receipt is the same, the reversal is not.
-            logger.warning(
-                'Ignoring reversal callback %s: it belongs to an earlier '
-                'reversal of transaction %s',
-                conversation_id,
-                candidate.transaction_id,
-            )
-        else:
-            transaction = candidate
-            matched_by = 'mpesa_receipt'
+        matched_by = 'mpesa_receipt'
     if transaction is None:
         logger.warning(
-            'M-Pesa reversal callback for unknown ConversationID %s',
+            'M-Pesa reversal callback for unknown conversation ids %s/%s',
             conversation_id,
+            originator_id,
         )
         return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
     logger.info(
@@ -1293,6 +1328,20 @@ def mpesa_reversal_callback(request):
         )
         locked = Transaction.objects.select_for_update().get(pk=transaction.pk)
         if locked.status != 'refund_pending':
+            return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
+        # Re-checked under the lock: a new claim may have started between the
+        # lookup above and this lock, and a delayed callback for an earlier
+        # reversal must never settle it (that would count it twice).
+        if _reversal_already_settled(
+            locked, {conversation_id, originator_id}
+        ):
+            logger.warning(
+                'Ignoring reversal callback %s/%s: it belongs to an earlier '
+                'reversal of transaction %s',
+                conversation_id,
+                originator_id,
+                locked.transaction_id,
+            )
             return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
         # The callback is unauthenticated: only accept it when it refers to
         # the M-Pesa receipt stored for this transaction.
@@ -1317,6 +1366,7 @@ def mpesa_reversal_callback(request):
                 action='refund_timeout',
                 details={
                     'conversation_id': conversation_id,
+                    'originator_conversation_id': originator_id,
                     'result_code': result_code,
                     'result_desc': _bounded_text(result.get('ResultDesc')),
                 },
@@ -1335,6 +1385,7 @@ def mpesa_reversal_callback(request):
                 source='reversal_callback',
                 details={
                     'conversation_id': conversation_id,
+                    'originator_conversation_id': originator_id,
                     'result_code': result_code,
                     'matched_by': matched_by,
                 },
@@ -1348,6 +1399,7 @@ def mpesa_reversal_callback(request):
                 action='refund_failed',
                 details={
                     'conversation_id': conversation_id,
+                    'originator_conversation_id': originator_id,
                     'result_code': result_code,
                     'result_desc': _bounded_text(result.get('ResultDesc')),
                     'matched_by': matched_by,
