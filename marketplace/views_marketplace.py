@@ -75,7 +75,10 @@ class CartViewSet(viewsets.ModelViewSet):
             Cart.objects
             .filter(user=self.request.user)
             .prefetch_related(
-                Prefetch('cartitem_set', queryset=CartItem.objects.select_related('product'))
+                Prefetch(
+                    'cartitem_set',
+                    queryset=CartItem.objects.select_related('product__student__user'),
+                )
             )
         )
 
@@ -85,7 +88,10 @@ class CartViewSet(viewsets.ModelViewSet):
             cart = (
                 Cart.objects
                 .prefetch_related(
-                    Prefetch('cartitem_set', queryset=CartItem.objects.select_related('product'))
+                    Prefetch(
+                        'cartitem_set',
+                        queryset=CartItem.objects.select_related('product__student__user'),
+                    )
                 )
                 .get(user=request.user)
             )
@@ -801,7 +807,7 @@ class SearchView(APIView):
         sort_by = request.query_params.get('sort_by', 'relevance')
 
         # Only publicly visible listings are searchable
-        products = Product.objects.visible()
+        products = Product.objects.visible().select_related('student__user')
 
         # Apply filters
         if query:
@@ -899,7 +905,7 @@ def get_recommendations(request):
     )
 
     # Get recommended products
-    recommended = Product.objects.visible().filter(
+    recommended = Product.objects.visible().select_related('student__user').filter(
         category__in=user_categories
     ).exclude(
         cartitem__cart__user=request.user

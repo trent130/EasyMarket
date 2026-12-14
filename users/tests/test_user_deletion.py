@@ -1,5 +1,9 @@
 """Deleting an account must never delete financial history."""
+import json
+
 import pytest
+from django.contrib.admin.models import DELETION, LogEntry
+from django.contrib.contenttypes.models import ContentType
 from django.db.models.deletion import ProtectedError
 from django.urls import reverse
 
@@ -244,6 +248,54 @@ class TestAdminDeletion:
         content = resp.content.decode()
         assert 'cannot be deleted' in content
         assert 'deleted successfully' not in content
+
+    def _deletion_logs(self, user):
+        return LogEntry.objects.filter(
+            action_flag=DELETION,
+            content_type=ContentType.objects.get_for_model(CustomUser),
+            object_id=str(user.pk),
+        )
+
+    def test_blocked_delete_writes_no_deletion_log(self, superuser_client):
+        user = make_user()
+        OrderFactory(user=user)
+
+        superuser_client.post(
+            reverse('admin:users_customuser_delete', args=[user.pk]),
+            {'post': 'yes'},
+        )
+
+        assert CustomUser.objects.filter(pk=user.pk).exists()
+        assert not self._deletion_logs(user).exists()
+
+    def test_completed_delete_writes_a_deletion_log(self, superuser_client):
+        user = make_user()
+
+        superuser_client.post(
+            reverse('admin:users_customuser_delete', args=[user.pk]),
+            {'post': 'yes'},
+        )
+
+        assert not CustomUser.objects.filter(pk=user.pk).exists()
+        assert self._deletion_logs(user).exists()
+
+    def test_popup_delete_of_a_blocked_user_does_not_report_deletion(
+        self, superuser_client
+    ):
+        user = make_user()
+        OrderFactory(user=user)
+
+        resp = superuser_client.post(
+            reverse('admin:users_customuser_delete', args=[user.pk]),
+            {'post': 'yes', '_popup': '1'},
+        )
+
+        assert resp.status_code == 200
+        assert CustomUser.objects.filter(pk=user.pk).exists()
+        assert not self._deletion_logs(user).exists()
+        popup_data = json.loads(resp.context['popup_response_data'])
+        assert popup_data['action'] != 'delete'
+        assert popup_data['value'] == str(user.pk)
 
     def test_delete_page_blocks_a_seller_with_protected_products(self, superuser_client):
         seller = make_seller_with_sold_product()

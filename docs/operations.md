@@ -80,3 +80,47 @@ Operationally: keep Redis highly available, monitor it, and do **not** add
 `IGNORE_EXCEPTIONS` to the `security` alias - a silent miss is
 indistinguishable from a clean state.
 
+## In-memory channel layer and cache (development only)
+
+`DEBUG=False` refuses to boot without Redis unless
+`ALLOW_IN_MEMORY_CHANNEL_LAYER=1` is set. That escape hatch switches
+`CHANNEL_LAYERS` and both `CACHES` aliases to per-process in-memory backends
+(`InMemoryChannelLayer`, `LocMemCache`).
+
+LocMem state lives inside each worker process. With more than one worker
+(gunicorn/uvicorn workers, several containers) it is not shared:
+
+- Lockout counters are per worker, so an attacker gets a fresh set of
+  attempts on every worker.
+- A 2FA challenge created by one worker is invisible to the others, so
+  completing sign-in can fail at random.
+- The TOTP replay guard is per worker, so the same code can be accepted
+  twice on different workers.
+
+Use it only for a single-process development or test setup. Production
+requires Redis (`REDIS_HOST`), which keeps this state shared across workers.
+
+## Third-party migration drift (django-daraja)
+
+`django-daraja==1.3.0` ships migrations generated for an older Django. Under
+the current Django its `accesstoken.id` field no longer matches the model, so
+a global `python manage.py makemigrations --check` wants to create
+`0003_alter_accesstoken_id` inside site-packages (confirm with
+`python manage.py makemigrations django_daraja --check --dry-run`).
+
+Scope the check to this project's apps instead:
+
+```bash
+python manage.py makemigrations --check --dry-run <project-app-labels>
+```
+
+If a truly global check is needed, run it with a settings override that
+disables that app's migrations for the check only:
+
+```python
+MIGRATION_MODULES = {'django_daraja': None}
+```
+
+Do not put that override in the production settings: it stops `migrate` from
+applying the package's migrations. Do not vendor or patch the package.
+
