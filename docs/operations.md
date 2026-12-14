@@ -99,3 +99,28 @@ LocMem state lives inside each worker process. With more than one worker
 
 Use it only for a single-process development or test setup. Production
 requires Redis (`REDIS_HOST`), which keeps this state shared across workers.
+
+## Third-party migration drift (django-daraja)
+
+`django-daraja==1.3.0` ships migrations generated for an older Django. Under
+the current Django its `accesstoken.id` field no longer matches the model, so
+a global `python manage.py makemigrations --check` wants to create
+`0003_alter_accesstoken_id` inside site-packages (confirm with
+`python manage.py makemigrations django_daraja --check --dry-run`).
+
+Scope the check to this project's apps instead:
+
+```bash
+python manage.py makemigrations --check --dry-run <project-app-labels>
+```
+
+If a truly global check is needed, run it with a settings override that
+disables that app's migrations for the check only:
+
+```python
+MIGRATION_MODULES = {'django_daraja': None}
+```
+
+Do not put that override in the production settings: it stops `migrate` from
+applying the package's migrations. Do not vendor or patch the package.
+
