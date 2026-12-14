@@ -725,6 +725,15 @@ class TestProductAPI:
         resp = client.get("/api/products/products/search/", {"q": "Searchable"})
         assert resp.status_code == 200
 
+    def test_search_q_narrows_results(self, client):
+        matching = ProductFactory(title="Linear Algebra Notes", is_active=True)
+        ProductFactory(title="Physics Handbook", is_active=True)
+
+        resp = client.get("/api/products/products/search/", {"q": "Linear Algebra"})
+
+        assert resp.status_code == 200
+        assert {row["id"] for row in resp.json()["results"]} == {matching.id}
+
     def test_trending(self, client):
         ProductFactory()
         resp = client.get("/api/products/products/trending/")

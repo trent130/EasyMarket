@@ -647,14 +647,11 @@ class WishListViewSet(viewsets.ModelViewSet):
                 seller_username = product.student.user.username
 
                 if seller_id not in sellers_data:
+                    # Public seller identity only - no email or account dates.
                     sellers_data[seller_id] = {
                         'seller': {
                             'id': seller_id,
                             'username': seller_username,
-                            'first_name': product.student.user.first_name,
-                            'last_name': product.student.user.last_name,
-                            'email': product.student.user.email,
-                            'date_joined': product.student.user.date_joined,
                         },
                         'products': []
                     }

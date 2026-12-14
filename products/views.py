@@ -356,8 +356,10 @@ class ProductViewSet(viewsets.ModelViewSet):
         if cached_results:
             return Response(cached_results)
 
+        # The frontend sends the canonical `q`; keep `query` for older clients.
+        query = request.query_params.get('q') or data.get('query')
         queryset = search_products(
-            query=data.get('query'),
+            query=query,
             filters={
                 'category': data.get('category'),
                 'min_price': data.get('min_price'),
