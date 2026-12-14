@@ -640,6 +640,43 @@ class TestProductAPI:
         )
         assert resp.status_code == 201
 
+    def test_save_draft_persists_textbook_fields(self, client, jwt_client_factory):
+        student = StudentFactory()
+        cat = CategoryFactory()
+        client = jwt_client_factory(student.user)
+
+        resp = client.post(
+            "/api/products/products/my-products/draft/",
+            {
+                "title": "Linear Algebra",
+                "description": "Textbook",
+                "category": cat.id,
+                "price": "15.00",
+                "condition": "new",
+                "isbn": "9780000000456",
+                "author": "Strang",
+                "edition": "5th",
+                "course_code": "MATH101",
+                "subject": "Mathematics",
+                "exchange_option": "sell",
+            },
+            content_type="application/json",
+        )
+
+        assert resp.status_code == 201
+        body = resp.json()
+        assert body['isbn'] == "9780000000456"
+        assert body['author'] == "Strang"
+        assert body['edition'] == "5th"
+        assert body['course_code'] == "MATH101"
+        assert body['subject'] == "Mathematics"
+        assert body['exchange_option'] == "sell"
+
+        from products.models import Product
+        draft = Product.objects.get(pk=body['id'])
+        assert draft.isbn == "9780000000456"
+        assert draft.course_code == "MATH101"
+
     def test_manage_draft_get(self, client, jwt_client_factory):
         student = StudentFactory()
         product = ProductFactory(student=student, is_active=False, is_draft=True)
