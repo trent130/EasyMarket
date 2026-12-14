@@ -138,57 +138,50 @@ class TestStudentModel:
         assert str(student) == "Sam Smith (Student)"
 
 
-class TestStudent2FA:
+class TestUser2FA:
     def test_2fa_disabled_by_default(self):
         user = CustomUser.objects.create_user(
             email="2fa@example.com", username="2fa", first_name="2FA",
             password="p", user_type='student'
         )
-        student = Student.objects.get(user=user)
-        assert student.is_2fa_enabled() is False
+        assert user.is_2fa_enabled() is False
 
     def test_enable_2fa(self):
-        student = Student.objects.last()
-        if student is None:
-            user = CustomUser.objects.create_user(
-                email="2fa2@example.com", username="2fa2", first_name="2FA",
-                password="p", user_type='student'
-            )
-            student = Student.objects.get(user=user)
-        student.two_factor_enabled = True
-        student.save()
-        assert student.is_2fa_enabled() is True
+        user = CustomUser.objects.create_user(
+            email="2fa2@example.com", username="2fa2", first_name="2FA",
+            password="p", user_type='student'
+        )
+        user.two_factor_enabled = True
+        user.save()
+        assert user.is_2fa_enabled() is True
 
     def test_generate_backup_codes(self):
         user = CustomUser.objects.create_user(
             email="bc@example.com", username="bc", first_name="B",
             password="p", user_type='student'
         )
-        student = Student.objects.get(user=user)
-        codes = student.generate_backup_codes(count=4)
+        codes = user.generate_backup_codes(count=4)
         assert len(codes) == 4
-        assert len(student.backup_codes) == 4
+        assert len(user.backup_codes) == 4
 
     def test_verify_backup_code_valid(self):
         user = CustomUser.objects.create_user(
             email="bc2@example.com", username="bc2", first_name="B2",
             password="p", user_type='student'
         )
-        student = Student.objects.get(user=user)
-        codes = student.generate_backup_codes(count=2)
+        codes = user.generate_backup_codes(count=2)
         first_code = codes[0]
-        result = student.verify_backup_code(first_code)
+        result = user.verify_backup_code(first_code)
         assert result is True
-        assert first_code not in student.backup_codes
+        assert first_code not in user.backup_codes
 
     def test_verify_backup_code_invalid(self):
         user = CustomUser.objects.create_user(
             email="bc3@example.com", username="bc3", first_name="B3",
             password="p", user_type='student'
         )
-        student = Student.objects.get(user=user)
-        student.generate_backup_codes(count=2)
-        result = student.verify_backup_code("INVALID-CODE")
+        user.generate_backup_codes(count=2)
+        result = user.verify_backup_code("INVALID-CODE")
         assert result is False
 
 
@@ -554,12 +547,12 @@ class TestValidateBackupCodeAPI:
         token['2fa'] = two_factor
         return str(token)
 
-    def _post(self, client, student, code, two_factor=True):
+    def _post(self, client, user, code, two_factor=True):
         return client.post(
             self.URL,
             {"code": code},
             content_type="application/json",
-            HTTP_AUTHORIZATION=f"Bearer {self._token(student.user, two_factor)}",
+            HTTP_AUTHORIZATION=f"Bearer {self._token(user, two_factor)}",
         )
 
     def test_validate_backup_code_requires_auth(self, client):
@@ -567,42 +560,42 @@ class TestValidateBackupCodeAPI:
         assert resp.status_code == 401
 
     def test_unverified_token_cannot_consume_a_backup_code(self, client):
-        student = StudentFactory(two_factor_enabled=True)
-        code = student.generate_backup_codes()[0]
+        user = CustomUserFactory(two_factor_enabled=True)
+        code = user.generate_backup_codes()[0]
 
-        resp = self._post(client, student, code, two_factor=False)
+        resp = self._post(client, user, code, two_factor=False)
 
         assert resp.status_code == 403
-        student.refresh_from_db()
-        assert len(student.backup_codes) == 8
+        user.refresh_from_db()
+        assert len(user.backup_codes) == 8
 
     def test_validate_backup_code_2fa_not_enabled(self, client):
-        student = StudentFactory(two_factor_enabled=False)
-        resp = self._post(client, student, "XXXXXXXX")
+        user = CustomUserFactory(two_factor_enabled=False)
+        resp = self._post(client, user, "XXXXXXXX")
         assert resp.status_code == 400
 
     def test_validate_backup_code_invalid(self, client):
-        student = StudentFactory(two_factor_enabled=True)
-        student.generate_backup_codes()
-        resp = self._post(client, student, "NOMATCH1")
+        user = CustomUserFactory(two_factor_enabled=True)
+        user.generate_backup_codes()
+        resp = self._post(client, user, "NOMATCH1")
         assert resp.status_code == 400
 
     def test_validate_backup_code_bad_format(self, client):
-        student = StudentFactory(two_factor_enabled=True)
-        resp = self._post(client, student, "Abcd1234")
+        user = CustomUserFactory(two_factor_enabled=True)
+        resp = self._post(client, user, "Abcd1234")
         assert resp.status_code == 400
 
     def test_validate_backup_code_consumes_a_valid_code_once(self, client):
-        student = StudentFactory(two_factor_enabled=True)
-        code = student.generate_backup_codes()[0]
+        user = CustomUserFactory(two_factor_enabled=True)
+        code = user.generate_backup_codes()[0]
 
-        resp = self._post(client, student, code)
+        resp = self._post(client, user, code)
 
         assert resp.status_code == 200
         assert resp.json() == {"success": True}
-        student.refresh_from_db()
-        assert len(student.backup_codes) == 7
-        assert self._post(client, student, code).status_code == 400
+        user.refresh_from_db()
+        assert len(user.backup_codes) == 7
+        assert self._post(client, user, code).status_code == 400
 
 
 class TestUserProfileAPI:
@@ -637,9 +630,9 @@ class TestUserProfileAPI:
 
 class TestTwoFactorAPI:
     def test_student_profile_cannot_toggle_2fa_directly(self, client):
-        student = StudentFactory(two_factor_enabled=False)
+        user = CustomUserFactory(user_type='student')
         from rest_framework_simplejwt.tokens import AccessToken
-        token = AccessToken.for_user(student.user)
+        token = AccessToken.for_user(user)
 
         resp = client.patch(
             "/api/users/auth/student-profile/",
@@ -649,17 +642,17 @@ class TestTwoFactorAPI:
         )
 
         assert resp.status_code == 200
-        student.refresh_from_db()
-        assert student.two_factor_enabled is False
+        user.refresh_from_db()
+        assert user.two_factor_enabled is False
 
     def test_enable_2fa_requires_auth(self, client):
         resp = client.post("/api/users/auth/2fa/enable/")
         assert resp.status_code == 401
 
     def test_enable_2fa_success(self, client):
-        student = StudentFactory()
+        user = CustomUserFactory()
         from rest_framework_simplejwt.tokens import AccessToken
-        token = AccessToken.for_user(student.user)
+        token = AccessToken.for_user(user)
         resp = client.post(
             "/api/users/auth/2fa/enable/",
             HTTP_AUTHORIZATION=f"Bearer {token}"
@@ -668,9 +661,9 @@ class TestTwoFactorAPI:
         assert "secret" in resp.json()
 
     def test_enable_2fa_already_enabled(self, client):
-        student = StudentFactory(two_factor_enabled=True)
+        user = CustomUserFactory(two_factor_enabled=True)
         from rest_framework_simplejwt.tokens import AccessToken
-        token = AccessToken.for_user(student.user)
+        token = AccessToken.for_user(user)
         resp = client.post(
             "/api/users/auth/2fa/enable/",
             HTTP_AUTHORIZATION=f"Bearer {token}"
@@ -682,9 +675,9 @@ class TestTwoFactorAPI:
         assert resp.status_code == 401
 
     def test_verify_2fa_not_enabled(self, client):
-        student = StudentFactory(two_factor_enabled=False)
+        user = CustomUserFactory(two_factor_enabled=False)
         from rest_framework_simplejwt.tokens import AccessToken
-        token = AccessToken.for_user(student.user)
+        token = AccessToken.for_user(user)
         resp = client.post(
             "/api/users/auth/2fa/verify/",
             {"token": "123456", "secret": "somes3cret"},
@@ -698,9 +691,11 @@ class TestTwoFactorAPI:
         secret = pyotp.random_base32()
         totp = pyotp.TOTP(secret)
         token = totp.now()
-        student = StudentFactory(two_factor_enabled=True, two_factor_secret=secret)
+        user = CustomUserFactory(two_factor_enabled=True)
+        user.set_totp_secret(secret)
+        user.save()
         from rest_framework_simplejwt.tokens import AccessToken
-        jwt_token = AccessToken.for_user(student.user)
+        jwt_token = AccessToken.for_user(user)
         resp = client.post(
             "/api/users/auth/2fa/verify/",
             {"token": token},
@@ -710,9 +705,9 @@ class TestTwoFactorAPI:
         assert resp.status_code == 200
 
     def test_verify_2fa_invalid_secret(self, client):
-        student = StudentFactory(two_factor_enabled=True, two_factor_secret="JBSWY3DPEHPK3PXP")
+        user = CustomUserFactory(two_factor_enabled=True, two_factor_secret="JBSWY3DPEHPK3PXP")
         from rest_framework_simplejwt.tokens import AccessToken
-        jwt_token = AccessToken.for_user(student.user)
+        jwt_token = AccessToken.for_user(user)
         resp = client.post(
             "/api/users/auth/2fa/verify/",
             {"token": "123456"},
@@ -722,9 +717,9 @@ class TestTwoFactorAPI:
         assert resp.status_code == 400
 
     def test_verify_2fa_nondigit_token(self, client):
-        student = StudentFactory(two_factor_enabled=True)
+        user = CustomUserFactory(two_factor_enabled=True)
         from rest_framework_simplejwt.tokens import AccessToken
-        jwt_token = AccessToken.for_user(student.user)
+        jwt_token = AccessToken.for_user(user)
         resp = client.post(
             "/api/users/auth/2fa/verify/",
             {"token": "abc123", "secret": "whatever"},
@@ -740,9 +735,11 @@ class TestTwoFactorAPI:
     def test_disable_2fa_success(self, client):
         import pyotp
         secret = pyotp.random_base32()
-        student = StudentFactory(two_factor_enabled=True, two_factor_secret=secret)
+        user = CustomUserFactory(two_factor_enabled=True)
+        user.set_totp_secret(secret)
+        user.save()
         from rest_framework_simplejwt.tokens import AccessToken
-        token = AccessToken.for_user(student.user)
+        token = AccessToken.for_user(user)
         resp = client.post(
             "/api/users/auth/2fa/disable/",
             {"token": pyotp.TOTP(secret).now()},
@@ -753,12 +750,11 @@ class TestTwoFactorAPI:
 
     def test_disable_2fa_requires_token(self, client):
         import pyotp
-        student = StudentFactory(
-            two_factor_enabled=True,
-            two_factor_secret=pyotp.random_base32()
-        )
+        user = CustomUserFactory(two_factor_enabled=True)
+        user.set_totp_secret(pyotp.random_base32())
+        user.save()
         from rest_framework_simplejwt.tokens import AccessToken
-        token = AccessToken.for_user(student.user)
+        token = AccessToken.for_user(user)
         resp = client.post(
             "/api/users/auth/2fa/disable/",
             content_type="application/json",
@@ -766,13 +762,13 @@ class TestTwoFactorAPI:
         )
 
         assert resp.status_code == 400
-        student.refresh_from_db()
-        assert student.two_factor_enabled is True
+        user.refresh_from_db()
+        assert user.two_factor_enabled is True
 
     def test_disable_2fa_not_enabled(self, client):
-        student = StudentFactory(two_factor_enabled=False)
+        user = CustomUserFactory(two_factor_enabled=False)
         from rest_framework_simplejwt.tokens import AccessToken
-        token = AccessToken.for_user(student.user)
+        token = AccessToken.for_user(user)
         resp = client.post(
             "/api/users/auth/2fa/disable/",
             HTTP_AUTHORIZATION=f"Bearer {token}"
@@ -784,9 +780,9 @@ class TestTwoFactorAPI:
         assert resp.status_code == 401
 
     def test_get_2fa_status_success(self, client):
-        student = StudentFactory()
+        user = CustomUserFactory()
         from rest_framework_simplejwt.tokens import AccessToken
-        token = AccessToken.for_user(student.user)
+        token = AccessToken.for_user(user)
         resp = client.get(
             "/api/users/auth/2fa/status/",
             HTTP_AUTHORIZATION=f"Bearer {token}"

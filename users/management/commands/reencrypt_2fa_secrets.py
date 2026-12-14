@@ -2,7 +2,7 @@
 from cryptography.fernet import InvalidToken
 from django.core.management.base import BaseCommand
 
-from users.models import Student
+from users.models import CustomUser
 from users.utils.crypto import decrypt_secret, encrypt_secret
 
 
@@ -23,19 +23,19 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         dry_run = options['dry_run']
         reencrypted = skipped = 0
-        students = Student.objects.exclude(two_factor_secret__isnull=True).exclude(two_factor_secret='')
-        for student in students.iterator():
+        users = CustomUser.objects.exclude(two_factor_secret__isnull=True).exclude(two_factor_secret='')
+        for user in users.iterator():
             try:
-                plaintext = decrypt_secret(student.two_factor_secret)
+                plaintext = decrypt_secret(user.two_factor_secret)
             except InvalidToken:
                 skipped += 1
                 self.stderr.write(
-                    f'Skipping student {student.pk}: secret cannot be decrypted '
+                    f'Skipping user {user.pk}: secret cannot be decrypted '
                     'with any configured key'
                 )
                 continue
             if not dry_run:
-                Student.objects.filter(pk=student.pk).update(
+                CustomUser.objects.filter(pk=user.pk).update(
                     two_factor_secret=encrypt_secret(plaintext)
                 )
             reencrypted += 1

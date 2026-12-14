@@ -9,6 +9,7 @@ import qrcode
 from cryptography.fernet import InvalidToken
 from django.conf import settings
 from django.core import signing
+from django.utils import timezone
 
 from ..models import CustomUser
 from .security_cache import security_cache, security_cache_operation
@@ -76,26 +77,20 @@ def generate_backup_codes(count=8):
     ]
 
 
-def get_student(user):
-    """Return the user's Student row, or None for non-student accounts."""
-    return getattr(user, 'student_profile', None)
-
-
 def requires_2fa(user):
     """Whether this account has 2FA enabled and therefore must complete a challenge."""
-    student = get_student(user)
-    return bool(student and student.two_factor_enabled)
+    return bool(user and user.is_authenticated and user.two_factor_enabled)
 
 
-def verify_student_totp(student, token):
+def verify_user_totp(user, token):
     """Verify a TOTP token against the server-stored secret only."""
-    return verify_totp(student.get_totp_secret(), token)
+    return verify_totp(user.get_totp_secret(), token)
 
 
 TOTP_REPLAY_PREFIX = '2fa-used-otp:'
 
 
-def consume_totp(student, token):
+def consume_totp(user, token):
     """Verify a TOTP token and atomically mark it used (replay guard).
 
     A code stays valid for its time step (plus the accepted window), so the
@@ -106,21 +101,26 @@ def consume_totp(student, token):
     still accept a backup code.
     """
     try:
-        verified = verify_student_totp(student, token)
+        verified = verify_user_totp(user, token)
     except InvalidToken:
         logger.warning(
             'TOTP secret for user %s cannot be decrypted; falling back to backup codes',
-            student.user_id,
+            user.pk,
         )
         return False
     if not verified:
         return False
-    key = f'{TOTP_REPLAY_PREFIX}{student.user_id}:{token}'
+    key = f'{TOTP_REPLAY_PREFIX}{user.pk}:{token}'
     # cache.add is a single atomic operation (locmem lock / Redis SETNX).
     # A cache outage fails closed: without the replay guard the code could be
     # accepted twice.
     with security_cache_operation():
-        return bool(security_cache().add(key, True, timeout=120))
+        claimed = bool(security_cache().add(key, True, timeout=120))
+    if claimed:
+        CustomUser.objects.filter(pk=user.pk).update(
+            two_factor_last_used_at=timezone.now()
+        )
+    return claimed
 
 
 def is_path_protected(path):
