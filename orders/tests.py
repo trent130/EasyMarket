@@ -708,6 +708,39 @@ class TestOrderAdminDelete:
         product.refresh_from_db()
         assert product.reserved_stock == 2
 
+    @staticmethod
+    def _admin_request(staff):
+        from django.contrib.messages.storage.fallback import FallbackStorage
+        from django.test import RequestFactory
+
+        request = RequestFactory().post('/admin/orders/order/')
+        request.user = staff
+        request.session = {}
+        request._messages = FallbackStorage(request)
+        return request
+
+    def test_single_delete_race_reports_only_the_warning(self):
+        """A refund created after the confirmation page must not also
+        produce the stock 'deleted successfully' message."""
+        from django.contrib.admin.sites import AdminSite
+
+        from orders.admin import OrderAdmin
+
+        staff = CustomUserFactory(is_staff=True, is_superuser=True)
+        order = OrderFactory(user=staff)
+        Refund.objects.create(order=order, reason='Customer request')
+        request = self._admin_request(staff)
+        model_admin = OrderAdmin(Order, AdminSite())
+
+        model_admin.delete_model(request, order)
+        response = model_admin.response_delete(request, str(order), order.pk)
+
+        assert response.status_code == 302
+        assert Order.objects.filter(pk=order.pk).exists()
+        assert [str(message) for message in request._messages] == [
+            'Order kept: refund records reference it.'
+        ]
+
 
 class TestOrderListFilters:
     """Query params the frontend sends on the order list endpoint."""
