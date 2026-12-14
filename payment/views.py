@@ -1,9 +1,11 @@
+import json
 import logging
 import uuid
 from decimal import Decimal, InvalidOperation
 
 from django.conf import settings
 from django.db import transaction as db_transaction
+from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status, viewsets
@@ -15,7 +17,7 @@ from orders.models import Order, Refund
 from users.permissions import TwoFactorVerified
 
 from .models import PaymentAuditLog, Transaction
-from .mpesa import MpesaClient
+from .mpesa import MpesaClient, reversal_status_from_result
 from .serializers import (
     MpesaPaymentSerializer,
     PaymentHistorySerializer,
@@ -39,6 +41,8 @@ def _normalise_payment_status(value):
         return 'completed'
     if normalised in {'failed', 'timeout', 'timed_out', 'cancelled', 'canceled'}:
         return 'failed'
+    # Unknown provider codes mean "not decided yet", never "failed": the
+    # money may still have moved.
     return 'pending'
 
 
@@ -111,6 +115,8 @@ def _mark_payment_completed(
 
         locked_transaction.status = 'completed'
         update_fields = ['status', 'updated_at']
+        # Fill-only: a receipt from an unauthenticated callback body must
+        # never replace one that is already stored.
         if mpesa_receipt and not locked_transaction.mpesa_receipt:
             locked_transaction.mpesa_receipt = mpesa_receipt
             update_fields.append('mpesa_receipt')
@@ -178,6 +184,32 @@ def _amount_matches(expected, value):
         return Decimal(str(value)) == expected
     except (InvalidOperation, TypeError, ValueError):
         return False
+
+
+AUDIT_BODY_LIMIT = 2000
+
+
+def _bounded_text(value, limit=255):
+    """Cap one caller-controlled value before it is stored in an audit row."""
+    text = '' if value is None else str(value)
+    return text[:limit]
+
+
+def _bounded_body(data, limit=AUDIT_BODY_LIMIT):
+    """Trim an untrusted callback body before storing it in an audit row.
+
+    Callback endpoints are unauthenticated, so the client controls the
+    payload: the audit trail must not be usable as a storage amplifier.
+    """
+    if not isinstance(data, dict):
+        return {}
+    try:
+        text = json.dumps(data, default=str)
+    except (TypeError, ValueError):
+        return {'unrepresentable': True}
+    if len(text) <= limit:
+        return data
+    return {'truncated': text[:limit]}
 
 
 def _callback_ip_allowed(request):
@@ -263,6 +295,37 @@ def _record_refund_required(transaction, order, mpesa_receipt, reason):
     return True
 
 
+def _record_unverified_success(transaction, callback_data):
+    """Keep a success callback Daraja could not confirm yet.
+
+    The receipt is stored as unverified evidence (never overwriting one) and
+    an audit row marks the attempt so a later provider query - verify_payment
+    or expire_stale_payments - can complete or close it. It never completes
+    the order on its own.
+    """
+    receipt = _callback_receipt(callback_data)
+    stored = False
+    if receipt:
+        stored = bool(
+            Transaction.objects.filter(
+                pk=transaction.pk, mpesa_receipt=''
+            ).update(mpesa_receipt=receipt)
+        )
+        if stored:
+            transaction.mpesa_receipt = receipt
+    PaymentAuditLog.objects.create(
+        transaction=transaction,
+        order=transaction.order,
+        action='unverified_success',
+        details={
+            'mpesa_receipt': receipt or '',
+            'callback_amount': _bounded_text(_callback_amount(callback_data), 50),
+            'raw_body': _bounded_body(callback_data),
+        },
+    )
+    return stored
+
+
 def _query_provider_status(transaction):
     """Ask Daraja for the real status; None when it cannot be determined."""
     try:
@@ -277,6 +340,30 @@ def _query_provider_status(transaction):
         return None
 
 
+def _query_provider_payment(transaction):
+    """Ask Daraja for the status and, when it sends one, its receipt.
+
+    Returns None when the provider cannot be reached or answers something
+    malformed.
+    """
+    try:
+        details = MpesaClient().query_payment_status(
+            transaction.checkout_request_id
+        )
+    except Exception:
+        logger.exception(
+            'Could not confirm M-Pesa status for transaction %s',
+            transaction.transaction_id,
+        )
+        return None
+    if not isinstance(details, dict):
+        return None
+    return {
+        'status': _normalise_payment_status(details.get('status')),
+        'receipt': details.get('receipt'),
+    }
+
+
 def _callback_receipt(callback_data):
     """Extract the M-Pesa receipt number from an STK callback body."""
     metadata = callback_data.get('CallbackMetadata') or {}
@@ -285,29 +372,296 @@ def _callback_receipt(callback_data):
         return None
     for item in items:
         if isinstance(item, dict) and item.get('Name') == 'MpesaReceiptNumber':
-            return item.get('Value')
+            value = item.get('Value')
+            # Same bound as Transaction.mpesa_receipt: the body is attacker
+            # controlled and is copied into audit rows.
+            return str(value)[:50] if value else None
     return None
 
 
 def _store_verified_receipt(transaction, callback_data):
     """Store a receipt from a replayed success callback after verification.
 
-    A receipt is never trusted from the body alone: the amount must match and
-    Daraja must confirm the payment succeeded.
+    A receipt is never trusted from the body alone: the amount must match,
+    Daraja must confirm the payment succeeded, and when Daraja returns its own
+    receipt the two must agree. An existing receipt is never overwritten from
+    an unauthenticated body; a conflicting one is audited for reconciliation.
     """
     receipt = _callback_receipt(callback_data)
-    if not receipt or transaction.mpesa_receipt:
+    if not receipt or transaction.mpesa_receipt == receipt:
+        # Nothing to store: a replay must not call the provider again.
         return False
     if not _amount_matches(transaction.amount, _callback_amount(callback_data)):
         return False
-    if _query_provider_status(transaction) != 'completed':
+    provider = _query_provider_payment(transaction)
+    if provider is None or provider['status'] != 'completed':
         return False
-    updated = Transaction.objects.filter(
-        pk=transaction.pk, mpesa_receipt=''
-    ).update(mpesa_receipt=receipt)
-    if updated:
-        transaction.mpesa_receipt = receipt
-    return bool(updated)
+    provider_receipt = provider.get('receipt')
+    with db_transaction.atomic():
+        locked = Transaction.objects.select_for_update().get(pk=transaction.pk)
+        previous = locked.mpesa_receipt
+        if previous == receipt:
+            # Another request stored it while this one was verifying.
+            return False
+        conflict = None
+        if provider_receipt and provider_receipt != receipt:
+            # Daraja's own record disagrees with the callback body.
+            conflict = 'provider_receipt_mismatch'
+        elif previous:
+            # Never replace a stored receipt from an unauthenticated body.
+            conflict = 'existing_receipt'
+        if conflict:
+            PaymentAuditLog.objects.create(
+                transaction=locked,
+                order=locked.order,
+                action='receipt_mismatch',
+                details={
+                    'reason': conflict,
+                    'previous_receipt': previous,
+                    'mpesa_receipt': receipt,
+                    'provider_receipt': provider_receipt or '',
+                    'raw_body': _bounded_body(callback_data),
+                },
+            )
+            return False
+        locked.mpesa_receipt = receipt
+        locked.save(update_fields=['mpesa_receipt', 'updated_at'])
+        PaymentAuditLog.objects.create(
+            transaction=locked,
+            order=locked.order,
+            action='receipt_stored',
+            details={
+                'mpesa_receipt': receipt,
+                'provider_receipt': provider_receipt or '',
+                'raw_body': _bounded_body(callback_data),
+            },
+        )
+    transaction.mpesa_receipt = receipt
+    return True
+
+
+def _finalise_refund(
+    locked, locked_order, reversed_amount, source, details=None
+):
+    """Apply a confirmed reversal amount to a locked refund claim.
+
+    The caller holds the transaction row lock and has checked that the claim
+    is still ``refund_pending``. Returns True when the whole payment is now
+    refunded.
+    """
+    locked.refunded_amount = locked.refunded_amount + reversed_amount
+    is_full_refund = locked.refunded_amount >= locked.amount
+    audit_details = {
+        'source': source,
+        'amount': str(reversed_amount),
+        'refunded_total': str(locked.refunded_amount),
+        **(details or {}),
+    }
+    if is_full_refund:
+        locked.status = 'refunded'
+        locked.save(update_fields=['status', 'refunded_amount', 'updated_at'])
+        # A refund_required charge never paid its order (duplicate or late
+        # payment after cancel/delete): reversing it must not change the
+        # order's state.
+        if locked_order is not None and not locked.refund_required:
+            locked_order.status = 'refunded'
+            locked_order.payment_status = False
+            locked_order.save(update_fields=[
+                'status', 'payment_status', 'updated_at',
+            ])
+            _release_order_stock(locked_order)
+        PaymentAuditLog.objects.create(
+            transaction=locked,
+            order=locked_order,
+            action='refund_confirmed',
+            details=audit_details,
+        )
+    else:
+        # Partial refund: the payment is still (partly) valid.
+        audit_details['transaction_amount'] = str(locked.amount)
+        locked.status = 'failed' if locked.refund_required else 'completed'
+        locked.save(update_fields=['status', 'refunded_amount', 'updated_at'])
+        PaymentAuditLog.objects.create(
+            transaction=locked,
+            order=locked_order,
+            action='partial_refund_confirmed',
+            details=audit_details,
+        )
+    return is_full_refund
+
+
+def _reopen_refund(
+    locked,
+    locked_order,
+    source,
+    action='refund_reopened',
+    reason='',
+    details=None,
+):
+    """Release a refund claim whose reversal definitively did not happen.
+
+    The caller holds the row lock and has checked ``refund_pending``. The
+    claim metadata (amount, conversation id) is kept for the audit trail; a
+    retry overwrites it.
+    """
+    locked.status = 'failed' if locked.refund_required else 'completed'
+    locked.save(update_fields=['status', 'updated_at'])
+    PaymentAuditLog.objects.create(
+        transaction=locked,
+        order=locked_order,
+        action=action,
+        details={'source': source, 'reason': reason, **(details or {})},
+    )
+
+
+def _settlement_ids(locked, conversation_id='', originator_id=''):
+    """Ids recorded with a settlement.
+
+    A callback may carry only one of the two id fields, but the claim knows
+    both: recording the stored ones too means a replay carrying the other id
+    is still recognised as the same reversal.
+    """
+    return {
+        'conversation_id': (
+            conversation_id or locked.reversal_conversation_id
+        ),
+        'originator_conversation_id': (
+            originator_id or locked.reversal_originator_conversation_id
+        ),
+    }
+
+
+def _reversal_already_settled(transaction, callback_ids):
+    """True when a reversal callback belongs to an earlier settled reversal.
+
+    The M-Pesa receipt is shared by every reversal of the same payment, so it
+    alone cannot tell a delayed callback from one for the current claim.
+    Callbacks may carry the ConversationID or the OriginatorConversationID,
+    so both are compared against every settled reversal. Settlements recorded
+    before the current claim started (its refund_requested audit) are the
+    only ones that count: the claim's own timeout is not a settlement.
+    """
+    callback_ids = {
+        str(value) for value in callback_ids if value
+    }
+    claim_ids = {
+        transaction.reversal_conversation_id,
+        transaction.reversal_originator_conversation_id,
+    } - {''}
+    if callback_ids & claim_ids:
+        # It names the reversal this claim is waiting for.
+        return False
+    # Every action that settles or releases a reversal, whichever path wrote
+    # it: callbacks and the reconcile_refunds command.
+    settled = PaymentAuditLog.objects.filter(
+        transaction=transaction,
+        action__in=(
+            'refund_confirmed',
+            'partial_refund_confirmed',
+            'refund_failed',
+            'refund_timeout',
+            'refund_reopened',
+        ),
+    )
+    claim_start = (
+        PaymentAuditLog.objects.filter(
+            transaction=transaction, action='refund_requested'
+        )
+        .order_by('-created_at')
+        .values_list('created_at', flat=True)
+        .first()
+    )
+    if claim_start is not None:
+        # A callback for a reversal settled before this claim began is stale.
+        settled = settled.filter(created_at__lt=claim_start)
+    if not callback_ids:
+        # Neither id: a receipt-only replay cannot be attributed, so keep it
+        # away from any claim that follows a settled reversal.
+        return settled.exists()
+    for details in settled.values_list('details', flat=True):
+        if not isinstance(details, dict):
+            continue
+        recorded = {
+            str(details.get('conversation_id') or ''),
+            str(details.get('originator_conversation_id') or ''),
+        }
+        if callback_ids & recorded:
+            return True
+    return False
+
+
+def _query_reversal_status(transaction):
+    """Ask Daraja about an in-flight reversal.
+
+    Returns ``(status, provider_result)`` where status is ``reversed``,
+    ``rejected`` or ``unknown``. The status API answers asynchronously, so an
+    accepted query normally yields ``unknown``: the claim must then be kept
+    (a second reversal would refund the same money twice) and audited.
+    """
+    try:
+        result = MpesaClient().query_transaction_status(
+            transaction_id=transaction.mpesa_receipt,
+            conversation_id=transaction.reversal_conversation_id,
+        )
+    except Exception:
+        logger.exception(
+            'Could not query the reversal status for transaction %s',
+            transaction.transaction_id,
+        )
+        return 'unknown', None
+    if not isinstance(result, dict):
+        return 'unknown', None
+    return result.get('status') or 'unknown', result
+
+
+def _reconcile_refund(transaction, outcome, source, reason='', details=None):
+    """Finalise (``reversed``) or reopen (``rejected``) a refund claim.
+
+    Returns True when the claim changed. Any other outcome is ignored so a
+    caller can never release a claim on ambiguous evidence by accident.
+    """
+    if outcome not in {'reversed', 'rejected'}:
+        return False
+    order = transaction.order or _order_for_transaction(transaction)
+    order_id = order.pk if order is not None else None
+    settlement_details = dict(details or {})
+    with db_transaction.atomic():
+        # Lock Order then Transaction, the same order as every other path.
+        locked_order = (
+            Order.objects.select_for_update().filter(pk=order_id).first()
+            if order_id is not None
+            else None
+        )
+        locked = Transaction.objects.select_for_update().get(pk=transaction.pk)
+        if locked.status != 'refund_pending':
+            return False
+        # Record both ids of the reversal this settlement belongs to: the
+        # receipt is shared by every reversal of a payment, so a later
+        # delayed callback can only be attributed to the old reversal
+        # through its ids (Daraja may send either one).
+        for key, value in _settlement_ids(locked).items():
+            if not settlement_details.get(key):
+                settlement_details[key] = value
+        if outcome == 'reversed':
+            reversed_amount = locked.refund_amount
+            if reversed_amount is None:
+                reversed_amount = locked.amount - locked.refunded_amount
+            _finalise_refund(
+                locked,
+                locked_order,
+                reversed_amount,
+                source,
+                settlement_details,
+            )
+        else:
+            _reopen_refund(
+                locked,
+                locked_order,
+                source,
+                reason=reason,
+                details=settlement_details,
+            )
+    return True
 
 
 class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
@@ -466,7 +820,15 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
                     'message': 'Unable to confirm payment status with the provider',
                 }, status=status.HTTP_502_BAD_GATEWAY)
             if payment_status == 'completed':
-                _mark_payment_completed(transaction, order, request.user)
+                # A failed attempt may still have taken the money (an earlier
+                # ambiguous or forged failure): let the provider's answer
+                # reconcile it.
+                _mark_payment_completed(
+                    transaction,
+                    order,
+                    request.user,
+                    reconcile=transaction.status == 'failed',
+                )
                 transaction.refresh_from_db(fields=['status'])
                 return Response({
                     'status': _normalise_payment_status(transaction.status),
@@ -507,7 +869,9 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
     @action(
         detail=True,
         methods=['post'],
-        permission_classes=[IsAdminUser],
+        # Overriding the viewset permissions must not drop the per-login
+        # 2FA check: a refund moves money out of the merchant account.
+        permission_classes=[IsAdminUser, TwoFactorVerified],
     )
     def refund(self, request, transaction_id=None):
         # Staff can refund any transaction, so do not scope this to the
@@ -582,9 +946,10 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
             # Never let a delayed callback from a previous reversal match
             # this claim.
             locked.reversal_conversation_id = ''
+            locked.reversal_originator_conversation_id = ''
             locked.save(update_fields=[
                 'status', 'refund_amount', 'reversal_conversation_id',
-                'updated_at',
+                'reversal_originator_conversation_id', 'updated_at',
             ])
             PaymentAuditLog.objects.create(
                 transaction=locked,
@@ -654,10 +1019,17 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
 
         with db_transaction.atomic():
             locked = Transaction.objects.select_for_update().get(pk=transaction.pk)
-            locked.reversal_conversation_id = (
-                refund_response.get('conversation_id') or ''
+            locked.reversal_conversation_id = _bounded_text(
+                refund_response.get('conversation_id'), 100
             )
-            locked.save(update_fields=['reversal_conversation_id', 'updated_at'])
+            locked.reversal_originator_conversation_id = _bounded_text(
+                refund_response.get('originator_conversation_id'), 100
+            )
+            locked.save(update_fields=[
+                'reversal_conversation_id',
+                'reversal_originator_conversation_id',
+                'updated_at',
+            ])
         return Response({
             'message': 'Refund request accepted; awaiting provider confirmation',
             'refund_id': refund_response.get('refund_id'),
@@ -764,6 +1136,10 @@ def mpesa_callback(request):
                     _record_refund_required(
                         transaction, None, receipt, 'order_missing'
                     )
+            elif provider_status in (None, 'pending'):
+                # Daraja is unreachable or undecided: keep the success
+                # evidence instead of dropping it, and reconcile it later.
+                _record_unverified_success(transaction, callback_data)
         return Response(status=status.HTTP_200_OK)
 
     # From here the attempt is pending.
@@ -790,27 +1166,59 @@ def mpesa_callback(request):
         return Response(status=status.HTTP_200_OK)
 
     if not _amount_matches(transaction.amount, callback_amount):
+        # Never apply this callback, but do not silently drop it either: the
+        # customer may have paid a different amount, so keep the raw body for
+        # reconciliation (an operator can refund or correct the order).
         logger.error(
             'M-Pesa callback amount %r does not match transaction %s amount %s',
             callback_amount,
             transaction.transaction_id,
             transaction.amount,
         )
+        PaymentAuditLog.objects.create(
+            transaction=transaction,
+            order=transaction.order,
+            action='amount_mismatch',
+            details={
+                'expected_amount': str(transaction.amount),
+                'callback_amount': _bounded_text(callback_amount, 50),
+                'mpesa_receipt': _callback_receipt(callback_data) or '',
+                'raw_body': _bounded_body(callback_data),
+            },
+        )
         return Response(status=status.HTTP_200_OK)
 
-    provider_status = _query_provider_status(transaction)
-    if provider_status is None:
+    provider = _query_provider_payment(transaction)
+    if provider is None:
         return Response(status=status.HTTP_502_BAD_GATEWAY)
 
-    if provider_status != 'completed':
+    if provider['status'] != 'completed':
         logger.warning(
             'M-Pesa callback reported success but provider status is %r for %s',
-            provider_status,
+            provider['status'],
             transaction.transaction_id,
         )
         return Response(status=status.HTTP_200_OK)
 
     receipt = _callback_receipt(callback_data)
+    provider_receipt = provider.get('receipt')
+    if provider_receipt and receipt and provider_receipt != receipt:
+        # Daraja's own record contradicts the unauthenticated body: never
+        # store the body value (the replay path applies the same check).
+        PaymentAuditLog.objects.create(
+            transaction=transaction,
+            order=transaction.order,
+            action='receipt_mismatch',
+            details={
+                'reason': 'provider_receipt_mismatch',
+                'previous_receipt': transaction.mpesa_receipt,
+                'mpesa_receipt': receipt,
+                'provider_receipt': provider_receipt,
+                'raw_body': _bounded_body(callback_data),
+            },
+        )
+    # When Daraja sent its own receipt, it wins over the body.
+    receipt = provider_receipt or receipt
     order = _order_for_transaction(transaction)
     if order is None:
         # The money was taken but the order is gone: keep the receipt and
@@ -877,10 +1285,13 @@ def mpesa_reversal_callback(request):
     if not isinstance(result, dict):
         logger.warning('Malformed M-Pesa reversal callback')
         return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
-    conversation_id = (
-        result.get('ConversationID') or result.get('OriginatorConversationID')
-    )
-    result_code = str(result.get('ResultCode'))
+    # The callback is unauthenticated: every value copied into an audit row
+    # is bounded to the stored field sizes. Daraja may send either id field,
+    # so both are kept separate and both are matched.
+    conversation_id = _bounded_text(result.get('ConversationID'), 100)
+    originator_id = _bounded_text(result.get('OriginatorConversationID'), 100)
+    callback_id = conversation_id or originator_id
+    result_code = _bounded_text(result.get('ResultCode'), 20)
     # Daraja uses ResultType 1 for a queue timeout; a timeout is not a
     # rejection and must not release the refund claim. Match the description
     # too, including "timed out", because ResultType is not always present.
@@ -891,24 +1302,47 @@ def mpesa_reversal_callback(request):
         or 'timed out' in result_desc
     )
     logger.info(
-        'M-Pesa reversal callback ConversationID=%s ResultCode=%s TransactionID=%s',
+        'M-Pesa reversal callback ConversationID=%s OriginatorConversationID=%s '
+        'ResultCode=%s TransactionID=%s',
         conversation_id,
+        originator_id,
         result.get('ResultCode'),
         result.get('TransactionID'),
     )
+    result_transaction_id = _bounded_text(result.get('TransactionID'), 50)
     transaction = None
-    if conversation_id:
+    matched_by = 'conversation_id' if conversation_id else 'originator_conversation_id'
+    if callback_id:
         transaction = Transaction.objects.filter(
-            reversal_conversation_id=conversation_id
+            Q(reversal_conversation_id=callback_id)
+            | Q(reversal_originator_conversation_id=callback_id)
         ).first()
+    if transaction is None and result_transaction_id:
+        # Daraja does not always echo the ids. While a refund is in flight
+        # the stored receipt still identifies the claim; the checks under
+        # the lock below decide whether the callback is really for it.
+        transaction = (
+            Transaction.objects.filter(
+                status='refund_pending',
+                mpesa_receipt=result_transaction_id,
+            )
+            .order_by('-updated_at')
+            .first()
+        )
+        matched_by = 'mpesa_receipt'
     if transaction is None:
         logger.warning(
-            'M-Pesa reversal callback for unknown ConversationID %s',
+            'M-Pesa reversal callback for unknown conversation ids %s/%s',
             conversation_id,
+            originator_id,
         )
         return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
+    logger.info(
+        'M-Pesa reversal callback matched transaction %s by %s',
+        transaction.transaction_id,
+        matched_by,
+    )
 
-    result_transaction_id = str(result.get('TransactionID') or '')
     # Resolve the order before locking and lock it first: the cancel path
     # locks Order then Transaction, so the reverse could deadlock.
     order = transaction.order or _order_for_transaction(transaction)
@@ -921,6 +1355,20 @@ def mpesa_reversal_callback(request):
         )
         locked = Transaction.objects.select_for_update().get(pk=transaction.pk)
         if locked.status != 'refund_pending':
+            return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
+        # Re-checked under the lock: a new claim may have started between the
+        # lookup above and this lock, and a delayed callback for an earlier
+        # reversal must never settle it (that would count it twice).
+        if _reversal_already_settled(
+            locked, {conversation_id, originator_id}
+        ):
+            logger.warning(
+                'Ignoring reversal callback %s/%s: it belongs to an earlier '
+                'reversal of transaction %s',
+                conversation_id,
+                originator_id,
+                locked.transaction_id,
+            )
             return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
         # The callback is unauthenticated: only accept it when it refers to
         # the M-Pesa receipt stored for this transaction.
@@ -944,9 +1392,11 @@ def mpesa_reversal_callback(request):
                 order=locked_order,
                 action='refund_timeout',
                 details={
-                    'conversation_id': conversation_id,
+                    **_settlement_ids(
+                        locked, conversation_id, originator_id
+                    ),
                     'result_code': result_code,
-                    'result_desc': result.get('ResultDesc'),
+                    'result_desc': _bounded_text(result.get('ResultDesc')),
                 },
             )
             return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
@@ -956,63 +1406,82 @@ def mpesa_reversal_callback(request):
             refunded_now = locked.refund_amount
             if refunded_now is None:
                 refunded_now = locked.amount - locked.refunded_amount
-            locked.refunded_amount = locked.refunded_amount + refunded_now
-            is_full_refund = locked.refunded_amount >= locked.amount
-            if is_full_refund:
-                locked.status = 'refunded'
-                locked.save(update_fields=[
-                    'status', 'refunded_amount', 'updated_at',
-                ])
-                # A refund_required charge never paid its order (duplicate or
-                # late payment after cancel/delete): reversing it must not
-                # change the order's state.
-                if locked_order is not None and not locked.refund_required:
-                    locked_order.status = 'refunded'
-                    locked_order.payment_status = False
-                    locked_order.save(update_fields=[
-                        'status', 'payment_status', 'updated_at',
-                    ])
-                    _release_order_stock(locked_order)
-                PaymentAuditLog.objects.create(
-                    transaction=locked,
-                    order=locked_order,
-                    action='refund_confirmed',
-                    details={
-                        'conversation_id': conversation_id,
-                        'result_code': result_code,
-                        'amount': str(refunded_now),
-                        'refunded_total': str(locked.refunded_amount),
-                    },
-                )
-            else:
-                # Partial refund: the payment is still (partly) valid.
-                locked.status = 'failed' if locked.refund_required else 'completed'
-                locked.save(update_fields=[
-                    'status', 'refunded_amount', 'updated_at',
-                ])
-                PaymentAuditLog.objects.create(
-                    transaction=locked,
-                    order=locked_order,
-                    action='partial_refund_confirmed',
-                    details={
-                        'conversation_id': conversation_id,
-                        'amount': str(refunded_now),
-                        'refunded_total': str(locked.refunded_amount),
-                        'transaction_amount': str(locked.amount),
-                    },
-                )
-        else:
-            # Reversal rejected: the payment remains valid.
-            locked.status = 'failed' if locked.refund_required else 'completed'
-            locked.save(update_fields=['status', 'updated_at'])
-            PaymentAuditLog.objects.create(
-                transaction=locked,
-                order=locked_order,
-                action='refund_failed',
+            _finalise_refund(
+                locked,
+                locked_order,
+                refunded_now,
+                source='reversal_callback',
                 details={
-                    'conversation_id': conversation_id,
+                    **_settlement_ids(
+                        locked, conversation_id, originator_id
+                    ),
                     'result_code': result_code,
-                    'result_desc': result.get('ResultDesc'),
+                    'matched_by': matched_by,
                 },
             )
+        else:
+            # Reversal rejected: the payment remains valid.
+            _reopen_refund(
+                locked,
+                locked_order,
+                source='reversal_callback',
+                action='refund_failed',
+                details={
+                    **_settlement_ids(
+                        locked, conversation_id, originator_id
+                    ),
+                    'result_code': result_code,
+                    'result_desc': _bounded_text(result.get('ResultDesc')),
+                    'matched_by': matched_by,
+                },
+            )
+    return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def mpesa_status_result(request):
+    """Handle the asynchronous result of a transaction status query.
+
+    ResultCode 0 only means the query ran, not that a payment or reversal
+    succeeded, so this handler never changes payment state. It records the
+    answer (and any definitive reversal status) so an operator can settle a
+    stuck refund with ``manage.py reconcile_refunds --resolve``.
+    """
+    if not _callback_ip_allowed(request):
+        logger.warning(
+            'Rejected M-Pesa status result from %s',
+            request.META.get('REMOTE_ADDR'),
+        )
+        return Response(status=status.HTTP_403_FORBIDDEN)
+    result = request.data.get('Result') if isinstance(request.data, dict) else None
+    if not isinstance(result, dict):
+        logger.warning('Malformed M-Pesa status result')
+        return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
+    receipt = str(result.get('TransactionID') or '')[:100]
+    transaction = None
+    if receipt:
+        transaction = (
+            Transaction.objects.filter(mpesa_receipt=receipt)
+            .order_by('-updated_at')
+            .first()
+        )
+    # Keep a bounded, structured summary: the endpoint is unauthenticated
+    # and every string here comes from the caller.
+    PaymentAuditLog.objects.create(
+        transaction=transaction,
+        order=transaction.order if transaction is not None else None,
+        action='refund_status_result',
+        details={
+            'reversal_status': reversal_status_from_result(result),
+            'result_code': str(result.get('ResultCode') or '')[:20],
+            'result_desc': str(result.get('ResultDesc') or '')[:255],
+            'conversation_id': str(result.get('ConversationID') or '')[:100],
+            'originator_conversation_id': str(
+                result.get('OriginatorConversationID') or ''
+            )[:100],
+            'transaction_id': receipt,
+            'raw_result': _bounded_body(result),
+        },
+    )
     return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})

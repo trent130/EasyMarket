@@ -17,7 +17,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from orders.models import Order
-from payment.models import Transaction
+from payment.models import PaymentAuditLog, Transaction
 from payment.views import (
     _fail_pending_transaction,
     _mark_payment_completed,
@@ -27,6 +27,10 @@ from payment.views import (
 )
 
 DEFAULT_TTL_SECONDS = 24 * 60 * 60
+# Space out provider queries for unconfirmed successes and stop after a week:
+# without a bound every run would keep querying Daraja forever.
+UNVERIFIED_RETRY_INTERVAL_SECONDS = 60 * 60
+UNVERIFIED_RETRY_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 
 
 class Command(BaseCommand):
@@ -57,9 +61,11 @@ class Command(BaseCommand):
         cutoff = timezone.now() - timedelta(seconds=ttl)
 
         expired = self._expire_attempts(cutoff)
+        reconciled = self._retry_unverified_successes()
         canceled = self._cancel_orders(cutoff)
         self.stdout.write(self.style.SUCCESS(
             f'Expired {expired} stale payment attempt(s); '
+            f'reconciled {reconciled} unconfirmed success(es); '
             f'canceled {canceled} unpaid order(s).'
         ))
 
@@ -93,6 +99,114 @@ class Command(BaseCommand):
             if _fail_pending_transaction(attempt):
                 expired += 1
         return expired
+
+    def _retry_unverified_successes(self):
+        """Re-query failed attempts that kept an unconfirmed success callback.
+
+        A success callback received while Daraja was unreachable is stored as
+        evidence (receipt + audit row) instead of being dropped. The provider
+        query is retried with a minimum interval, gives up after a week and
+        only acts on a definitive answer.
+        """
+        reconciled = 0
+        now = timezone.now()
+        max_age = getattr(
+            settings,
+            'PAYMENT_UNVERIFIED_RETRY_MAX_AGE_SECONDS',
+            UNVERIFIED_RETRY_MAX_AGE_SECONDS,
+        )
+        retry_interval = getattr(
+            settings,
+            'PAYMENT_UNVERIFIED_RETRY_INTERVAL_SECONDS',
+            UNVERIFIED_RETRY_INTERVAL_SECONDS,
+        )
+        candidates = Transaction.objects.filter(
+            status='failed', audit_logs__action='unverified_success'
+        ).distinct()
+        for attempt in candidates.iterator():
+            success_audits = attempt.audit_logs.filter(
+                action='unverified_success'
+            )
+            first_success = success_audits.order_by('created_at').first()
+            latest_success = success_audits.order_by('-created_at').first()
+            if first_success is None:
+                continue
+            if attempt.audit_logs.filter(
+                action__in=(
+                    'unverified_success_closed',
+                    'unverified_success_expired',
+                ),
+                created_at__gt=latest_success.created_at,
+            ).exists():
+                continue
+            # Measured from the first evidence: a replayed callback must not
+            # reset the retry bound.
+            age = (now - first_success.created_at).total_seconds()
+            if age > max_age:
+                PaymentAuditLog.objects.create(
+                    transaction=attempt,
+                    order=attempt.order,
+                    action='unverified_success_expired',
+                    details={'age_seconds': int(age)},
+                )
+                continue
+            last_retry = attempt.audit_logs.filter(
+                action='unverified_success_retry'
+            ).first()
+            if last_retry is not None and (
+                now - last_retry.created_at
+            ).total_seconds() < retry_interval:
+                continue
+            provider_status = _query_provider_status(attempt)
+            if provider_status == 'completed':
+                order = _order_for_transaction(attempt)
+                if order is not None:
+                    # Do not hand the unverified receipt back in: the
+                    # stored field is fill-only and already holds it.
+                    done = _mark_payment_completed(
+                        attempt,
+                        order,
+                        attempt.user,
+                        reconcile=True,
+                    )
+                else:
+                    done = _record_refund_required(
+                        attempt, None, '', 'order_missing'
+                    )
+                if done:
+                    reconciled += 1
+                else:
+                    # The provider says it was paid but nothing could be
+                    # applied (duplicate, already settled): close the retry
+                    # so it is not queried forever.
+                    PaymentAuditLog.objects.create(
+                        transaction=attempt,
+                        order=attempt.order,
+                        action='unverified_success_closed',
+                        details={
+                            'provider_status': provider_status,
+                            'reason': 'not_applied',
+                        },
+                    )
+            elif provider_status == 'failed':
+                # Definitive answer: the money was not taken. Keep the audit
+                # trail so this attempt is not queried forever.
+                PaymentAuditLog.objects.create(
+                    transaction=attempt,
+                    order=attempt.order,
+                    action='unverified_success_closed',
+                    details={'provider_status': provider_status},
+                )
+            else:
+                # Unknown or unreachable: record the retry so the next one is
+                # spaced out.
+                PaymentAuditLog.objects.create(
+                    transaction=attempt,
+                    order=attempt.order,
+                    action='unverified_success_retry',
+                    details={'provider_status': provider_status},
+                )
+        return reconciled
 
     def _cancel_orders(self, cutoff):
         canceled = 0
