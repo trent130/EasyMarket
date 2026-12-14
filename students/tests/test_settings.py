@@ -3,6 +3,7 @@
 Each case imports ``students.settings`` in a fresh subprocess so module-level
 validation runs exactly as it would on a real deployment.
 """
+import json
 import os
 import subprocess
 import sys
@@ -35,6 +36,7 @@ _SETTINGS_ENV = {
     'MPESA_CONSUMER_SECRET',
     'MPESA_PASSKEY',
     'TWO_FACTOR_ENCRYPTION_KEY',
+    'SOCIAL_LINKS',
 }
 
 _PRODUCTION_ENV = {
@@ -151,6 +153,37 @@ def test_empty_mpesa_environment_fails_even_in_debug(tmp_path):
 def test_numeric_env_values_are_validated(tmp_path, name, value, message):
     overrides = {**_PRODUCTION_ENV, name: value}
     _assert_fails(tmp_path, overrides, message)
+
+
+def _social_links(tmp_path, overrides):
+    code = (
+        'import json\n'
+        'import students.settings as s\n'
+        'print(json.dumps(s.SOCIAL_LINKS))\n'
+    )
+    result = _run_settings_code(tmp_path, overrides, code)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def test_social_links_default_to_empty(tmp_path):
+    assert _social_links(tmp_path, {'SECRET_KEY': 'test', 'DEBUG': 'True'}) == {}
+
+
+def test_social_links_can_come_from_env(tmp_path):
+    links = {'github': 'https://github.com/acme'}
+    overrides = {
+        'SECRET_KEY': 'test',
+        'DEBUG': 'True',
+        'SOCIAL_LINKS': json.dumps(links),
+    }
+    assert _social_links(tmp_path, overrides) == links
+
+
+@pytest.mark.parametrize('value', ['not-json', '["https://example.com"]'])
+def test_social_links_must_be_a_json_object(tmp_path, value):
+    overrides = {'SECRET_KEY': 'test', 'DEBUG': 'True', 'SOCIAL_LINKS': value}
+    _assert_fails(tmp_path, overrides, 'SOCIAL_LINKS must be')
 
 
 def test_sqlite_requires_explicit_opt_in(tmp_path):

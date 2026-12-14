@@ -1,3 +1,4 @@
+import json
 import os
 from datetime import timedelta
 from pathlib import Path
@@ -36,6 +37,20 @@ def _env_int(name, default, minimum=None, maximum=None):
         raise ImproperlyConfigured(f'{name} must be >= {minimum}, got {value}')
     if maximum is not None and value > maximum:
         raise ImproperlyConfigured(f'{name} must be <= {maximum}, got {value}')
+    return value
+
+
+def _env_json_object(name, default):
+    """Read a JSON object env var, failing closed on malformed values."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError:
+        raise ImproperlyConfigured(f'{name} must be valid JSON') from None
+    if not isinstance(value, dict):
+        raise ImproperlyConfigured(f'{name} must be a JSON object')
     return value
 
 
@@ -497,7 +512,7 @@ SITE_DESCRIPTION = os.getenv(
 )
 CONTACT_EMAIL = os.getenv('CONTACT_EMAIL') or DEFAULT_FROM_EMAIL
 CONTACT_PHONE = os.getenv('CONTACT_PHONE', '')
-SOCIAL_LINKS = {}
+SOCIAL_LINKS = _env_json_object('SOCIAL_LINKS', {})
 MAINTENANCE_MODE = _env_flag('MAINTENANCE_MODE')
 
 AUTH_PASSWORD_VALIDATORS = [
