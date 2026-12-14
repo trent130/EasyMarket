@@ -81,3 +81,83 @@ class TestContactMessageAPI:
         assert len(mailoutbox) == 1
         assert mailoutbox[0].to == ['inbox@example.com']
         assert 'Ada' in mailoutbox[0].subject
+
+
+class TestStaticPagePublicReads:
+    def test_list_shows_only_published_pages(self, client):
+        published = StaticPage.objects.create(
+            title="About", content="About us", slug="about", is_published=True
+        )
+        StaticPage.objects.create(
+            title="Draft", content="WIP", slug="draft", is_published=False
+        )
+
+        resp = client.get("/api/pages/")
+
+        assert resp.status_code == 200
+        slugs = [page["slug"] for page in resp.json()["results"]]
+        assert slugs == [published.slug]
+
+    def test_published_page_and_meta_are_public(self, client):
+        page = StaticPage.objects.create(
+            title="Privacy", content="Privacy policy", slug="privacy", is_published=True
+        )
+
+        detail = client.get(f"/api/pages/{page.slug}/")
+        meta = client.get(f"/api/pages/{page.slug}/meta/")
+
+        assert detail.status_code == 200
+        assert detail.json()["content"] == "Privacy policy"
+        assert meta.status_code == 200
+        assert meta.json()["title"] == "Privacy"
+
+    def test_home_returns_the_published_home_page_or_404(self, client):
+        missing = client.get("/api/pages/home/")
+        page = StaticPage.objects.create(
+            title="Home", content="Welcome", slug="home", is_published=True
+        )
+        found = client.get("/api/pages/home/")
+
+        assert missing.status_code == 404
+        assert found.status_code == 200
+        assert found.json()["id"] == page.id
+
+
+class TestFAQPublicReads:
+    def test_search_requires_a_query_and_matches_questions(self, client):
+        from staticpages.models import Faq
+
+        Faq.objects.create(question="How do I pay?", answer="M-Pesa", is_published=True)
+        Faq.objects.create(question="Hidden?", answer="No", is_published=False)
+
+        empty = client.get("/api/faqs/search/")
+        match = client.get("/api/faqs/search/", {"q": "pay"})
+        hidden = client.get("/api/faqs/search/", {"q": "Hidden"})
+
+        assert empty.status_code == 200
+        assert empty.json() == []
+        assert [faq["question"] for faq in match.json()] == ["How do I pay?"]
+        assert hidden.json() == []
+
+
+class TestContactMessageValidation:
+    def test_missing_fields_are_rejected(self, client):
+        resp = client.post("/api/contact/", {"name": "Ada"})
+        assert resp.status_code == 400
+
+    def test_invalid_email_is_rejected(self, client):
+        resp = client.post(
+            "/api/contact/",
+            {"name": "Ada", "email": "not-an-email", "message": "Hello"},
+        )
+        assert resp.status_code == 400
+
+
+class TestNewsletterAndFeedback:
+    def test_newsletter_accepts_a_valid_email(self, client):
+        resp = client.post("/api/newsletter/subscribe/", {"email": "ada@example.com"})
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "subscribed"}
+
+    def test_feedback_requires_auth(self, client):
+        assert client.post("/api/feedback/", {"message": "Great"}).status_code == 401
