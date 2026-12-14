@@ -15,6 +15,7 @@ from tests.factories import (
     OrderItemFactory,
     ProductFactory,
     ShippingAddressFactory,
+    StudentFactory,
     TransactionFactory,
 )
 
@@ -291,6 +292,19 @@ class TestOrderAPI:
         resp = self._create_order(client, user, product, quantity=2)
 
         assert resp.status_code == 400
+        product.refresh_from_db()
+        assert product.reserved_stock == 0
+        assert Order.objects.count() == orders_before
+
+    def test_create_order_rejects_own_listing(self, client):
+        user = CustomUserFactory()
+        product = ProductFactory(student=StudentFactory(user=user), stock=5)
+        orders_before = Order.objects.count()
+
+        resp = self._create_order(client, user, product)
+
+        assert resp.status_code == 400
+        assert 'items' in resp.json()
         product.refresh_from_db()
         assert product.reserved_stock == 0
         assert Order.objects.count() == orders_before
