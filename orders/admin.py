@@ -3,6 +3,8 @@ from django.contrib import admin, messages
 from django.contrib.admin.options import ActionLocation
 from django.db import transaction as db_transaction
 from django.db.models.deletion import ProtectedError
+from django.http import HttpResponseRedirect
+from django.urls import reverse
 
 from .models import Order, OrderItem, Refund, ShippingAddress
 from .views import (
@@ -104,16 +106,32 @@ class OrderAdmin(admin.ModelAdmin):
                     _active_payment_attempts(locked).exists()
                     or _has_refundable_charge(locked)
                 ):
+                    # The guards can trip after the confirmation page was
+                    # rendered; response_delete() reports this instead of
+                    # the stock "deleted successfully".
+                    request._order_delete_blocked = (
+                        'Order kept: payment in progress or refundable.'
+                    )
                     return
                 if locked.status != 'canceled':
                     locked.release_reserved_stock()
                 super().delete_model(request, locked)
         except ProtectedError:
-            self.message_user(
-                request,
-                'Order kept: refund records reference it.',
-                messages.WARNING,
+            request._order_delete_blocked = (
+                'Order kept: refund records reference it.'
             )
+
+    def response_delete(self, request, obj_display, obj_id):
+        blocked = getattr(request, '_order_delete_blocked', None)
+        if blocked is None:
+            return super().response_delete(request, obj_display, obj_id)
+        self.message_user(request, blocked, messages.WARNING)
+        return HttpResponseRedirect(
+            reverse(
+                f'admin:{self.opts.app_label}_{self.opts.model_name}_changelist',
+                current_app=self.admin_site.name,
+            )
+        )
 
     def save_model(self, request, obj, form, change):
         if not change:
