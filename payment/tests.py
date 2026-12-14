@@ -21,6 +21,17 @@ from tests.factories import (
 pytestmark = pytest.mark.django_db
 
 
+@pytest.fixture(autouse=True)
+def _clear_mpesa_token_cache():
+    """Keep the OAuth token cache from leaking between tests."""
+    from django.core.cache import cache
+
+    from payment.config import CACHE_SETTINGS
+
+    cache.delete(CACHE_SETTINGS['access_token_key'])
+    yield
+
+
 def test_validate_phone_number_invalid_country():
     valid, _ = payment_utils.validate_phone_number("+15551234567")
     assert valid is False
@@ -160,6 +171,31 @@ class TestMpesaClient:
         assert get.call_args.kwargs['auth'].username == 'key'
         assert get.call_args.kwargs['timeout'] == 30
 
+    def test_access_token_is_reused_from_the_cache(self):
+        client = self._client()
+
+        with patch('payment.mpesa.requests.get') as get:
+            get.return_value.raise_for_status.return_value = None
+            get.return_value.json.return_value = {'access_token': 'cached-token'}
+            assert client._get_access_token() == 'cached-token'
+            assert client._get_access_token() == 'cached-token'
+
+        assert get.call_count == 1
+
+    def test_access_token_falls_back_when_the_cache_is_unavailable(self):
+        client = self._client()
+
+        with (
+            patch('payment.mpesa.cache.get', side_effect=Exception('redis down')),
+            patch('payment.mpesa.cache.set', side_effect=Exception('redis down')),
+            patch('payment.mpesa.requests.get') as get,
+        ):
+            get.return_value.raise_for_status.return_value = None
+            get.return_value.json.return_value = {'access_token': 'fresh-token'}
+            assert client._get_access_token() == 'fresh-token'
+
+        assert get.call_count == 1
+
     def test_access_token_request_error_propagates(self):
         import requests
 
@@ -206,7 +242,16 @@ class TestMpesaClient:
 
     @pytest.mark.parametrize(
         'result_code,expected',
-        [('0', 'completed'), ('1037', 'timeout'), ('1032', 'cancelled'), ('1', 'failed'), (None, 'failed')],
+        [
+            ('0', 'completed'),
+            ('1037', 'failed'),
+            ('1032', 'failed'),
+            ('1', 'failed'),
+            # A code we do not know, or no code at all, is not a failure:
+            # the payment may still have gone through.
+            (None, 'unknown'),
+            ('500.001.1001', 'unknown'),
+        ],
     )
     def test_check_payment_status_maps_result_codes(self, result_code, expected):
         client = self._client()
@@ -217,6 +262,46 @@ class TestMpesaClient:
             assert client.check_payment_status('ws_CO_1') == expected
 
         assert post.call_args.kwargs['json']['CheckoutRequestID'] == 'ws_CO_1'
+
+    def test_query_transaction_status_returns_a_definitive_reversal_status(self):
+        client = self._client()
+
+        with patch('payment.mpesa.requests.post') as post:
+            post.return_value.raise_for_status.return_value = None
+            post.return_value.json.return_value = {
+                'ResponseCode': '0',
+                'ConversationID': 'CONV-QUERY',
+                'ResultParameters': {'ResultParameter': [
+                    {'Key': 'TransactionStatus', 'Value': 'Reversed'},
+                ]},
+            }
+            result = client.query_transaction_status('R-1', conversation_id='CONV-OLD')
+
+        assert result['success'] is True
+        assert result['status'] == 'reversed'
+        payload = post.call_args.kwargs['json']
+        assert payload['TransactionID'] == 'R-1'
+        assert payload['OriginatorConversationID'] == 'CONV-OLD'
+        assert payload['CommandID'] == 'TransactionStatusRequest'
+        # The status answer must never reach the reversal callback, which
+        # would read ResultCode 0 as a successful reversal.
+        assert payload['ResultURL'].endswith('/api/payment/webhooks/mpesa/status/')
+
+    def test_query_transaction_status_does_not_mistake_completed_for_reversed(self):
+        client = self._client()
+
+        with patch('payment.mpesa.requests.post') as post:
+            post.return_value.raise_for_status.return_value = None
+            post.return_value.json.return_value = {
+                'ResponseCode': '0',
+                'ResultParameters': {'ResultParameter': [
+                    {'Key': 'TransactionStatus', 'Value': 'Completed'},
+                ]},
+            }
+            result = client.query_transaction_status('R-1')
+
+        # The original payment completing says nothing about the reversal.
+        assert result['status'] is None
 
     def test_check_payment_status_request_error_propagates(self):
         import requests
@@ -307,6 +392,35 @@ class TestPaymentAPI:
         resp = client.get("/api/payment/transactions/1/receipt/")
         assert resp.status_code == 401
 
+    def test_verify_payment_reconciles_a_failed_transaction(self, client, jwt_client_factory):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='VERIFY-FAILED',
+            status='failed',
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            response = jwt_client_factory(user).post(
+                '/api/payment/verify/',
+                {
+                    'transaction_id': transaction.transaction_id,
+                    'order_id': order.id,
+                },
+                content_type='application/json',
+            )
+
+        assert response.status_code == 200
+        assert response.data['status'] == 'completed'
+        transaction.refresh_from_db()
+        order.refresh_from_db()
+        assert transaction.status == 'completed'
+        assert order.payment_status is True
+
     def test_verify_payment_validation(self, client, jwt_client_factory):
         user = CustomUserFactory()
         client = jwt_client_factory(user)
@@ -345,6 +459,51 @@ class TestPaymentAPI:
         mpesa_client.assert_not_called()
         transaction.refresh_from_db()
         assert transaction.status == 'completed'
+
+    def test_refund_requires_two_factor_verification(self, client, jwt_client_factory):
+        from rest_framework_simplejwt.tokens import AccessToken
+
+        from users.models import Student
+
+        admin = CustomUserFactory(is_staff=True, user_type='student')
+        student = Student.objects.get(user=admin)
+        student.two_factor_enabled = True
+        student.save(update_fields=['two_factor_enabled'])
+        order = OrderFactory(user=admin, payment_status=True)
+        RefundFactory(order=order, status='approved')
+        transaction = TransactionFactory(
+            user=admin, order=order, status='completed', mpesa_receipt='R-2FA'
+        )
+        url = f'/api/payment/transactions/{transaction.transaction_id}/refund/'
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            denied = jwt_client_factory(admin).post(
+                url, {'reason': 'Defective item'},
+                content_type='application/json',
+            )
+        assert denied.status_code == 403
+        mpesa_client.assert_not_called()
+        transaction.refresh_from_db()
+        assert transaction.status == 'completed'
+
+        from rest_framework.test import APIClient
+
+        token = AccessToken.for_user(admin)
+        token['2fa'] = True
+        verified_client = APIClient()
+        verified_client.credentials(HTTP_AUTHORIZATION=f'Bearer {token}')
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.process_refund.return_value = {
+                'success': True,
+                'conversation_id': 'CONV-2FA',
+            }
+            allowed = verified_client.post(
+                url, {'reason': 'Defective item'},
+                content_type='application/json',
+            )
+        assert allowed.status_code == 202
+        transaction.refresh_from_db()
+        assert transaction.status == 'refund_pending'
 
     def test_refund_requires_an_approved_refund_record(self, client, jwt_client_factory):
         admin = CustomUserFactory(is_staff=True)
@@ -600,6 +759,34 @@ class TestPaymentAPI:
         assert transaction.status == 'pending'
         assert order.payment_status is False
 
+    def test_unknown_provider_code_does_not_fail_the_payment(self, client, jwt_client_factory):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='UNKNOWN-CODE',
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.return_value = 'unknown'
+            response = jwt_client_factory(user).post(
+                '/api/payment/verify/',
+                {
+                    'transaction_id': transaction.transaction_id,
+                    'order_id': order.id,
+                },
+                content_type='application/json',
+            )
+
+        assert response.status_code == 200
+        assert response.data['status'] == 'pending'
+        transaction.refresh_from_db()
+        order.refresh_from_db()
+        assert transaction.status == 'pending'
+        assert order.payment_status is False
+
     def test_stale_pending_payment_asks_the_provider_before_failing(self, client, jwt_client_factory):
         user = CustomUserFactory()
         order = OrderFactory(user=user, payment_method='MPESA')
@@ -687,7 +874,7 @@ class TestPaymentAPI:
         )
 
         with patch('payment.views.MpesaClient') as mpesa_client:
-            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            mpesa_client.return_value.query_payment_status.return_value = {'status': 'completed', 'receipt': None}
             response = client.post(
                 '/api/payment/mpesa-callback/',
                 self._callback_payload('CALLBACK-1', amount=transaction.amount),
@@ -748,7 +935,7 @@ class TestPaymentAPI:
         )
 
         with patch('payment.views.MpesaClient') as mpesa_client:
-            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            mpesa_client.return_value.query_payment_status.return_value = {'status': 'completed', 'receipt': None}
             response = client.post(
                 '/api/payment/mpesa-callback/',
                 self._callback_payload('CALLBACK-OPEN', amount=transaction.amount),
@@ -792,7 +979,7 @@ class TestPaymentAPI:
         )
 
         with patch('payment.views.MpesaClient') as mpesa_client:
-            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            mpesa_client.return_value.query_payment_status.return_value = {'status': 'completed', 'receipt': None}
             response = client.post(
                 '/api/payment/mpesa-callback/',
                 self._callback_payload('CALLBACK-IP-OK', amount=transaction.amount),
@@ -897,6 +1084,14 @@ class TestPaymentAPI:
         order.refresh_from_db()
         assert transaction.status == 'pending'
         assert order.payment_status is False
+        # The mismatch is not applied, but it is kept for reconciliation.
+        audit = PaymentAuditLog.objects.get(
+            transaction=transaction, action='amount_mismatch'
+        )
+        assert audit.details['expected_amount'] == '100.00'
+        assert audit.details['callback_amount'] == '50.00'
+        assert audit.details['mpesa_receipt'] == 'RECEIPT-1'
+        assert audit.details['raw_body']['CheckoutRequestID'] == 'CALLBACK-AMOUNT'
 
     def test_mpesa_callback_requires_provider_confirmation(self, client):
         user = CustomUserFactory()
@@ -907,7 +1102,7 @@ class TestPaymentAPI:
         )
 
         with patch('payment.views.MpesaClient') as mpesa_client:
-            mpesa_client.return_value.check_payment_status.return_value = 'failed'
+            mpesa_client.return_value.query_payment_status.return_value = {'status': 'failed', 'receipt': None}
             response = client.post(
                 '/api/payment/mpesa-callback/',
                 self._callback_payload(
@@ -953,7 +1148,7 @@ class TestPaymentAPI:
         )
 
         with patch('payment.views.MpesaClient') as mpesa_client:
-            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            mpesa_client.return_value.query_payment_status.return_value = {'status': 'completed', 'receipt': None}
             payload = self._callback_payload(
                 'CALLBACK-REPLAY', amount=transaction.amount
             )
@@ -974,7 +1169,7 @@ class TestPaymentAPI:
         assert first.status_code == 200
         assert second.status_code == 200
         # The replay must not call the provider again nor touch the order.
-        assert mpesa_client.return_value.check_payment_status.call_count == 1
+        assert mpesa_client.return_value.query_payment_status.call_count == 1
         transaction.refresh_from_db()
         order.refresh_from_db()
         assert transaction.status == 'completed'
@@ -1064,7 +1259,7 @@ class TestPaymentAPI:
         )
 
         with patch('payment.views.MpesaClient') as mpesa_client:
-            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            mpesa_client.return_value.query_payment_status.return_value = {'status': 'completed', 'receipt': None}
             response = client.post(
                 '/api/payment/mpesa-callback/',
                 self._callback_payload('CALLBACK-CANCELED', amount=transaction.amount),
@@ -1136,7 +1331,7 @@ class TestPaymentAPI:
         )
 
         with patch('payment.views.MpesaClient') as mpesa_client:
-            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            mpesa_client.return_value.query_payment_status.return_value = {'status': 'completed', 'receipt': None}
             client.post(
                 '/api/payment/mpesa-callback/',
                 self._callback_payload('M1-FIRST', amount=first.amount),
@@ -1185,7 +1380,9 @@ class TestPaymentAPI:
         assert transaction.mpesa_receipt == ''
 
         with patch('payment.views.MpesaClient') as mpesa_client:
-            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            mpesa_client.return_value.query_payment_status.return_value = {
+                'status': 'completed', 'receipt': None,
+            }
             callback = client.post(
                 '/api/payment/mpesa-callback/',
                 self._callback_payload('M2-RACE', amount=transaction.amount),
@@ -1195,6 +1392,205 @@ class TestPaymentAPI:
         assert callback.status_code == 200
         transaction.refresh_from_db()
         assert transaction.mpesa_receipt == 'RECEIPT-1'
+
+    def test_replayed_success_callback_does_not_overwrite_a_stored_receipt(self, client):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='M3-WRONG-RECEIPT',
+            status='completed',
+            mpesa_receipt='REAL-RECEIPT',
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.query_payment_status.return_value = {
+                'status': 'completed', 'receipt': None,
+            }
+            response = client.post(
+                '/api/payment/mpesa-callback/',
+                self._callback_payload('M3-WRONG-RECEIPT', amount=transaction.amount),
+                content_type='application/json',
+            )
+
+        assert response.status_code == 200
+        transaction.refresh_from_db()
+        # A callback body is unauthenticated: it never replaces a receipt.
+        assert transaction.mpesa_receipt == 'REAL-RECEIPT'
+        audit = PaymentAuditLog.objects.get(
+            transaction=transaction, action='receipt_mismatch'
+        )
+        assert audit.details['reason'] == 'existing_receipt'
+        assert audit.details['previous_receipt'] == 'REAL-RECEIPT'
+        assert audit.details['mpesa_receipt'] == 'RECEIPT-1'
+        assert audit.details['raw_body']['CheckoutRequestID'] == 'M3-WRONG-RECEIPT'
+
+    def test_first_success_callback_does_not_store_a_receipt_daraja_contradicts(
+        self, client
+    ):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='M4-PROVIDER-DIFF',
+        )
+        payload = {'Body': {'stkCallback': {
+            'CheckoutRequestID': 'M4-PROVIDER-DIFF',
+            'ResultCode': '0',
+            'CallbackMetadata': {'Item': [
+                {'Name': 'Amount', 'Value': transaction.amount},
+                {'Name': 'MpesaReceiptNumber', 'Value': 'FORGED-R'},
+            ]},
+        }}}
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.query_payment_status.return_value = {
+                'status': 'completed',
+                'receipt': 'PROVIDER-REAL',
+            }
+            response = client.post(
+                '/api/payment/mpesa-callback/',
+                payload,
+                content_type='application/json',
+            )
+
+        assert response.status_code == 200
+        transaction.refresh_from_db()
+        order.refresh_from_db()
+        # The body receipt is never stored when Daraja reports another one.
+        assert transaction.mpesa_receipt == 'PROVIDER-REAL'
+        assert order.payment_status is True
+        audit = PaymentAuditLog.objects.get(
+            transaction=transaction, action='receipt_mismatch'
+        )
+        assert audit.details['mpesa_receipt'] == 'FORGED-R'
+        assert audit.details['provider_receipt'] == 'PROVIDER-REAL'
+
+    def test_oversized_callback_values_are_bounded_in_audit_rows(self, client):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=Decimal('100.00'),
+            checkout_request_id='M4-OVERSIZED',
+        )
+        payload = {'Body': {'stkCallback': {
+            'CheckoutRequestID': 'M4-OVERSIZED',
+            'ResultCode': '0',
+            'CallbackMetadata': {'Item': [
+                {'Name': 'Amount', 'Value': Decimal('50.00')},
+                {'Name': 'MpesaReceiptNumber', 'Value': 'R' * 50_000},
+            ]},
+        }}}
+
+        response = client.post(
+            '/api/payment/mpesa-callback/',
+            payload,
+            content_type='application/json',
+        )
+
+        assert response.status_code == 200
+        audit = PaymentAuditLog.objects.get(
+            transaction=transaction, action='amount_mismatch'
+        )
+        assert len(audit.details['mpesa_receipt']) <= 50
+        # The raw body is capped too: no 50 KB values in the audit trail.
+        assert len(str(audit.details['raw_body'])) < 5000
+
+    def test_provider_receipt_mismatch_is_not_stored(self, client):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='M3-PROVIDER-MISMATCH',
+            status='completed',
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            # Daraja's own record disagrees with the callback body.
+            mpesa_client.return_value.query_payment_status.return_value = {
+                'status': 'completed', 'receipt': 'PROVIDER-RECEIPT',
+            }
+            response = client.post(
+                '/api/payment/mpesa-callback/',
+                self._callback_payload(
+                    'M3-PROVIDER-MISMATCH', amount=transaction.amount
+                ),
+                content_type='application/json',
+            )
+
+        assert response.status_code == 200
+        transaction.refresh_from_db()
+        assert transaction.mpesa_receipt == ''
+        audit = PaymentAuditLog.objects.get(
+            transaction=transaction, action='receipt_mismatch'
+        )
+        assert audit.details['reason'] == 'provider_receipt_mismatch'
+        assert audit.details['provider_receipt'] == 'PROVIDER-RECEIPT'
+
+    def test_matching_provider_receipt_is_stored(self, client):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='M3-PROVIDER-MATCH',
+            status='completed',
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.query_payment_status.return_value = {
+                'status': 'completed', 'receipt': 'RECEIPT-1',
+            }
+            response = client.post(
+                '/api/payment/mpesa-callback/',
+                self._callback_payload(
+                    'M3-PROVIDER-MATCH', amount=transaction.amount
+                ),
+                content_type='application/json',
+            )
+
+        assert response.status_code == 200
+        transaction.refresh_from_db()
+        assert transaction.mpesa_receipt == 'RECEIPT-1'
+        audit = PaymentAuditLog.objects.get(
+            transaction=transaction, action='receipt_stored'
+        )
+        assert audit.details['provider_receipt'] == 'RECEIPT-1'
+
+    def test_replayed_success_callback_does_not_store_an_unverified_receipt(self, client):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='M3-UNVERIFIED',
+            status='completed',
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.query_payment_status.side_effect = Exception('down')
+            response = client.post(
+                '/api/payment/mpesa-callback/',
+                self._callback_payload('M3-UNVERIFIED', amount=transaction.amount),
+                content_type='application/json',
+            )
+
+        assert response.status_code == 200
+        transaction.refresh_from_db()
+        assert transaction.mpesa_receipt == ''
+        assert not PaymentAuditLog.objects.filter(
+            transaction=transaction, action='receipt_stored'
+        ).exists()
 
     def test_late_success_reconciles_an_earlier_failure(self, client):
         user = CustomUserFactory()
@@ -1816,7 +2212,7 @@ class TestStrandedPayments:
         )
 
         with patch('payment.views.MpesaClient') as mpesa_client:
-            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            mpesa_client.return_value.query_payment_status.return_value = {'status': 'completed', 'receipt': None}
             response = client.post(
                 '/api/payment/mpesa-callback/',
                 self._success_payload('R5-DUP', duplicate.amount, 'R-DUP'),
@@ -1855,6 +2251,102 @@ class TestStrandedPayments:
         assert order.status == 'pending'
 
 
+    def test_unverifiable_late_success_keeps_the_receipt_for_retry(self, client):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='R2-UNVERIFIED',
+            status='failed',
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.side_effect = Exception('down')
+            response = client.post(
+                '/api/payment/mpesa-callback/',
+                self._success_payload(
+                    'R2-UNVERIFIED', transaction.amount, 'R-UNVERIFIED'
+                ),
+                content_type='application/json',
+            )
+
+        assert response.status_code == 200
+        transaction.refresh_from_db()
+        order.refresh_from_db()
+        # Not applied without provider confirmation, but not dropped either.
+        assert transaction.status == 'failed'
+        assert transaction.mpesa_receipt == 'R-UNVERIFIED'
+        assert order.payment_status is False
+        audit = PaymentAuditLog.objects.get(
+            transaction=transaction, action='unverified_success'
+        )
+        assert audit.details['raw_body']['CheckoutRequestID'] == 'R2-UNVERIFIED'
+        assert audit.details['mpesa_receipt'] == 'R-UNVERIFIED'
+
+    def test_unconfirmed_success_is_retried_by_the_maintenance_command(self):
+        from django.core.management import call_command
+
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='CR-RETRY-UNVERIFIED',
+            status='failed',
+            mpesa_receipt='R-RETRY',
+        )
+        PaymentAuditLog.objects.create(
+            transaction=transaction,
+            order=order,
+            action='unverified_success',
+            details={},
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            call_command('expire_stale_payments')
+
+        transaction.refresh_from_db()
+        order.refresh_from_db()
+        assert transaction.status == 'completed'
+        assert order.payment_status is True
+
+    def test_confirmed_failure_closes_the_unverified_success_retry(self):
+        from django.core.management import call_command
+
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='CR-RETRY-CLOSED',
+            status='failed',
+        )
+        PaymentAuditLog.objects.create(
+            transaction=transaction,
+            order=order,
+            action='unverified_success',
+            details={},
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.return_value = 'failed'
+            call_command('expire_stale_payments')
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            call_command('expire_stale_payments')
+
+        transaction.refresh_from_db()
+        assert transaction.status == 'failed'
+        assert PaymentAuditLog.objects.filter(
+            transaction=transaction, action='unverified_success_closed'
+        ).exists()
+        # The definitive answer closes the retry: no further provider call.
+        mpesa_client.assert_not_called()
+
     def test_success_callback_with_a_missing_order_is_recorded(self, client):
         user = CustomUserFactory()
         order = OrderFactory(user=user, payment_method='MPESA')
@@ -1869,7 +2361,7 @@ class TestStrandedPayments:
         assert transaction.order_id is None
 
         with patch('payment.views.MpesaClient') as mpesa_client:
-            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            mpesa_client.return_value.query_payment_status.return_value = {'status': 'completed', 'receipt': None}
             response = client.post(
                 '/api/payment/mpesa-callback/',
                 self._success_payload('R-MISSING', transaction.amount, 'R-GONE'),
@@ -1897,7 +2389,7 @@ class TestStrandedPayments:
         )
 
         with patch('payment.views.MpesaClient') as mpesa_client:
-            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            mpesa_client.return_value.query_payment_status.return_value = {'status': 'completed', 'receipt': None}
             response = client.post(
                 '/api/payment/mpesa-callback/',
                 self._success_payload(
@@ -1913,6 +2405,110 @@ class TestStrandedPayments:
         assert transaction.mpesa_receipt == 'R-CLOSED-RECEIPT'
         assert transaction.refund_required is True
         assert order.payment_status is False
+
+    def test_reversal_callback_matches_the_receipt_without_a_conversation_id(
+        self, client
+    ):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_status=True)
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            status='refund_pending',
+            mpesa_receipt='R-FALLBACK',
+            reversal_conversation_id='CONV-FALLBACK',
+            refund_amount=Decimal('100.00'),
+        )
+
+        response = client.post(
+            '/api/payment/webhooks/mpesa/reversal/',
+            # Daraja does not always echo the ConversationID.
+            {'Result': {'TransactionID': 'R-FALLBACK', 'ResultCode': 0}},
+            content_type='application/json',
+        )
+
+        assert response.status_code == 200
+        transaction.refresh_from_db()
+        order.refresh_from_db()
+        assert transaction.status == 'refunded'
+        assert order.status == 'refunded'
+        audit = PaymentAuditLog.objects.get(
+            transaction=transaction, action='refund_confirmed'
+        )
+        assert audit.details['matched_by'] == 'mpesa_receipt'
+
+    def test_delayed_reversal_callback_does_not_settle_a_new_claim(self, client):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_status=True)
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            status='refund_pending',
+            mpesa_receipt='R-SAME-PAYMENT',
+            reversal_conversation_id='CONV-NEW',
+            refund_amount=Decimal('30.00'),
+            refunded_amount=Decimal('10.00'),
+        )
+        # The earlier partial reversal was already settled and counted.
+        PaymentAuditLog.objects.create(
+            transaction=transaction,
+            order=order,
+            action='partial_refund_confirmed',
+            details={
+                'conversation_id': 'CONV-OLD',
+                'amount': '10.00',
+                'refunded_total': '10.00',
+            },
+        )
+
+        response = client.post(
+            '/api/payment/webhooks/mpesa/reversal/',
+            {'Result': {
+                'ConversationID': 'CONV-OLD',
+                'TransactionID': 'R-SAME-PAYMENT',
+                'ResultCode': 0,
+            }},
+            content_type='application/json',
+        )
+
+        assert response.status_code == 200
+        transaction.refresh_from_db()
+        # The receipt is shared by both reversals, the reversal id is not:
+        # the old callback must not finalise the new claim.
+        assert transaction.status == 'refund_pending'
+        assert transaction.refunded_amount == Decimal('10.00')
+
+    def test_replayed_reversal_without_conversation_id_does_not_settle_a_new_claim(
+        self, client
+    ):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_status=True)
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            status='refund_pending',
+            mpesa_receipt='R-SAME-PAYMENT-2',
+            reversal_conversation_id='CONV-NEW-2',
+            refund_amount=Decimal('30.00'),
+            refunded_amount=Decimal('10.00'),
+        )
+        PaymentAuditLog.objects.create(
+            transaction=transaction,
+            order=order,
+            action='partial_refund_confirmed',
+            details={'amount': '10.00', 'refunded_total': '10.00'},
+        )
+
+        response = client.post(
+            '/api/payment/webhooks/mpesa/reversal/',
+            {'Result': {'TransactionID': 'R-SAME-PAYMENT-2', 'ResultCode': 0}},
+            content_type='application/json',
+        )
+
+        assert response.status_code == 200
+        transaction.refresh_from_db()
+        assert transaction.status == 'refund_pending'
+        assert transaction.refunded_amount == Decimal('10.00')
 
     def test_reversal_timed_out_description_without_result_type_keeps_claim(
         self, client
@@ -2064,6 +2660,26 @@ class TestExpireStalePayments:
         assert order.payment_status is True
         assert order.status == 'pending'
 
+    def test_unknown_provider_code_is_not_expired(self):
+        from django.core.management import call_command
+
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='CR-UNKNOWN-CODE',
+        )
+        _make_stale(transaction)
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.return_value = 'unknown'
+            call_command('expire_stale_payments')
+
+        transaction.refresh_from_db()
+        assert transaction.status == 'pending'
+
     def test_fresh_attempt_is_left_alone(self):
         from django.core.management import call_command
 
@@ -2105,6 +2721,127 @@ class TestExpireStalePayments:
 
         transaction.refresh_from_db()
         assert transaction.status == 'failed'
+
+    def test_unconfirmed_success_retry_gives_up_after_the_ttl(self):
+        from django.core.management import call_command
+
+        user = CustomUserFactory()
+        transaction = TransactionFactory(user=user, status='failed')
+        audit = PaymentAuditLog.objects.create(
+            transaction=transaction, action='unverified_success', details={}
+        )
+        PaymentAuditLog.objects.filter(pk=audit.pk).update(
+            created_at=timezone.now() - timedelta(days=8)
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            call_command('expire_stale_payments')
+
+        mpesa_client.assert_not_called()
+        assert PaymentAuditLog.objects.filter(
+            transaction=transaction, action='unverified_success_expired'
+        ).exists()
+
+    def test_replayed_success_does_not_reset_the_retry_ttl(self):
+        from django.core.management import call_command
+
+        user = CustomUserFactory()
+        transaction = TransactionFactory(user=user, status='failed')
+        old = PaymentAuditLog.objects.create(
+            transaction=transaction, action='unverified_success', details={}
+        )
+        PaymentAuditLog.objects.filter(pk=old.pk).update(
+            created_at=timezone.now() - timedelta(days=8)
+        )
+        # A replay of the same success callback.
+        PaymentAuditLog.objects.create(
+            transaction=transaction, action='unverified_success', details={}
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            call_command('expire_stale_payments')
+
+        mpesa_client.assert_not_called()
+        assert PaymentAuditLog.objects.filter(
+            transaction=transaction, action='unverified_success_expired'
+        ).exists()
+
+    def test_unconfirmed_success_retries_are_spaced_out(self):
+        from django.core.management import call_command
+
+        user = CustomUserFactory()
+        transaction = TransactionFactory(user=user, status='failed')
+        PaymentAuditLog.objects.create(
+            transaction=transaction, action='unverified_success', details={}
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.return_value = 'unknown'
+            call_command('expire_stale_payments')
+        assert mpesa_client.return_value.check_payment_status.call_count == 1
+        assert PaymentAuditLog.objects.filter(
+            transaction=transaction, action='unverified_success_retry'
+        ).exists()
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            call_command('expire_stale_payments')
+        mpesa_client.assert_not_called()
+
+    @override_settings(PAYMENT_UNVERIFIED_RETRY_INTERVAL_SECONDS=0)
+    def test_unconfirmed_success_retry_interval_is_configurable(self):
+        from django.core.management import call_command
+
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user, order=order, amount=order.total_amount, status='failed'
+        )
+        PaymentAuditLog.objects.create(
+            transaction=transaction, action='unverified_success', details={}
+        )
+        PaymentAuditLog.objects.create(
+            transaction=transaction, action='unverified_success_retry', details={}
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            call_command('expire_stale_payments')
+
+        assert mpesa_client.return_value.check_payment_status.call_count == 1
+        transaction.refresh_from_db()
+        assert transaction.status == 'completed'
+
+    def test_completed_but_unapplied_success_closes_the_retry(self):
+        from django.core.management import call_command
+
+        user = CustomUserFactory()
+        # The order was already paid by another attempt: nothing can be applied.
+        order = OrderFactory(
+            user=user, payment_method='MPESA', payment_status=True
+        )
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            status='failed',
+        )
+        PaymentAuditLog.objects.create(
+            transaction=transaction, action='unverified_success', details={}
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            call_command('expire_stale_payments')
+
+        assert PaymentAuditLog.objects.filter(
+            transaction=transaction,
+            action='unverified_success_closed',
+            details__reason='not_applied',
+        ).exists()
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            call_command('expire_stale_payments')
+        mpesa_client.assert_not_called()
 
     def test_cash_orders_are_not_canceled(self):
         from django.core.management import call_command
@@ -2155,3 +2892,455 @@ class TestExpireStalePayments:
         assert response.status_code == 400
         order.refresh_from_db()
         assert order.status == 'pending'
+
+
+class TestReconcileRefunds:
+    """A refund claim stuck in refund_pending must be recoverable."""
+
+    @staticmethod
+    def _stuck_claim(
+        *, receipt='R-STUCK', conversation='CONV-STUCK', status='refund_pending'
+    ):
+        admin = CustomUserFactory(is_staff=True)
+        order = OrderFactory(user=admin, payment_status=True)
+        transaction = TransactionFactory(
+            user=admin,
+            order=order,
+            status=status,
+            mpesa_receipt=receipt,
+            reversal_conversation_id=conversation,
+            refund_amount=Decimal('100.00'),
+        )
+        Transaction.objects.filter(pk=transaction.pk).update(
+            updated_at=timezone.now() - timedelta(hours=2)
+        )
+        return order, transaction
+
+    def test_provider_confirmed_reversal_finalises_the_claim(self):
+        from django.core.management import call_command
+
+        order, transaction = self._stuck_claim()
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.query_transaction_status.return_value = {
+                'success': True,
+                'status': 'reversed',
+                'conversation_id': 'CONV-STUCK',
+                'message': 'accepted',
+            }
+            call_command('reconcile_refunds')
+
+        transaction.refresh_from_db()
+        order.refresh_from_db()
+        assert transaction.status == 'refunded'
+        assert order.status == 'refunded'
+        assert mpesa_client.return_value.query_transaction_status.call_args.kwargs == {
+            'transaction_id': 'R-STUCK',
+            'conversation_id': 'CONV-STUCK',
+        }
+        assert PaymentAuditLog.objects.filter(
+            transaction=transaction, action='refund_confirmed'
+        ).exists()
+
+    def test_provider_rejected_reversal_reopens_the_claim(self):
+        from django.core.management import call_command
+
+        order, transaction = self._stuck_claim()
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.query_transaction_status.return_value = {
+                'success': True,
+                'status': 'rejected',
+                'message': 'rejected',
+            }
+            call_command(
+                'reconcile_refunds', transaction=transaction.transaction_id
+            )
+
+        transaction.refresh_from_db()
+        order.refresh_from_db()
+        assert transaction.status == 'completed'
+        assert order.payment_status is True
+        assert PaymentAuditLog.objects.filter(
+            transaction=transaction, action='refund_reopened'
+        ).exists()
+
+    def test_inconclusive_provider_answer_keeps_the_claim(self):
+        from django.core.management import call_command
+
+        _, transaction = self._stuck_claim()
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.query_transaction_status.return_value = {
+                'success': True,
+                'status': None,
+                'message': 'accepted',
+            }
+            call_command('reconcile_refunds')
+
+        transaction.refresh_from_db()
+        # A second reversal would refund the same money twice: keep it.
+        assert transaction.status == 'refund_pending'
+        assert PaymentAuditLog.objects.filter(
+            transaction=transaction, action='refund_reconcile_pending'
+        ).exists()
+
+    def test_unreachable_provider_keeps_the_claim(self):
+        from django.core.management import call_command
+
+        _, transaction = self._stuck_claim()
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.query_transaction_status.side_effect = Exception('down')
+            call_command('reconcile_refunds')
+
+        transaction.refresh_from_db()
+        assert transaction.status == 'refund_pending'
+
+    def test_status_query_result_is_audited_without_changing_the_claim(
+        self, client
+    ):
+        admin = CustomUserFactory(is_staff=True)
+        order = OrderFactory(user=admin, payment_status=True)
+        transaction = TransactionFactory(
+            user=admin,
+            order=order,
+            status='refund_pending',
+            mpesa_receipt='R-STATUS',
+            reversal_conversation_id='CONV-STATUS',
+            refund_amount=Decimal('100.00'),
+        )
+
+        response = client.post(
+            '/api/payment/webhooks/mpesa/status/',
+            {'Result': {
+                'ResultCode': 0,
+                'ConversationID': 'CONV-NEW',
+                'OriginatorConversationID': 'CONV-STATUS',
+                'TransactionID': 'R-STATUS',
+                'ResultParameters': {'ResultParameter': [
+                    {'Key': 'TransactionStatus', 'Value': 'Reversed'},
+                ]},
+            }},
+            content_type='application/json',
+        )
+
+        assert response.status_code == 200
+        transaction.refresh_from_db()
+        # A status answer is not a reversal result: the claim stays for an
+        # operator (or a later definitive callback) to settle.
+        assert transaction.status == 'refund_pending'
+        audit = PaymentAuditLog.objects.get(
+            transaction=transaction, action='refund_status_result'
+        )
+        assert audit.details['reversal_status'] == 'reversed'
+
+    @pytest.mark.parametrize('resolve', ['reversed', 'rejected'])
+    def test_originator_only_replay_cannot_settle_a_reconciled_claim(
+        self, client, resolve
+    ):
+        from django.core.management import call_command
+
+        admin = CustomUserFactory(is_staff=True)
+        order = OrderFactory(user=admin, payment_status=True)
+        transaction = TransactionFactory(
+            user=admin,
+            order=order,
+            status='refund_pending',
+            amount=Decimal('50.00'),
+            mpesa_receipt='R-50-ORIG',
+            reversal_conversation_id='CONV-OLD',
+            reversal_originator_conversation_id='ORIG-OLD',
+            refund_amount=Decimal('30.00'),
+        )
+        call_command(
+            'reconcile_refunds',
+            transaction=transaction.transaction_id,
+            resolve=resolve,
+            reason='checked in the Daraja portal',
+        )
+        transaction.refresh_from_db()
+        refunded_before = transaction.refunded_amount
+        assert refunded_before == (
+            Decimal('30.00') if resolve == 'reversed' else Decimal('0.00')
+        )
+
+        # A new 30 claim starts.
+        Transaction.objects.filter(pk=transaction.pk).update(
+            status='refund_pending',
+            refund_amount=Decimal('30.00'),
+            reversal_conversation_id='',
+            reversal_originator_conversation_id='',
+        )
+        response = client.post(
+            '/api/payment/webhooks/mpesa/reversal/',
+            {'Result': {
+                # Daraja may send only the originator id.
+                'OriginatorConversationID': 'ORIG-OLD',
+                'TransactionID': 'R-50-ORIG',
+                'ResultCode': 0,
+            }},
+            content_type='application/json',
+        )
+
+        assert response.status_code == 200
+        transaction.refresh_from_db()
+        # The earlier reversal was already settled: the replay must not
+        # count it again (the probe went 30 -> 60 on a 50 payment).
+        assert transaction.status == 'refund_pending'
+        assert transaction.refunded_amount == refunded_before
+
+    @pytest.mark.parametrize('resolve', ['reversed', 'rejected'])
+    def test_delayed_callback_cannot_settle_a_claim_settled_by_the_command(
+        self, client, resolve
+    ):
+        from django.core.management import call_command
+
+        admin = CustomUserFactory(is_staff=True)
+        order = OrderFactory(user=admin, payment_status=True)
+        transaction = TransactionFactory(
+            user=admin,
+            order=order,
+            status='refund_pending',
+            amount=Decimal('50.00'),
+            mpesa_receipt='R-50-REPLAY',
+            reversal_conversation_id='CONV-OLD',
+            refund_amount=Decimal('30.00'),
+        )
+        call_command(
+            'reconcile_refunds',
+            transaction=transaction.transaction_id,
+            resolve=resolve,
+            reason='checked in the Daraja portal',
+        )
+        transaction.refresh_from_db()
+        refunded_before = transaction.refunded_amount
+        assert refunded_before == (
+            Decimal('30.00') if resolve == 'reversed' else Decimal('0.00')
+        )
+
+        # A new claim starts: the refund endpoint clears the conversation id.
+        Transaction.objects.filter(pk=transaction.pk).update(
+            status='refund_pending',
+            refund_amount=Decimal('30.00'),
+            reversal_conversation_id='',
+        )
+        response = client.post(
+            '/api/payment/webhooks/mpesa/reversal/',
+            {'Result': {
+                'ConversationID': 'CONV-OLD',
+                'TransactionID': 'R-50-REPLAY',
+                'ResultCode': 0,
+            }},
+            content_type='application/json',
+        )
+
+        assert response.status_code == 200
+        transaction.refresh_from_db()
+        order.refresh_from_db()
+        # The old reversal was already settled: its delayed callback must not
+        # count it again (the probe went 30 -> 60 on a 50 payment).
+        assert transaction.status == 'refund_pending'
+        assert transaction.refunded_amount == refunded_before
+
+    def test_resolve_requires_a_transaction(self):
+        from django.core.management import call_command
+        from django.core.management.base import CommandError
+
+        self._stuck_claim()
+
+        with pytest.raises(CommandError):
+            call_command('reconcile_refunds', resolve='rejected')
+
+        # Nothing was applied to the stale claim.
+        transaction = Transaction.objects.get(status='refund_pending')
+        assert transaction.status == 'refund_pending'
+
+    def test_manual_resolve_reopens_the_claim_for_a_retry(
+        self, client, jwt_client_factory
+    ):
+        from django.core.management import call_command
+
+        admin = CustomUserFactory(is_staff=True)
+        order = OrderFactory(user=admin, payment_status=True)
+        RefundFactory(order=order, status='approved')
+        transaction = TransactionFactory(
+            user=admin,
+            order=order,
+            status='refund_pending',
+            mpesa_receipt='R-MANUAL',
+            refund_amount=Decimal('100.00'),
+        )
+
+        call_command(
+            'reconcile_refunds',
+            transaction=transaction.transaction_id,
+            resolve='rejected',
+            reason='Daraja shows no reversal',
+        )
+
+        transaction.refresh_from_db()
+        assert transaction.status == 'completed'
+        audit = PaymentAuditLog.objects.get(
+            transaction=transaction, action='refund_reopened'
+        )
+        assert audit.details['source'] == 'manual'
+        assert audit.details['reason'] == 'Daraja shows no reversal'
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.process_refund.return_value = {
+                'success': True,
+                'conversation_id': 'CONV-RETRY',
+            }
+            response = jwt_client_factory(admin).post(
+                f'/api/payment/transactions/{transaction.transaction_id}/refund/',
+                {'reason': 'Retry'},
+                content_type='application/json',
+            )
+        assert response.status_code == 202
+
+    def test_replay_with_the_other_id_cannot_settle_a_new_claim(self, client):
+        admin = CustomUserFactory(is_staff=True)
+        order = OrderFactory(user=admin, payment_status=True)
+        transaction = TransactionFactory(
+            user=admin,
+            order=order,
+            status='refund_pending',
+            amount=Decimal('50.00'),
+            mpesa_receipt='R-50-BOTH',
+            reversal_conversation_id='CONV-OLD',
+            reversal_originator_conversation_id='ORIG-OLD',
+            refund_amount=Decimal('30.00'),
+        )
+
+        # The reversal is settled by a callback carrying only the originator id.
+        first = client.post(
+            '/api/payment/webhooks/mpesa/reversal/',
+            {'Result': {
+                'OriginatorConversationID': 'ORIG-OLD',
+                'TransactionID': 'R-50-BOTH',
+                'ResultCode': 0,
+            }},
+            content_type='application/json',
+        )
+        assert first.status_code == 200
+        transaction.refresh_from_db()
+        assert transaction.refunded_amount == Decimal('30.00')
+
+        # A new claim starts.
+        Transaction.objects.filter(pk=transaction.pk).update(
+            status='refund_pending',
+            refund_amount=Decimal('30.00'),
+            reversal_conversation_id='',
+            reversal_originator_conversation_id='',
+        )
+        # Replay the same reversal with the other id field.
+        second = client.post(
+            '/api/payment/webhooks/mpesa/reversal/',
+            {'Result': {
+                'ConversationID': 'CONV-OLD',
+                'TransactionID': 'R-50-BOTH',
+                'ResultCode': 0,
+            }},
+            content_type='application/json',
+        )
+
+        assert second.status_code == 200
+        transaction.refresh_from_db()
+        # The settlement recorded the claim's stored ids, so the replay is
+        # recognised and not counted again (probe: 30 -> 60).
+        assert transaction.status == 'refund_pending'
+        assert transaction.refunded_amount == Decimal('30.00')
+
+    def test_stale_failure_replay_cannot_reopen_a_new_claim(self, client):
+        admin = CustomUserFactory(is_staff=True)
+        order = OrderFactory(user=admin, payment_status=True)
+        transaction = TransactionFactory(
+            user=admin,
+            order=order,
+            status='refund_pending',
+            amount=Decimal('50.00'),
+            mpesa_receipt='R-50-FAIL',
+            reversal_conversation_id='CONV-OLD',
+            reversal_originator_conversation_id='ORIG-OLD',
+            refund_amount=Decimal('30.00'),
+        )
+
+        # An ORIG-only failure callback reopens the claim.
+        client.post(
+            '/api/payment/webhooks/mpesa/reversal/',
+            {'Result': {
+                'OriginatorConversationID': 'ORIG-OLD',
+                'TransactionID': 'R-50-FAIL',
+                'ResultCode': 1,
+            }},
+            content_type='application/json',
+        )
+        transaction.refresh_from_db()
+        assert transaction.status == 'completed'
+
+        # A new claim starts.
+        Transaction.objects.filter(pk=transaction.pk).update(
+            status='refund_pending',
+            refund_amount=Decimal('30.00'),
+            reversal_conversation_id='',
+            reversal_originator_conversation_id='',
+        )
+        # The stale failure is replayed with the other id field.
+        client.post(
+            '/api/payment/webhooks/mpesa/reversal/',
+            {'Result': {
+                'ConversationID': 'CONV-OLD',
+                'TransactionID': 'R-50-FAIL',
+                'ResultCode': 1,
+            }},
+            content_type='application/json',
+        )
+
+        transaction.refresh_from_db()
+        # Reopening would enable a second reversal for the new claim.
+        assert transaction.status == 'refund_pending'
+
+    def test_receipt_only_replay_cannot_settle_a_claim_after_manual_reject(
+        self, client
+    ):
+        from django.core.management import call_command
+
+        admin = CustomUserFactory(is_staff=True)
+        order = OrderFactory(user=admin, payment_status=True)
+        transaction = TransactionFactory(
+            user=admin,
+            order=order,
+            status='refund_pending',
+            amount=Decimal('50.00'),
+            mpesa_receipt='R-50-F2',
+            reversal_conversation_id='CONV-F2',
+            reversal_originator_conversation_id='ORIG-F2',
+            refund_amount=Decimal('30.00'),
+        )
+        call_command(
+            'reconcile_refunds',
+            transaction=transaction.transaction_id,
+            resolve='rejected',
+            reason='Daraja shows no reversal',
+        )
+        transaction.refresh_from_db()
+        assert transaction.refunded_amount == Decimal('0.00')
+
+        Transaction.objects.filter(pk=transaction.pk).update(
+            status='refund_pending',
+            refund_amount=Decimal('30.00'),
+            reversal_conversation_id='',
+            reversal_originator_conversation_id='',
+        )
+        # Receipt only: no id to attribute it to the new claim.
+        response = client.post(
+            '/api/payment/webhooks/mpesa/reversal/',
+            {'Result': {'TransactionID': 'R-50-F2', 'ResultCode': 0}},
+            content_type='application/json',
+        )
+
+        assert response.status_code == 200
+        transaction.refresh_from_db()
+        assert transaction.status == 'refund_pending'
+        assert transaction.refunded_amount == Decimal('0.00')
