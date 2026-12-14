@@ -3099,3 +3099,149 @@ class TestReconcileRefunds:
                 content_type='application/json',
             )
         assert response.status_code == 202
+
+    def test_replay_with_the_other_id_cannot_settle_a_new_claim(self, client):
+        admin = CustomUserFactory(is_staff=True)
+        order = OrderFactory(user=admin, payment_status=True)
+        transaction = TransactionFactory(
+            user=admin,
+            order=order,
+            status='refund_pending',
+            amount=Decimal('50.00'),
+            mpesa_receipt='R-50-BOTH',
+            reversal_conversation_id='CONV-OLD',
+            reversal_originator_conversation_id='ORIG-OLD',
+            refund_amount=Decimal('30.00'),
+        )
+
+        # The reversal is settled by a callback carrying only the originator id.
+        first = client.post(
+            '/api/payment/webhooks/mpesa/reversal/',
+            {'Result': {
+                'OriginatorConversationID': 'ORIG-OLD',
+                'TransactionID': 'R-50-BOTH',
+                'ResultCode': 0,
+            }},
+            content_type='application/json',
+        )
+        assert first.status_code == 200
+        transaction.refresh_from_db()
+        assert transaction.refunded_amount == Decimal('30.00')
+
+        # A new claim starts.
+        Transaction.objects.filter(pk=transaction.pk).update(
+            status='refund_pending',
+            refund_amount=Decimal('30.00'),
+            reversal_conversation_id='',
+            reversal_originator_conversation_id='',
+        )
+        # Replay the same reversal with the other id field.
+        second = client.post(
+            '/api/payment/webhooks/mpesa/reversal/',
+            {'Result': {
+                'ConversationID': 'CONV-OLD',
+                'TransactionID': 'R-50-BOTH',
+                'ResultCode': 0,
+            }},
+            content_type='application/json',
+        )
+
+        assert second.status_code == 200
+        transaction.refresh_from_db()
+        # The settlement recorded the claim's stored ids, so the replay is
+        # recognised and not counted again (probe: 30 -> 60).
+        assert transaction.status == 'refund_pending'
+        assert transaction.refunded_amount == Decimal('30.00')
+
+    def test_stale_failure_replay_cannot_reopen_a_new_claim(self, client):
+        admin = CustomUserFactory(is_staff=True)
+        order = OrderFactory(user=admin, payment_status=True)
+        transaction = TransactionFactory(
+            user=admin,
+            order=order,
+            status='refund_pending',
+            amount=Decimal('50.00'),
+            mpesa_receipt='R-50-FAIL',
+            reversal_conversation_id='CONV-OLD',
+            reversal_originator_conversation_id='ORIG-OLD',
+            refund_amount=Decimal('30.00'),
+        )
+
+        # An ORIG-only failure callback reopens the claim.
+        client.post(
+            '/api/payment/webhooks/mpesa/reversal/',
+            {'Result': {
+                'OriginatorConversationID': 'ORIG-OLD',
+                'TransactionID': 'R-50-FAIL',
+                'ResultCode': 1,
+            }},
+            content_type='application/json',
+        )
+        transaction.refresh_from_db()
+        assert transaction.status == 'completed'
+
+        # A new claim starts.
+        Transaction.objects.filter(pk=transaction.pk).update(
+            status='refund_pending',
+            refund_amount=Decimal('30.00'),
+            reversal_conversation_id='',
+            reversal_originator_conversation_id='',
+        )
+        # The stale failure is replayed with the other id field.
+        client.post(
+            '/api/payment/webhooks/mpesa/reversal/',
+            {'Result': {
+                'ConversationID': 'CONV-OLD',
+                'TransactionID': 'R-50-FAIL',
+                'ResultCode': 1,
+            }},
+            content_type='application/json',
+        )
+
+        transaction.refresh_from_db()
+        # Reopening would enable a second reversal for the new claim.
+        assert transaction.status == 'refund_pending'
+
+    def test_receipt_only_replay_cannot_settle_a_claim_after_manual_reject(
+        self, client
+    ):
+        from django.core.management import call_command
+
+        admin = CustomUserFactory(is_staff=True)
+        order = OrderFactory(user=admin, payment_status=True)
+        transaction = TransactionFactory(
+            user=admin,
+            order=order,
+            status='refund_pending',
+            amount=Decimal('50.00'),
+            mpesa_receipt='R-50-F2',
+            reversal_conversation_id='CONV-F2',
+            reversal_originator_conversation_id='ORIG-F2',
+            refund_amount=Decimal('30.00'),
+        )
+        call_command(
+            'reconcile_refunds',
+            transaction=transaction.transaction_id,
+            resolve='rejected',
+            reason='Daraja shows no reversal',
+        )
+        transaction.refresh_from_db()
+        assert transaction.refunded_amount == Decimal('0.00')
+
+        Transaction.objects.filter(pk=transaction.pk).update(
+            status='refund_pending',
+            refund_amount=Decimal('30.00'),
+            reversal_conversation_id='',
+            reversal_originator_conversation_id='',
+        )
+        # Receipt only: no id to attribute it to the new claim.
+        response = client.post(
+            '/api/payment/webhooks/mpesa/reversal/',
+            {'Result': {'TransactionID': 'R-50-F2', 'ResultCode': 0}},
+            content_type='application/json',
+        )
+
+        assert response.status_code == 200
+        transaction.refresh_from_db()
+        assert transaction.status == 'refund_pending'
+        assert transaction.refunded_amount == Decimal('0.00')
