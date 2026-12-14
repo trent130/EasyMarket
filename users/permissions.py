@@ -63,8 +63,7 @@ class TwoFactorVerified(permissions.BasePermission):
         path = getattr(request, 'path_info', '') or ''
         if path.startswith(self.exempt_prefixes):
             return True
-        student = getattr(user, 'student_profile', None)
-        if student is None or not student.two_factor_enabled:
+        if not user.two_factor_enabled:
             return True
         auth = getattr(request, 'auth', None)
         return bool(auth) and auth.get('2fa') is True

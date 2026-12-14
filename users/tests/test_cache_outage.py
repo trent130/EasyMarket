@@ -10,7 +10,7 @@ import redis
 from django.conf import settings as django_settings
 from django.core.cache import caches
 
-from users.models import CustomUser, Student
+from users.models import CustomUser
 from users.utils import lockout
 from users.utils import two_factor as tf_utils
 from users.utils.security_cache import AuthBackendUnavailable
@@ -45,12 +45,11 @@ def make_user(email='outage@example.com', username='outage', enable_2fa=False):
     user = CustomUser.objects.create_user(
         email=email, username=username, password=PASSWORD, user_type='student'
     )
-    student = Student.objects.get(user=user)
     if enable_2fa:
-        student.set_totp_secret(pyotp.random_base32())
-        student.two_factor_enabled = True
-        student.save()
-    return user, student
+        user.set_totp_secret(pyotp.random_base32())
+        user.two_factor_enabled = True
+        user.save()
+    return user
 
 
 class TestEndpointsReturn503:
@@ -72,7 +71,7 @@ class TestEndpointsReturn503:
         assert resp.status_code == 503
 
     def test_challenge_lookup_fails_closed(self, client, monkeypatch):
-        user, _ = make_user(enable_2fa=True)
+        user = make_user(enable_2fa=True)
         challenge = tf_utils.create_challenge_token(user)
 
         break_security_cache(monkeypatch)
@@ -86,7 +85,7 @@ class TestEndpointsReturn503:
 
 class TestUtilitiesFailClosed:
     def test_creating_a_challenge_fails_closed(self, cache_down):
-        user, _ = make_user()
+        user = make_user()
 
         with pytest.raises(AuthBackendUnavailable):
             tf_utils.create_challenge_token(user)
@@ -104,11 +103,11 @@ class TestUtilitiesFailClosed:
             lockout.record_failure('auth-lockout:1.2.3.4:user:1')
 
     def test_totp_replay_guard_fails_closed(self, cache_down):
-        _, student = make_user(enable_2fa=True)
-        secret = student.get_totp_secret()
+        user = make_user(enable_2fa=True)
+        secret = user.get_totp_secret()
 
         with pytest.raises(AuthBackendUnavailable):
-            tf_utils.consume_totp(student, pyotp.TOTP(secret).now())
+            tf_utils.consume_totp(user, pyotp.TOTP(secret).now())
 
     def test_missing_security_alias_fails_closed(self, settings):
         # No silent fallback to the best-effort default cache.
