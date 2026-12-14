@@ -35,14 +35,17 @@ class ReviewerSerializer(serializers.ModelSerializer):
 
 class ReviewSerializer(serializers.ModelSerializer):
     reviewer = ReviewerSerializer(read_only=True)
+    # The model field is `timestamp`; expose `created_at` as the canonical
+    # name while keeping `timestamp` for existing clients.
+    created_at = serializers.DateTimeField(source='timestamp', read_only=True)
 
     class Meta:
         model = Review
         fields = [
             'id', 'product', 'reviewer', 'rating',
-            'comment', 'timestamp'
+            'comment', 'timestamp', 'created_at'
         ]
-        read_only_fields = ['reviewer', 'timestamp']
+        read_only_fields = ['reviewer', 'timestamp', 'created_at']
 
     def validate_rating(self, value):
         if not (1 <= value <= 5):

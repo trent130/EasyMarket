@@ -1027,3 +1027,40 @@ class TestTextbookAdminAccess:
             **_auth(admin),
         )
         assert resp.status_code == 409
+
+
+class TestTextbookCreate:
+    """Textbook metadata must persist and the listing must be searchable."""
+
+    def test_create_persists_textbook_fields_and_appears_in_search(self, jwt_client_factory):
+        user = CustomUserFactory(user_type='student')
+        client = jwt_client_factory(user)
+        payload = {
+            'title': 'Organic Chemistry',
+            'description': 'Second edition, good condition',
+            'price': '42.50',
+            'condition': 'good',
+            'isbn': '9780000000123',
+            'author': 'Clayden',
+            'edition': '2nd',
+            'course_code': 'CHEM201',
+            'subject': 'Chemistry',
+            'exchange_option': 'both',
+        }
+
+        resp = client.post(
+            '/api/marketplace/textbooks/',
+            payload,
+            content_type='application/json',
+        )
+
+        assert resp.status_code == 201
+        created = resp.json()
+        for field, value in payload.items():
+            assert created[field] == value, field
+        assert created['isbn'] == '9780000000123'
+
+        search = client.get(
+            '/api/marketplace/textbooks/search/', {'search': 'Organic Chemistry'}
+        )
+        assert [row['id'] for row in search.json()['results']] == [created['id']]

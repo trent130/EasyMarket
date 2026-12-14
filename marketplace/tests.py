@@ -549,6 +549,52 @@ class TestReviewAPI:
         )
         assert resp.status_code == 204
 
+    def test_product_feed_filters_and_exposes_created_at(self, client):
+        product = ProductFactory(is_active=True)
+        ReviewFactory(product=product, rating=2)
+        high = ReviewFactory(product=product, rating=5)
+        ReviewFactory(rating=5)  # another product
+
+        resp = client.get(
+            '/api/marketplace/reviews/',
+            {'productId': product.id, 'minRating': 4},
+        )
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body['count'] == 1
+        row = body['results'][0]
+        assert row['id'] == high.id
+        assert row['created_at']
+        assert row['timestamp']  # kept for existing clients
+
+    def test_feed_filters_by_user_rating_range_and_page_size(self, client):
+        product = ProductFactory(is_active=True)
+        reviewer = CustomUserFactory()
+        ReviewFactory(product=product, reviewer=reviewer, rating=3)
+        ReviewFactory(product=product, rating=1)
+
+        by_user = client.get(
+            '/api/marketplace/reviews/',
+            {'productId': product.id, 'userId': str(reviewer.id)},
+        )
+        sized = client.get(
+            '/api/marketplace/reviews/',
+            {'productId': product.id, 'pageSize': 1},
+        )
+
+        assert by_user.status_code == 200, by_user.content
+        assert sized.status_code == 200, sized.content
+        assert by_user.json()['count'] == 1
+        assert by_user.json()['results'][0]['reviewer']['id'] == str(reviewer.id)
+        assert sized.json()['count'] == 2
+        assert len(sized.json()['results']) == 1
+
+    def test_feed_rejects_non_numeric_filters(self, client):
+        resp = client.get('/api/marketplace/reviews/', {'productId': 'nope'})
+
+        assert resp.status_code == 400
+
 
 class TestWishlistCRUD:
     def test_wishlist_retrieve(self, client):

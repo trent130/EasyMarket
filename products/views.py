@@ -14,6 +14,7 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
 from marketplace.models import Review
+from users.pagination import StandardPagination
 from users.utils.profiles import require_student_profile
 
 from .models import Category, Product, ProductVariant
@@ -55,6 +56,7 @@ def invalidate_product_cache(slug=None):
 
 class ProductViewSet(viewsets.ModelViewSet):
     permission_classes = [AllowAny]
+    pagination_class = StandardPagination
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
     search_fields = ['title', 'description', 'category__name']
     ordering_fields = ['price', 'created_at', 'title', 'stock']
