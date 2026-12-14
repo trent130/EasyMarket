@@ -499,6 +499,23 @@ def _reopen_refund(
     )
 
 
+def _settlement_ids(locked, conversation_id='', originator_id=''):
+    """Ids recorded with a settlement.
+
+    A callback may carry only one of the two id fields, but the claim knows
+    both: recording the stored ones too means a replay carrying the other id
+    is still recognised as the same reversal.
+    """
+    return {
+        'conversation_id': (
+            conversation_id or locked.reversal_conversation_id
+        ),
+        'originator_conversation_id': (
+            originator_id or locked.reversal_originator_conversation_id
+        ),
+    }
+
+
 def _reversal_already_settled(transaction, callback_ids):
     """True when a reversal callback belongs to an earlier settled reversal.
 
@@ -543,10 +560,9 @@ def _reversal_already_settled(transaction, callback_ids):
         # A callback for a reversal settled before this claim began is stale.
         settled = settled.filter(created_at__lt=claim_start)
     if not callback_ids:
-        # Neither id: keep the conservative rule once a reversal was settled.
-        return settled.filter(
-            action__in=('refund_confirmed', 'partial_refund_confirmed')
-        ).exists()
+        # Neither id: a receipt-only replay cannot be attributed, so keep it
+        # away from any claim that follows a settled reversal.
+        return settled.exists()
     for details in settled.values_list('details', flat=True):
         if not isinstance(details, dict):
             continue
@@ -608,13 +624,9 @@ def _reconcile_refund(transaction, outcome, source, reason='', details=None):
         # receipt is shared by every reversal of a payment, so a later
         # delayed callback can only be attributed to the old reversal
         # through its ids (Daraja may send either one).
-        settlement_details.setdefault(
-            'conversation_id', locked.reversal_conversation_id
-        )
-        settlement_details.setdefault(
-            'originator_conversation_id',
-            locked.reversal_originator_conversation_id,
-        )
+        for key, value in _settlement_ids(locked).items():
+            if not settlement_details.get(key):
+                settlement_details[key] = value
         if outcome == 'reversed':
             reversed_amount = locked.refund_amount
             if reversed_amount is None:
@@ -1365,8 +1377,9 @@ def mpesa_reversal_callback(request):
                 order=locked_order,
                 action='refund_timeout',
                 details={
-                    'conversation_id': conversation_id,
-                    'originator_conversation_id': originator_id,
+                    **_settlement_ids(
+                        locked, conversation_id, originator_id
+                    ),
                     'result_code': result_code,
                     'result_desc': _bounded_text(result.get('ResultDesc')),
                 },
@@ -1384,8 +1397,9 @@ def mpesa_reversal_callback(request):
                 refunded_now,
                 source='reversal_callback',
                 details={
-                    'conversation_id': conversation_id,
-                    'originator_conversation_id': originator_id,
+                    **_settlement_ids(
+                        locked, conversation_id, originator_id
+                    ),
                     'result_code': result_code,
                     'matched_by': matched_by,
                 },
@@ -1398,8 +1412,9 @@ def mpesa_reversal_callback(request):
                 source='reversal_callback',
                 action='refund_failed',
                 details={
-                    'conversation_id': conversation_id,
-                    'originator_conversation_id': originator_id,
+                    **_settlement_ids(
+                        locked, conversation_id, originator_id
+                    ),
                     'result_code': result_code,
                     'result_desc': _bounded_text(result.get('ResultDesc')),
                     'matched_by': matched_by,
