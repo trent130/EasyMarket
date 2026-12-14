@@ -466,9 +466,8 @@ class TestPaymentAPI:
         from users.models import Student
 
         admin = CustomUserFactory(is_staff=True, user_type='student')
-        student = Student.objects.get(user=admin)
-        student.two_factor_enabled = True
-        student.save(update_fields=['two_factor_enabled'])
+        admin.two_factor_enabled = True
+        admin.save(update_fields=['two_factor_enabled'])
         order = OrderFactory(user=admin, payment_status=True)
         RefundFactory(order=order, status='approved')
         transaction = TransactionFactory(
@@ -910,7 +909,10 @@ class TestPaymentAPI:
         )
 
         with patch('payment.views.MpesaClient') as mpesa_client:
-            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            mpesa_client.return_value.query_payment_status.return_value = {
+                'status': 'completed',
+                'receipt': 'MPESA-RECEIPT',
+            }
             response = client.post(
                 '/api/payment/mpesa-callback/',
                 self._callback_payload('CALLBACK-CONSUME', amount=transaction.amount),
