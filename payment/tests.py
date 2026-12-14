@@ -463,8 +463,6 @@ class TestPaymentAPI:
     def test_refund_requires_two_factor_verification(self, client, jwt_client_factory):
         from rest_framework_simplejwt.tokens import AccessToken
 
-        from users.models import Student
-
         admin = CustomUserFactory(is_staff=True, user_type='student')
         admin.two_factor_enabled = True
         admin.save(update_fields=['two_factor_enabled'])
