@@ -495,6 +495,8 @@ class TestSearchAPI:
             HTTP_AUTHORIZATION=f"Bearer {token}"
         )
         assert resp.status_code == 200
+        for entry in resp.json()["sellers"]:
+            assert set(entry["seller"]) == {"id", "username"}
 
 
 class TestReviewAPI:
