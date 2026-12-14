@@ -1,4 +1,5 @@
 from django.contrib.postgres.search import SearchQuery, SearchRank, SearchVector, TrigramSimilarity
+from django.db import connection
 from django.db.models import Avg, F, FloatField, Q
 from django.db.models.functions import Greatest
 
@@ -19,6 +20,16 @@ class ProductSearch:
     def apply_search(self, queryset):
         if not self.query:
             return queryset
+
+        # Full-text search and trigram similarity are PostgreSQL-only. Fall
+        # back to portable case-insensitive matching everywhere else (SQLite
+        # in development and tests) so search never 500s on the default DB.
+        if connection.vendor != 'postgresql':
+            return queryset.filter(
+                Q(title__icontains=self.query)
+                | Q(description__icontains=self.query)
+                | Q(category__name__icontains=self.query)
+            ).order_by('-created_at')
 
         vector = SearchVector('title', weight='A') + \
                  SearchVector('description', weight='B') + \
