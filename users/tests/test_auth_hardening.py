@@ -1609,7 +1609,7 @@ class TestSecretDecryption:
 class TestChallengeTokenVersion:
     def test_challenge_is_rejected_after_a_password_reset(self, client):
         student = make_student(enable_2fa=True)
-        secret = student.get_totp_secret()
+        secret = student.user.get_totp_secret()
         challenge = challenge_for(client, student)
 
         # Password reset (and logout / session revocation) bumps token_version.
@@ -1626,7 +1626,7 @@ class TestChallengeTokenVersion:
 
     def test_challenge_is_accepted_without_a_version_change(self, client):
         student = make_student(enable_2fa=True)
-        secret = student.get_totp_secret()
+        secret = student.user.get_totp_secret()
         challenge = challenge_for(client, student)
 
         resp = client.post(
