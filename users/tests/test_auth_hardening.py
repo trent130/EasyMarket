@@ -1518,3 +1518,37 @@ class TestSecretDecryption:
 
         with pytest.raises(InvalidToken):
             decrypt_secret(encrypted)
+
+
+# --- Round 3: the 2FA challenge is bound to token_version -------------------
+
+class TestChallengeTokenVersion:
+    def test_challenge_is_rejected_after_a_password_reset(self, client):
+        student = make_student(enable_2fa=True)
+        secret = student.get_totp_secret()
+        challenge = challenge_for(client, student)
+
+        # Password reset (and logout / session revocation) bumps token_version.
+        student.user.token_version += 1
+        student.user.save(update_fields=['token_version'])
+
+        resp = client.post(
+            '/api/users/auth/2fa/challenge/',
+            {'challenge_token': challenge, 'token': pyotp.TOTP(secret).now()},
+            content_type='application/json',
+        )
+
+        assert resp.status_code == 401
+
+    def test_challenge_is_accepted_without_a_version_change(self, client):
+        student = make_student(enable_2fa=True)
+        secret = student.get_totp_secret()
+        challenge = challenge_for(client, student)
+
+        resp = client.post(
+            '/api/users/auth/2fa/challenge/',
+            {'challenge_token': challenge, 'token': pyotp.TOTP(secret).now()},
+            content_type='application/json',
+        )
+
+        assert resp.status_code == 200
