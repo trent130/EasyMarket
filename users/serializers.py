@@ -132,11 +132,10 @@ class StudentProfileSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'user_id', 'username', 'email', 'first_name', 'last_name', 'full_name',
             'user_type', 'bio', 'phone_number', 'date_of_birth', 'university', 'student_id',
-            'avatar', 'two_factor_enabled', 'created_at', 'updated_at'
+            'avatar', 'created_at', 'updated_at'
         ]
         read_only_fields = [
             'id', 'created_at', 'updated_at',
-            'two_factor_enabled',
         ]
     
     def update(self, instance, validated_data):
@@ -154,12 +153,12 @@ class TwoFactorEnableSerializer(serializers.Serializer):
         serializers.ValidationError with a suitable message.
         """
         try:
-            student = Student.objects.get(user_id=data['user_id'])
-            if student.two_factor_enabled:
+            user = CustomUser.objects.get(pk=data['user_id'])
+            if user.two_factor_enabled:
                 raise serializers.ValidationError("2FA is already enabled")
             return data
-        except Student.DoesNotExist:
-            raise serializers.ValidationError("Student not found")
+        except CustomUser.DoesNotExist:
+            raise serializers.ValidationError("User not found")
 
 
 class TwoFactorVerifySerializer(serializers.Serializer):
@@ -200,7 +199,7 @@ class TwoFactorChallengeSerializer(serializers.Serializer):
 
 class TwoFactorStatusSerializer(serializers.ModelSerializer):
     class Meta:
-        model = Student
+        model = CustomUser
         fields = ['two_factor_enabled']
 
 
@@ -448,5 +447,4 @@ class CurrentUserSerializer(serializers.ModelSerializer):
         return s.student_id if s else None
 
     def get_two_factor_enabled(self, obj):
-        s = self._get_student(obj)
-        return s.two_factor_enabled if s else False
+        return bool(obj.two_factor_enabled)

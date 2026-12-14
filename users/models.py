@@ -55,6 +55,16 @@ class CustomUser(AbstractBaseUser, PermissionsMixin):
     # (password reset/change). Tokens carry this value as a claim.
     token_version = models.PositiveIntegerField(default=0)
 
+    # Two-factor authentication lives on the identity model so every role
+    # (admin, customer, student) can use it.
+    two_factor_enabled = models.BooleanField(default=False, db_index=True)
+    # Encrypted at rest (see users.utils.crypto); 255 chars fits a Fernet token.
+    two_factor_secret = models.CharField(max_length=255, blank=True, null=True)
+    # List of Django password-hasher digests, one per unused backup code.
+    backup_codes = models.JSONField(default=list, blank=True)
+    two_factor_created_at = models.DateTimeField(null=True, blank=True)
+    two_factor_last_used_at = models.DateTimeField(null=True, blank=True)
+
     objects = CustomUserManager()
 
     USERNAME_FIELD = "email"
@@ -81,55 +91,6 @@ class CustomUser(AbstractBaseUser, PermissionsMixin):
         """Get the display name for user type"""
         return dict(self.USER_TYPES).get(self.user_type, self.user_type)
 
-# UserProfile model
-class UserProfile(models.Model):
-    user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
-    avatar = models.ImageField(upload_to='avatars/', default='avatars/default.jpg')
-
-    def __str__(self):
-        return self.user.username
-
-# Student model
-class Student(models.Model):
-    user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='student_profile')
-    bio = models.TextField(blank=True, max_length=500)
-    phone_number = models.CharField(max_length=15, blank=True)
-    date_of_birth = models.DateField(blank=True, null=True)
-    university = models.CharField(max_length=100, blank=True)
-    student_id = models.CharField(max_length=20, blank=True, unique=True, null=True)
-    
-    # Two-factor authentication fields
-    two_factor_enabled = models.BooleanField(default=False, db_index=True)
-    # Encrypted at rest (see users.utils.crypto); 255 chars fits a Fernet token.
-    two_factor_secret = models.CharField(max_length=255, blank=True, null=True)
-    # List of Django password-hasher digests, one per unused backup code.
-    backup_codes = models.JSONField(default=list, blank=True)
-    
-    # Timestamps
-    created_at = models.DateTimeField(default=timezone.now)
-    updated_at = models.DateTimeField(auto_now=True)
-
-    class Meta:
-        db_table = 'student_profile'
-        indexes = [
-            models.Index(fields=['two_factor_enabled']),
-            models.Index(fields=['student_id']),
-            models.Index(fields=['created_at']),
-        ]
-
-    def __str__(self):
-        return f'{self.user.full_name} (Student)'
-    
-    @property
-    def full_name(self):
-        """Return the student's full name from user"""
-        return self.user.full_name
-    
-    @property
-    def email(self):
-        """Return the student's email from user"""
-        return self.user.email
-    
     def generate_backup_codes(self, count=8):
         """Generate one-time backup codes, storing only their hashes.
 
@@ -153,19 +114,19 @@ class Student(models.Model):
         with transaction.atomic():
             # Row lock makes the consume atomic: two concurrent requests with
             # the same code cannot both succeed.
-            student = Student.objects.select_for_update().get(pk=self.pk)
-            for hashed in list(student.backup_codes):
+            user = CustomUser.objects.select_for_update().get(pk=self.pk)
+            for hashed in list(user.backup_codes):
                 try:
                     matches = check_password(code, hashed)
                 except ValueError:
                     # Legacy plaintext entry that is not a valid hash.
                     matches = False
                 if matches:
-                    student.backup_codes = [
-                        h for h in student.backup_codes if h != hashed
+                    user.backup_codes = [
+                        h for h in user.backup_codes if h != hashed
                     ]
-                    student.save(update_fields=['backup_codes'])
-                    self.backup_codes = student.backup_codes
+                    user.save(update_fields=['backup_codes'])
+                    self.backup_codes = user.backup_codes
                     return True
         return False
 
@@ -180,6 +141,47 @@ class Student(models.Model):
     def is_2fa_enabled(self):
         """Check if 2FA is enabled for this account."""
         return self.two_factor_enabled
+
+# UserProfile model
+class UserProfile(models.Model):
+    user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    avatar = models.ImageField(upload_to='avatars/', default='avatars/default.jpg')
+
+    def __str__(self):
+        return self.user.username
+
+# Student model
+class Student(models.Model):
+    user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='student_profile')
+    bio = models.TextField(blank=True, max_length=500)
+    phone_number = models.CharField(max_length=15, blank=True)
+    date_of_birth = models.DateField(blank=True, null=True)
+    university = models.CharField(max_length=100, blank=True)
+    student_id = models.CharField(max_length=20, blank=True, unique=True, null=True)
+    
+    # Timestamps
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'student_profile'
+        indexes = [
+            models.Index(fields=['student_id']),
+            models.Index(fields=['created_at']),
+        ]
+
+    def __str__(self):
+        return f'{self.user.full_name} (Student)'
+    
+    @property
+    def full_name(self):
+        """Return the student's full name from user"""
+        return self.user.full_name
+    
+    @property
+    def email(self):
+        """Return the student's email from user"""
+        return self.user.email
 
 # User notification and display preferences
 class UserPreferences(models.Model):

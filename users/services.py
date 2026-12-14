@@ -83,6 +83,11 @@ def anonymize_user(user):
     user.email_verification_token = ''
     user.is_active = False
     user.set_unusable_password()
+    user.two_factor_enabled = False
+    user.two_factor_secret = None
+    user.backup_codes = []
+    user.two_factor_created_at = None
+    user.two_factor_last_used_at = None
     user.save()
 
     student = getattr(user, 'student_profile', None)
@@ -92,9 +97,6 @@ def anonymize_user(user):
         student.date_of_birth = None
         student.university = ''
         student.student_id = None
-        student.two_factor_enabled = False
-        student.two_factor_secret = None
-        student.backup_codes = []
         student.save()
 
     profile = getattr(user, 'userprofile', None)

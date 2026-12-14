@@ -218,9 +218,8 @@ class TestWebsocketTokenHardening:
 
     def test_missing_2fa_claim_rejected_when_2fa_required(self):
         user = CustomUserFactory(user_type='student')
-        student = user.student_profile
-        student.two_factor_enabled = True
-        student.save(update_fields=['two_factor_enabled'])
+        user.two_factor_enabled = True
+        user.save(update_fields=['two_factor_enabled'])
 
         connected, code = self._connect(_token_with(user))
 
@@ -229,9 +228,8 @@ class TestWebsocketTokenHardening:
 
     def test_false_2fa_claim_rejected_when_2fa_required(self):
         user = CustomUserFactory(user_type='student')
-        student = user.student_profile
-        student.two_factor_enabled = True
-        student.save(update_fields=['two_factor_enabled'])
+        user.two_factor_enabled = True
+        user.save(update_fields=['two_factor_enabled'])
 
         connected, code = self._connect(_token_with(user, two_factor=False))
 
@@ -240,9 +238,8 @@ class TestWebsocketTokenHardening:
 
     def test_2fa_claim_accepted_when_2fa_required(self):
         user = CustomUserFactory(user_type='student')
-        student = user.student_profile
-        student.two_factor_enabled = True
-        student.save(update_fields=['two_factor_enabled'])
+        user.two_factor_enabled = True
+        user.save(update_fields=['two_factor_enabled'])
 
         connected, _ = self._connect(_token_with(user, two_factor=True))
 
