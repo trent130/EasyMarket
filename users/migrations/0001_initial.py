@@ -47,8 +47,10 @@ class Migration(migrations.Migration):
                 ('date_of_birth', models.DateField(blank=True, null=True)),
                 ('university', models.CharField(blank=True, max_length=100)),
                 ('student_id', models.CharField(blank=True, max_length=20, null=True, unique=True)),
-                ('two_factor_enabled', models.BooleanField(db_index=True, default=False)),
-                ('two_factor_verified', models.BooleanField(default=False)),
+                # two_factor_enabled/verified are added by
+                # 0002_student_two_factor_enabled_and_more. They must not be
+                # declared here as well: replaying AddField on a fresh
+                # database fails on PostgreSQL with "column already exists".
                 ('two_factor_secret', models.CharField(blank=True, max_length=32, null=True)),
                 ('backup_codes', models.JSONField(blank=True, default=list)),
                 ('created_at', models.DateTimeField(default=django.utils.timezone.now)),
@@ -82,10 +84,6 @@ class Migration(migrations.Migration):
         migrations.AddIndex(
             model_name='customuser',
             index=models.Index(fields=['date_joined'], name='custom_user_date_jo_505063_idx'),
-        ),
-        migrations.AddIndex(
-            model_name='student',
-            index=models.Index(fields=['two_factor_enabled'], name='student_pro_two_fac_eb19d5_idx'),
         ),
         migrations.AddIndex(
             model_name='student',

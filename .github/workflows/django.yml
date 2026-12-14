@@ -8,7 +8,7 @@ on:
 
 jobs:
   build:
-
+    # SQLite job: fast feedback on every push/PR.
     env:
       # Tests use SQLite and never contact external payment services.
       # This value is intentionally ephemeral and must not be reused in deployments.
@@ -47,7 +47,82 @@ jobs:
       # django_daraja ships migration state that Django wants to alter, so
       # only the project's own apps are checked.
       run: |
-        python manage.py makemigrations products users orders payment marketplace staticpages adminapp chat --check --dry-run
+        python manage.py makemigrations products users orders payment marketplace staticpages adminapp chat events --check --dry-run
     - name: Lint
       run: |
         ruff check .
+
+  postgres:
+    # PostgreSQL job: the SQLite job builds tables directly (--nomigrations),
+    # so it can never prove that migrations run from zero, and SQLite ignores
+    # select_for_update(). This job applies the real migrations and runs the
+    # whole suite - including the payment/order tests that rely on row locks.
+    env:
+      SECRET_KEY: ci-only-not-for-deployment
+      DEBUG: "True"
+      DB_NAME: easymarket
+      DB_USER: easymarket_user
+      DB_PASSWORD: postgres
+      DB_HOST: 127.0.0.1
+      DB_PORT: "5432"
+
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: easymarket
+          POSTGRES_USER: easymarket_user
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U easymarket_user -d easymarket"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+    - uses: actions/checkout@v4
+    - name: Set up Python 3.14
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.14"
+    - name: Install Dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt -r test-requirements.txt -c constraints.txt
+    - name: Wait for PostgreSQL
+      # The service container may accept TCP before it accepts queries; probe
+      # with the driver the tests use rather than sleeping a fixed amount.
+      run: |
+        python - <<'PY'
+        import os
+        import time
+
+        import psycopg2
+
+        kwargs = dict(
+            dbname=os.environ["DB_NAME"],
+            user=os.environ["DB_USER"],
+            password=os.environ["DB_PASSWORD"],
+            host=os.environ["DB_HOST"],
+            port=os.environ["DB_PORT"],
+        )
+        for attempt in range(30):
+            try:
+                psycopg2.connect(**kwargs).close()
+                print("PostgreSQL is ready")
+                break
+            except psycopg2.OperationalError as exc:
+                print(f"Waiting for PostgreSQL ({attempt + 1}/30): {exc}")
+                time.sleep(1)
+        else:
+            raise SystemExit("PostgreSQL did not become ready in time")
+        PY
+    - name: Run Tests (PostgreSQL, migrations enabled)
+      # -o addopts='' drops pytest.ini's --nomigrations so pytest-django
+      # migrates a fresh database from zero, exactly like a deploy would.
+      run: |
+        python -m pytest -o addopts=''

@@ -282,6 +282,10 @@ class OrderViewSet(viewsets.ModelViewSet):
     def stats(self, request):
         counts = (
             self.get_queryset()
+            # get_queryset() orders by created_at; without clearing it the
+            # ordering column joins the GROUP BY and every status is split
+            # into one row per order (the loop below would keep only the last).
+            .order_by()
             .values('status')
             .annotate(count=Count('id'))
         )

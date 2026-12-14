@@ -626,7 +626,16 @@ def admin_products_list(request):
                 report_type='product',
                 status='pending'
             ).values_list('object_id', flat=True)
-            queryset = queryset.filter(id__in=reported_product_ids)
+            # object_id is a text column (the report target is generic).
+            # PostgreSQL refuses to compare it with the integer product id,
+            # and a non-numeric id could never match a product anyway.
+            queryset = queryset.filter(
+                id__in=[
+                    int(object_id)
+                    for object_id in reported_product_ids
+                    if str(object_id).isdigit()
+                ]
+            )
 
         # Pagination
         page = int(request.GET.get('page', 1))
