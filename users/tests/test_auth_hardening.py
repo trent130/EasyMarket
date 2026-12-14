@@ -44,9 +44,9 @@ def make_student(email='student@example.com', username='student', enable_2fa=Fal
     student = Student.objects.get(user=user)
     if secret or enable_2fa:
         secret = secret or pyotp.random_base32()
-        student.set_totp_secret(secret)
-        student.two_factor_enabled = enable_2fa
-        student.save()
+        user.set_totp_secret(secret)
+        user.two_factor_enabled = enable_2fa
+        user.save()
     return student
 
 
@@ -174,9 +174,9 @@ class TestNoGlobalVerifiedFlag:
 
         assert resp.status_code == 200
         secret = resp.json()['secret']
-        student.refresh_from_db()
-        assert student.two_factor_enabled is False
-        assert student.get_totp_secret() == secret
+        student.user.refresh_from_db()
+        assert student.user.two_factor_enabled is False
+        assert student.user.get_totp_secret() == secret
 
         resp = client.post(
             '/api/users/auth/2fa/verify/',
@@ -185,8 +185,8 @@ class TestNoGlobalVerifiedFlag:
             **auth_headers(student.user),
         )
         assert resp.status_code == 400
-        student.refresh_from_db()
-        assert student.two_factor_enabled is False
+        student.user.refresh_from_db()
+        assert student.user.two_factor_enabled is False
 
     def test_verify_2fa_enables_after_valid_proof_and_returns_backup_codes(self, client):
         student = make_student()
@@ -206,8 +206,8 @@ class TestNoGlobalVerifiedFlag:
         assert body['success'] is True
         assert len(body['backup_codes']) == 8
         assert body['access'] and body['refresh']
-        student.refresh_from_db()
-        assert student.two_factor_enabled is True
+        student.user.refresh_from_db()
+        assert student.user.two_factor_enabled is True
 
 
 # --- 3. Backup codes + TOTP secret storage ----------------------------------
@@ -215,45 +215,129 @@ class TestNoGlobalVerifiedFlag:
 class TestSecretAndBackupCodeStorage:
     def test_backup_codes_are_hashed_and_single_use(self):
         student = make_student()
-        codes = student.generate_backup_codes(count=3)
-        student.refresh_from_db()
+        codes = student.user.generate_backup_codes(count=3)
+        student.user.refresh_from_db()
 
-        assert len(student.backup_codes) == 3
-        for stored in student.backup_codes:
+        assert len(student.user.backup_codes) == 3
+        for stored in student.user.backup_codes:
             assert stored not in codes
             identify_hasher(stored)  # raises ValueError for plaintext
 
-        assert student.verify_backup_code(codes[0]) is True
-        assert student.verify_backup_code(codes[0]) is False
-        student.refresh_from_db()
-        assert len(student.backup_codes) == 2
+        assert student.user.verify_backup_code(codes[0]) is True
+        assert student.user.verify_backup_code(codes[0]) is False
+        student.user.refresh_from_db()
+        assert len(student.user.backup_codes) == 2
 
     def test_wrong_backup_code_does_not_consume(self):
         student = make_student()
-        student.generate_backup_codes(count=2)
-        student.refresh_from_db()
+        student.user.generate_backup_codes(count=2)
+        student.user.refresh_from_db()
 
-        assert student.verify_backup_code('WRONG123') is False
-        student.refresh_from_db()
-        assert len(student.backup_codes) == 2
+        assert student.user.verify_backup_code('WRONG123') is False
+        student.user.refresh_from_db()
+        assert len(student.user.backup_codes) == 2
 
     def test_totp_secret_is_encrypted_at_rest(self):
         student = make_student()
         secret = pyotp.random_base32()
 
-        student.set_totp_secret(secret)
-        student.save()
-        student.refresh_from_db()
+        student.user.set_totp_secret(secret)
+        student.user.save()
+        student.user.refresh_from_db()
 
-        assert student.two_factor_secret != secret
-        assert secret not in student.two_factor_secret
-        assert student.get_totp_secret() == secret
+        assert student.user.two_factor_secret != secret
+        assert secret not in student.user.two_factor_secret
+        assert student.user.get_totp_secret() == secret
 
     def test_legacy_plaintext_secret_still_readable(self):
         student = make_student()
-        student.two_factor_secret = 'JBSWY3DPEHPK3PXP'
+        student.user.two_factor_secret = 'JBSWY3DPEHPK3PXP'
 
-        assert student.get_totp_secret() == 'JBSWY3DPEHPK3PXP'
+        assert student.user.get_totp_secret() == 'JBSWY3DPEHPK3PXP'
+
+
+# --- 2FA is available to every role, not just students -----------------------
+
+@pytest.mark.parametrize('user_type', ['admin', 'customer', 'student'])
+class TestTwoFactorAvailableToEveryRole:
+    def _user(self, user_type):
+        return CustomUser.objects.create_user(
+            email=f'{user_type}@example.com',
+            username=f'{user_type}2fa',
+            first_name=user_type.title(),
+            password=PASSWORD,
+            user_type=user_type,
+        )
+
+    def test_enable_verify_disable(self, client, user_type):
+        user = self._user(user_type)
+        headers = auth_headers(user)
+
+        # Admins and customers have no Student row; 2FA must not need one.
+        if user_type != 'student':
+            assert not Student.objects.filter(user=user).exists()
+
+        enable = client.post('/api/users/auth/2fa/enable/', **headers)
+        assert enable.status_code == 200
+        secret = enable.json()['secret']
+
+        status_resp = client.get('/api/users/auth/2fa/status/', **headers)
+        assert status_resp.status_code == 200
+        assert status_resp.json() == {'two_factor_enabled': False}
+
+        verify = client.post(
+            '/api/users/auth/2fa/verify/',
+            {'token': pyotp.TOTP(secret).now()},
+            content_type='application/json',
+            **headers,
+        )
+        assert verify.status_code == 200
+        user.refresh_from_db()
+        assert user.two_factor_enabled is True
+        assert len(user.backup_codes) == 8
+        assert user.two_factor_created_at is not None
+        assert user.two_factor_last_used_at is not None
+
+        # The verify call consumed the current TOTP (replay guard); clear it
+        # so the disable proof can use a code from the same time step.
+        caches['security'].clear()
+        disable = client.post(
+            '/api/users/auth/2fa/disable/',
+            {'token': pyotp.TOTP(secret).now()},
+            content_type='application/json',
+            **headers,
+        )
+        assert disable.status_code == 200
+        user.refresh_from_db()
+        assert user.two_factor_enabled is False
+        assert user.two_factor_secret is None
+        assert user.backup_codes == []
+
+    def test_signin_challenge_round_trip(self, client, user_type):
+        user = self._user(user_type)
+        secret = pyotp.random_base32()
+        user.set_totp_secret(secret)
+        user.two_factor_enabled = True
+        user.save()
+
+        signin = client.post(
+            '/api/users/auth/signin/',
+            {'username_or_email': user.username, 'password': PASSWORD},
+            content_type='application/json',
+        )
+        assert signin.status_code == 200
+        assert signin.json()['requires_2fa'] is True
+
+        solved = client.post(
+            '/api/users/auth/2fa/challenge/',
+            {
+                'challenge_token': signin.json()['challenge_token'],
+                'token': pyotp.TOTP(secret).now(),
+            },
+            content_type='application/json',
+        )
+        assert solved.status_code == 200
+        assert solved.json()['access'] and solved.json()['refresh']
 
 
 # --- 2FA login challenge ----------------------------------------------------
@@ -306,7 +390,7 @@ class TestTwoFactorChallenge:
     def test_challenge_accepts_backup_code_once(self, client):
         secret = pyotp.random_base32()
         student = make_student(enable_2fa=True, secret=secret)
-        code = student.generate_backup_codes()[0]
+        code = student.user.generate_backup_codes()[0]
         challenge = challenge_for(client, student)
 
         resp = client.post(
@@ -1137,16 +1221,16 @@ class TestRegenerateBackupCodesProof:
     def test_unverified_token_without_proof_is_rejected(self, client):
         secret = pyotp.random_base32()
         student = make_student(enable_2fa=True, secret=secret)
-        student.generate_backup_codes()
-        student.refresh_from_db()
-        stored_before = list(student.backup_codes)
+        student.user.generate_backup_codes()
+        student.user.refresh_from_db()
+        stored_before = list(student.user.backup_codes)
 
         resp = self._regenerate(client, student.user)
 
         assert resp.status_code == 403
         assert 'codes' not in resp.json()
-        student.refresh_from_db()
-        assert student.backup_codes == stored_before
+        student.user.refresh_from_db()
+        assert student.user.backup_codes == stored_before
 
     def test_unverified_token_with_totp_proof_succeeds(self, client):
         secret = pyotp.random_base32()
@@ -1171,7 +1255,7 @@ class TestRegenerateBackupCodesProof:
     def test_unverified_token_with_backup_code_proof_succeeds(self, client):
         secret = pyotp.random_base32()
         student = make_student(enable_2fa=True, secret=secret)
-        code = student.generate_backup_codes()[0]
+        code = student.user.generate_backup_codes()[0]
 
         resp = self._regenerate(client, student.user, payload={'code': code})
 
@@ -1180,17 +1264,17 @@ class TestRegenerateBackupCodesProof:
     def test_unverified_token_with_wrong_proof_is_rejected(self, client):
         secret = pyotp.random_base32()
         student = make_student(enable_2fa=True, secret=secret)
-        student.generate_backup_codes()
-        student.refresh_from_db()
-        stored_before = list(student.backup_codes)
+        student.user.generate_backup_codes()
+        student.user.refresh_from_db()
+        stored_before = list(student.user.backup_codes)
 
         resp = self._regenerate(
             client, student.user, payload={'token': wrong_totp(secret)}
         )
 
         assert resp.status_code == 400
-        student.refresh_from_db()
-        assert student.backup_codes == stored_before
+        student.user.refresh_from_db()
+        assert student.user.backup_codes == stored_before
 
     def test_verified_token_can_regenerate_without_proof(self, client):
         student = make_student(enable_2fa=True)

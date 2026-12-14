@@ -77,7 +77,6 @@ from .utils.two_factor import (
     create_challenge_token,
     generate_totp_secret,
     get_challenge_user,
-    get_student,
     requires_2fa,
 )
 
@@ -174,15 +173,16 @@ def _current_refresh_jti(request):
 @throttle_classes([TwoFactorManageThrottle])
 def enable_2fa(request):
     """Start 2FA setup: return a secret/QR without enabling 2FA yet."""
-    student = get_object_or_404(Student, user=request.user)
+    user = request.user
 
-    if student.two_factor_enabled:
+    if user.two_factor_enabled:
         return Response({'error': 'Two-factor authentication is already enabled'}, status=status.HTTP_400_BAD_REQUEST)
 
     secret = generate_totp_secret()
-    student.set_totp_secret(secret)
-    student.two_factor_enabled = False
-    student.save(update_fields=['two_factor_secret', 'two_factor_enabled'])
+    user.set_totp_secret(secret)
+    user.two_factor_enabled = False
+    user.two_factor_created_at = timezone.now()
+    user.save(update_fields=['two_factor_secret', 'two_factor_enabled', 'two_factor_created_at'])
 
     totp = pyotp.TOTP(secret)
     provisioning_uri = totp.provisioning_uri(request.user.email, issuer_name="EasyMarket")
@@ -380,21 +380,21 @@ def verify_2fa(request):
     Used both to finish 2FA setup (enabling only after the user proves
     possession of the authenticator) and to re-check an enabled account.
     """
-    student = get_object_or_404(Student, user=request.user)
+    user = request.user
     serializer = TwoFactorVerifySerializer(data=request.data)
     if not serializer.is_valid():
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
-    if not student.get_totp_secret():
+    if not user.get_totp_secret():
         return Response({'error': '2FA setup has not been started'}, status=status.HTTP_400_BAD_REQUEST)
 
-    if not consume_totp(student, serializer.validated_data['token']):
+    if not consume_totp(user, serializer.validated_data['token']):
         return Response({'error': 'Invalid token'}, status=status.HTTP_400_BAD_REQUEST)
 
-    if not student.two_factor_enabled:
-        student.two_factor_enabled = True
-        student.save(update_fields=['two_factor_enabled'])
-        backup_codes = student.generate_backup_codes()
+    if not user.two_factor_enabled:
+        user.two_factor_enabled = True
+        user.save(update_fields=['two_factor_enabled'])
+        backup_codes = user.generate_backup_codes()
         refresh = _issue_tokens(request.user, two_factor_verified=True)
         _record_session(request, request.user, refresh)
         return Response({
@@ -410,8 +410,7 @@ def verify_2fa(request):
 @permission_classes([IsAuthenticated])
 def get_2fa_status(request):
     """Get 2FA status for a user"""
-    student = get_object_or_404(Student, user=request.user)
-    serializer = TwoFactorStatusSerializer(student)
+    serializer = TwoFactorStatusSerializer(request.user)
     return Response(serializer.data)
 
 
@@ -420,22 +419,27 @@ def get_2fa_status(request):
 @throttle_classes([TwoFactorManageThrottle])
 def disable_2fa(request):
     """Disable 2FA for a user"""
-    student = get_object_or_404(Student, user=request.user)
+    user = request.user
 
-    if not student.two_factor_enabled:
+    if not user.two_factor_enabled:
         return Response({'error': 'Two-factor authentication is not enabled'}, status=status.HTTP_400_BAD_REQUEST)
 
     serializer = TwoFactorDisableSerializer(data=request.data)
     if not serializer.is_valid():
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
-    if not consume_totp(student, serializer.validated_data['token']):
+    if not consume_totp(user, serializer.validated_data['token']):
         return Response({'error': 'Invalid token'}, status=status.HTTP_400_BAD_REQUEST)
 
-    student.two_factor_enabled = False
-    student.two_factor_secret = None
-    student.backup_codes = []
-    student.save(update_fields=['two_factor_enabled', 'two_factor_secret', 'backup_codes'])
+    user.two_factor_enabled = False
+    user.two_factor_secret = None
+    user.backup_codes = []
+    user.two_factor_created_at = None
+    user.two_factor_last_used_at = None
+    user.save(update_fields=[
+        'two_factor_enabled', 'two_factor_secret', 'backup_codes',
+        'two_factor_created_at', 'two_factor_last_used_at',
+    ])
 
     # Old tokens can still carry a 2fa=True claim; revoke them so re-enabling
     # 2FA later cannot resurrect them, then hand the caller a fresh pair.
@@ -710,13 +714,13 @@ def validate_backup_code(request):
             {'error': 'Two-factor authentication required', 'code': '2FA_REQUIRED'},
             status=status.HTTP_403_FORBIDDEN,
         )
-    student = get_object_or_404(Student, user=request.user)
-    if not student.two_factor_enabled:
+    user = request.user
+    if not user.two_factor_enabled:
         return Response({'error': '2FA is not enabled'}, status=status.HTTP_400_BAD_REQUEST)
 
     serializer = ValidateBackupCodeSerializer(data=request.data)
     if serializer.is_valid():
-        if student.verify_backup_code(serializer.validated_data['code']):
+        if user.verify_backup_code(serializer.validated_data['code']):
             return Response({'success': True})
         return Response({'error': 'Invalid backup code'}, status=status.HTTP_400_BAD_REQUEST)
     return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
@@ -800,8 +804,8 @@ def terminate_session(request, session_id):
 @throttle_classes([TwoFactorManageThrottle])
 def regenerate_backup_codes(request):
     """Regenerate backup codes for 2FA"""
-    student = get_object_or_404(Student, user=request.user)
-    if not student.two_factor_enabled:
+    user = request.user
+    if not user.two_factor_enabled:
         return Response(
             {'error': '2FA is not enabled'},
             status=status.HTTP_400_BAD_REQUEST
@@ -817,13 +821,13 @@ def regenerate_backup_codes(request):
                 {'error': 'Two-factor proof required'},
                 status=status.HTTP_403_FORBIDDEN,
             )
-        if not (consume_totp(student, proof) or student.verify_backup_code(proof)):
+        if not (consume_totp(user, proof) or user.verify_backup_code(proof)):
             return Response(
                 {'error': 'Invalid two-factor proof'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-    backup_codes = student.generate_backup_codes()
+    backup_codes = user.generate_backup_codes()
     serializer = BackupCodesSerializer(data={'codes': backup_codes})
     if serializer.is_valid():
         return Response(serializer.data)
@@ -945,14 +949,13 @@ def two_factor_challenge(request):
             status=status.HTTP_429_TOO_MANY_REQUESTS,
         )
 
-    student = get_student(user)
-    if student is None or not student.two_factor_enabled:
+    if not user.two_factor_enabled:
         return Response({'error': 'Two-factor authentication is not enabled'}, status=status.HTTP_400_BAD_REQUEST)
 
     code = serializer.validated_data['token']
-    valid = code.isdigit() and len(code) == 6 and consume_totp(student, code)
+    valid = code.isdigit() and len(code) == 6 and consume_totp(user, code)
     if not valid:
-        valid = student.verify_backup_code(code)
+        valid = user.verify_backup_code(code)
 
     if not valid:
         record_failure(key)
