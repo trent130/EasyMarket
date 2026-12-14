@@ -15,6 +15,7 @@ from tests.factories import (
     ProductFactory,
     ReactionFactory,
     ReviewFactory,
+    StudentFactory,
 )
 
 pytestmark = pytest.mark.django_db
@@ -296,6 +297,73 @@ class TestCartAPI:
         assert body['available_stock'] == 1
         assert body['current_quantity'] == 1
         assert body['requested_quantity'] == 2
+
+
+class TestCartSelfPurchase:
+    """A seller must never be able to buy their own listing."""
+
+    def _own_product(self, user, **kwargs):
+        return ProductFactory(student=StudentFactory(user=user), **kwargs)
+
+    def test_add_own_listing_is_rejected(self, jwt_client_factory):
+        user = CustomUserFactory()
+        product = self._own_product(user)
+
+        resp = jwt_client_factory(user).post(
+            '/api/marketplace/cart/add/',
+            {'product_id': product.id, 'quantity': 1},
+            content_type='application/json',
+        )
+
+        assert resp.status_code == 400
+        body = resp.json()
+        assert body['code'] == 'own_listing'
+        assert body['error'] == 'You cannot buy your own listing.'
+        assert not CartItem.objects.filter(cart__user=user, product=product).exists()
+
+    def test_add_item_own_listing_is_rejected(self, jwt_client_factory):
+        user = CustomUserFactory()
+        cart = CartFactory(user=user)
+        product = self._own_product(user)
+
+        resp = jwt_client_factory(user).post(
+            f'/api/marketplace/cart/{cart.id}/add/',
+            {'product': product.id, 'quantity': 1},
+            content_type='application/json',
+        )
+
+        assert resp.status_code == 400
+        assert resp.json()['code'] == 'own_listing'
+        assert not CartItem.objects.filter(cart=cart, product=product).exists()
+
+    def test_update_quantity_of_own_listing_is_rejected(self, jwt_client_factory):
+        user = CustomUserFactory()
+        cart = CartFactory(user=user)
+        product = self._own_product(user)
+        CartItemFactory(cart=cart, product=product, quantity=1)
+
+        resp = jwt_client_factory(user).post(
+            '/api/marketplace/cart/update-quantity/',
+            {'product_id': product.id, 'quantity': 2},
+            content_type='application/json',
+        )
+
+        assert resp.status_code == 400
+        assert resp.json()['code'] == 'own_listing'
+        assert CartItem.objects.get(cart=cart, product=product).quantity == 1
+
+    def test_another_users_listing_is_still_accepted(self, jwt_client_factory):
+        user = CustomUserFactory()
+        product = ProductFactory(stock=5)
+
+        resp = jwt_client_factory(user).post(
+            '/api/marketplace/cart/add/',
+            {'product_id': product.id, 'quantity': 1},
+            content_type='application/json',
+        )
+
+        assert resp.status_code == 201
+        assert CartItem.objects.filter(cart__user=user, product=product).exists()
 
 
 class TestCartIntegrity:

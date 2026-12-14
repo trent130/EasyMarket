@@ -37,6 +37,17 @@ def _available_stock(product):
     return max(0, product.stock - product.reserved_stock)
 
 
+def _own_listing_response():
+    """A seller can never buy their own listing."""
+    return Response(
+        {
+            'error': 'You cannot buy your own listing.',
+            'code': 'own_listing',
+        },
+        status=status.HTTP_400_BAD_REQUEST,
+    )
+
+
 def _insufficient_stock_response(product, current_quantity, requested_quantity):
     available = _available_stock(product)
     return Response(
@@ -116,6 +127,9 @@ class CartViewSet(viewsets.ModelViewSet):
                     {'error': 'Product not found'},
                     status=status.HTTP_404_NOT_FOUND
                 )
+
+            if product.student.user_id == request.user.id:
+                return _own_listing_response()
 
             # Check if item already exists in cart
             existing_item = cart.cartitem_set.filter(product=product).first()
@@ -234,6 +248,9 @@ class CartViewSet(viewsets.ModelViewSet):
                         status=status.HTTP_404_NOT_FOUND
                     )
 
+                if product.student.user_id == request.user.id:
+                    return _own_listing_response()
+
                 existing_item = (
                     CartItem.objects.select_for_update()
                     .filter(cart=cart, product=product)
@@ -349,6 +366,9 @@ class CartViewSet(viewsets.ModelViewSet):
                         {'error': 'Product not found'},
                         status=status.HTTP_404_NOT_FOUND
                     )
+
+                if product.student.user_id == request.user.id:
+                    return _own_listing_response()
 
                 try:
                     cart_item = CartItem.objects.select_for_update().get(
