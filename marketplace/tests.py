@@ -192,6 +192,22 @@ class TestCartAPI:
         )
         assert resp.status_code == 200
 
+    def test_cart_list_query_count_is_constant(self, client, django_assert_num_queries):
+        """Cart items join their product's seller instead of querying per item."""
+        user = CustomUserFactory()
+        cart = CartFactory(user=user)
+        for _ in range(10):
+            CartItemFactory(cart=cart, product=ProductFactory())
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(user)
+        # Auth user + cart + prefetched items (product and seller joined).
+        with django_assert_num_queries(3):
+            resp = client.get(
+                "/api/marketplace/cart/",
+                HTTP_AUTHORIZATION=f"Bearer {token}"
+            )
+        assert resp.status_code == 200
+
     def test_cart_remove_item(self, client):
         user = CustomUserFactory()
         product = ProductFactory()
@@ -520,6 +536,44 @@ class TestSearchAPI:
             {"q": "Filtered", "category": cat.id, "min_price": "10", "max_price": "20", "sort_by": "price_asc"},
             HTTP_AUTHORIZATION=f"Bearer {token}"
         )
+        assert resp.status_code == 200
+
+    def test_search_query_count_is_constant(self, client, django_assert_num_queries):
+        """Search results join their seller instead of querying per product."""
+        user = CustomUserFactory()
+        cat = CategoryFactory()
+        for i in range(30):
+            ProductFactory(title=f"Item {i}", category=cat)
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(user)
+        # Auth user + products + price min + price max + category aggregation.
+        with django_assert_num_queries(5):
+            resp = client.get(
+                "/api/marketplace/search/",
+                {"q": "Item"},
+                HTTP_AUTHORIZATION=f"Bearer {token}"
+            )
+        assert resp.status_code == 200
+
+    def test_recommendations_query_count_is_constant(
+        self, client, django_assert_num_queries
+    ):
+        """Recommendations join their seller instead of querying per product."""
+        user = CustomUserFactory()
+        cat = CategoryFactory()
+        product = ProductFactory(category=cat)
+        cart = CartFactory(user=user)
+        CartItemFactory(cart=cart, product=product)
+        for _ in range(10):
+            ProductFactory(category=cat)
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(user)
+        # Auth user + user's categories + recommended products.
+        with django_assert_num_queries(3):
+            resp = client.get(
+                "/api/marketplace/recommendations/",
+                HTTP_AUTHORIZATION=f"Bearer {token}"
+            )
         assert resp.status_code == 200
 
     def test_recommendations_requires_auth(self, client):
