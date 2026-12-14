@@ -59,6 +59,11 @@ class Transaction(models.Model):
     reversal_conversation_id = models.CharField(
         max_length=100, blank=True, default=''
     )
+    # Daraja OriginatorConversationID of the same reversal: callbacks may
+    # carry either id, so both must be tracked.
+    reversal_originator_conversation_id = models.CharField(
+        max_length=100, blank=True, default=''
+    )
     # Amount of the in-flight reversal; a partial refund must not mark the
     # whole transaction refunded.
     refund_amount = models.DecimalField(

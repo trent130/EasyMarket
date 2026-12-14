@@ -2643,6 +2643,30 @@ class TestExpireStalePayments:
             transaction=transaction, action='unverified_success_expired'
         ).exists()
 
+    def test_replayed_success_does_not_reset_the_retry_ttl(self):
+        from django.core.management import call_command
+
+        user = CustomUserFactory()
+        transaction = TransactionFactory(user=user, status='failed')
+        old = PaymentAuditLog.objects.create(
+            transaction=transaction, action='unverified_success', details={}
+        )
+        PaymentAuditLog.objects.filter(pk=old.pk).update(
+            created_at=timezone.now() - timedelta(days=8)
+        )
+        # A replay of the same success callback.
+        PaymentAuditLog.objects.create(
+            transaction=transaction, action='unverified_success', details={}
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            call_command('expire_stale_payments')
+
+        mpesa_client.assert_not_called()
+        assert PaymentAuditLog.objects.filter(
+            transaction=transaction, action='unverified_success_expired'
+        ).exists()
+
     def test_unconfirmed_success_retries_are_spaced_out(self):
         from django.core.management import call_command
 
@@ -2911,6 +2935,61 @@ class TestReconcileRefunds:
             transaction=transaction, action='refund_status_result'
         )
         assert audit.details['reversal_status'] == 'reversed'
+
+    @pytest.mark.parametrize('resolve', ['reversed', 'rejected'])
+    def test_originator_only_replay_cannot_settle_a_reconciled_claim(
+        self, client, resolve
+    ):
+        from django.core.management import call_command
+
+        admin = CustomUserFactory(is_staff=True)
+        order = OrderFactory(user=admin, payment_status=True)
+        transaction = TransactionFactory(
+            user=admin,
+            order=order,
+            status='refund_pending',
+            amount=Decimal('50.00'),
+            mpesa_receipt='R-50-ORIG',
+            reversal_conversation_id='CONV-OLD',
+            reversal_originator_conversation_id='ORIG-OLD',
+            refund_amount=Decimal('30.00'),
+        )
+        call_command(
+            'reconcile_refunds',
+            transaction=transaction.transaction_id,
+            resolve=resolve,
+            reason='checked in the Daraja portal',
+        )
+        transaction.refresh_from_db()
+        refunded_before = transaction.refunded_amount
+        assert refunded_before == (
+            Decimal('30.00') if resolve == 'reversed' else Decimal('0.00')
+        )
+
+        # A new 30 claim starts.
+        Transaction.objects.filter(pk=transaction.pk).update(
+            status='refund_pending',
+            refund_amount=Decimal('30.00'),
+            reversal_conversation_id='',
+            reversal_originator_conversation_id='',
+        )
+        response = client.post(
+            '/api/payment/webhooks/mpesa/reversal/',
+            {'Result': {
+                # Daraja may send only the originator id.
+                'OriginatorConversationID': 'ORIG-OLD',
+                'TransactionID': 'R-50-ORIG',
+                'ResultCode': 0,
+            }},
+            content_type='application/json',
+        )
+
+        assert response.status_code == 200
+        transaction.refresh_from_db()
+        # The earlier reversal was already settled: the replay must not
+        # count it again (the probe went 30 -> 60 on a 50 payment).
+        assert transaction.status == 'refund_pending'
+        assert transaction.refunded_amount == refunded_before
 
     @pytest.mark.parametrize('resolve', ['reversed', 'rejected'])
     def test_delayed_callback_cannot_settle_a_claim_settled_by_the_command(
