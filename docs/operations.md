@@ -80,3 +80,22 @@ Operationally: keep Redis highly available, monitor it, and do **not** add
 `IGNORE_EXCEPTIONS` to the `security` alias - a silent miss is
 indistinguishable from a clean state.
 
+## In-memory channel layer and cache (development only)
+
+`DEBUG=False` refuses to boot without Redis unless
+`ALLOW_IN_MEMORY_CHANNEL_LAYER=1` is set. That escape hatch switches
+`CHANNEL_LAYERS` and both `CACHES` aliases to per-process in-memory backends
+(`InMemoryChannelLayer`, `LocMemCache`).
+
+LocMem state lives inside each worker process. With more than one worker
+(gunicorn/uvicorn workers, several containers) it is not shared:
+
+- Lockout counters are per worker, so an attacker gets a fresh set of
+  attempts on every worker.
+- A 2FA challenge created by one worker is invisible to the others, so
+  completing sign-in can fail at random.
+- The TOTP replay guard is per worker, so the same code can be accepted
+  twice on different workers.
+
+Use it only for a single-process development or test setup. Production
+requires Redis (`REDIS_HOST`), which keeps this state shared across workers.
