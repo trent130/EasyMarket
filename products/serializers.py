@@ -628,11 +628,14 @@ class ImageUploadSerializer(serializers.Serializer):
 
 
 class ProductSerializer(serializers.ModelSerializer):
+    # CustomUser id of the seller, for viewer-side gates (own listing).
+    seller_user_id = serializers.UUIDField(source='student.user_id', read_only=True)
+
     class Meta:
         model = Product
         fields = [
             'id', 'title', 'description', 'price', 'category',
-            'image', 'student', 'created_at', 'updated_at', 'slug',
+            'image', 'student', 'seller_user_id', 'created_at', 'updated_at', 'slug',
             'condition', 'stock', 'isbn', 'author', 'edition',
             'course_code', 'subject', 'exchange_option'
         ]
