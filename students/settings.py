@@ -349,6 +349,7 @@ REST_FRAMEWORK = {
     'NUM_PROXIES': TRUSTED_PROXY_COUNT,
     'DEFAULT_THROTTLE_RATES': {
         'auth_signin': '10/min',
+        'auth_signup': '10/min',
         'auth_token': '10/min',
         'auth_token_refresh': '30/min',
         'auth_2fa_challenge': '10/min',

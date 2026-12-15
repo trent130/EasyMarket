@@ -6,6 +6,10 @@ class SignInThrottle(AnonRateThrottle):
     scope = 'auth_signin'
 
 
+class SignUpThrottle(AnonRateThrottle):
+    scope = 'auth_signup'
+
+
 class TokenObtainThrottle(AnonRateThrottle):
     scope = 'auth_token'
 

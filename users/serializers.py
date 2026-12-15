@@ -314,7 +314,8 @@ class SignUpSerializer(serializers.ModelSerializer):
         return value
 
     def validate_email(self, value):  # pragma: no cover
-        if CustomUser.objects.filter(email=value).exists():
+        value = value.strip().lower()
+        if CustomUser.objects.filter(email__iexact=value).exists():
             raise serializers.ValidationError("Email already exists")
         return value
 
@@ -391,6 +392,28 @@ class UserPreferencesSerializer(serializers.ModelSerializer):
     class Meta:
         model = UserPreferences
         fields = ['email_notifications', 'push_notifications', 'dark_mode', 'language', 'currency', 'timezone']
+
+
+class UserPreferencesUpdateSerializer(serializers.Serializer):
+    """Bounded string fields accepted by PATCH /auth/settings/."""
+
+    language = serializers.CharField(max_length=10, required=False, allow_blank=True)
+    currency = serializers.CharField(max_length=10, required=False, allow_blank=True)
+    timezone = serializers.CharField(max_length=50, required=False, allow_blank=True)
+
+
+class CurrentUserUpdateSerializer(serializers.Serializer):
+    """Validated partial update for PATCH /auth/me/."""
+
+    username = serializers.CharField(max_length=50, required=False)
+    first_name = serializers.CharField(max_length=50, required=False, allow_blank=True)
+    last_name = serializers.CharField(max_length=50, required=False, allow_blank=True)
+
+    def validate_username(self, value):
+        user = self.context['request'].user
+        if CustomUser.objects.filter(username=value).exclude(pk=user.pk).exists():
+            raise serializers.ValidationError("Username already exists")
+        return value
 
 
 class CurrentUserSerializer(serializers.ModelSerializer):

@@ -42,6 +42,7 @@ from .serializers import (
     AvatarUploadSerializer,
     BackupCodesSerializer,
     CurrentUserSerializer,
+    CurrentUserUpdateSerializer,
     CustomUserSerializer,
     SignInSerializer,
     SignUpSerializer,
@@ -50,6 +51,7 @@ from .serializers import (
     TwoFactorDisableSerializer,
     TwoFactorStatusSerializer,
     TwoFactorVerifySerializer,
+    UserPreferencesUpdateSerializer,
     UserProfileSerializer,
     ValidateBackupCodeSerializer,
     save_avatar,
@@ -57,6 +59,7 @@ from .serializers import (
 from .throttles import (
     PasswordResetThrottle,
     SignInThrottle,
+    SignUpThrottle,
     TokenObtainThrottle,
     TokenRefreshThrottle,
     TwoFactorChallengeThrottle,
@@ -238,6 +241,7 @@ def signin(request):
 
 @api_view(['POST'])
 @permission_classes([AllowAny])
+@throttle_classes([SignUpThrottle])
 def signup(request):
     """Sign up a user with improved validation and response"""
     serializer = SignUpSerializer(data=request.data)
@@ -272,13 +276,14 @@ def signup(request):
 def get_current_user(request):
     """Get or partially update current user profile fields."""
     if request.method == 'PATCH':
-        updatable = {'first_name', 'last_name', 'username'}
-        changed = False
-        for field in updatable:
-            if field in request.data:
-                setattr(request.user, field, request.data[field])
-                changed = True
-        if changed:
+        update = CurrentUserUpdateSerializer(
+            data=request.data, partial=True, context={'request': request}
+        )
+        if not update.is_valid():
+            return Response(update.errors, status=status.HTTP_400_BAD_REQUEST)
+        for field, value in update.validated_data.items():
+            setattr(request.user, field, value)
+        if update.validated_data:
             request.user.save()
         if 'avatar' in request.FILES:
             avatar_serializer = AvatarUploadSerializer(data={'avatar': request.FILES['avatar']})
@@ -318,6 +323,10 @@ def user_settings(request):
         })
 
     # PATCH
+    prefs_update = UserPreferencesUpdateSerializer(data=request.data, partial=True)
+    if not prefs_update.is_valid():
+        return Response(prefs_update.errors, status=status.HTTP_400_BAD_REQUEST)
+
     if 'avatar' in request.FILES:
         avatar_serializer = AvatarUploadSerializer(data={'avatar': request.FILES['avatar']})
         avatar_serializer.is_valid(raise_exception=True)
@@ -326,12 +335,15 @@ def user_settings(request):
         request.user.refresh_from_db()
 
     bool_fields = {'email_notifications', 'push_notifications', 'dark_mode'}
-    for field in ['email_notifications', 'push_notifications', 'dark_mode', 'language', 'currency', 'timezone']:
+    for field in bool_fields:
         if field in request.data:
             val = request.data[field]
-            if field in bool_fields and isinstance(val, str):
+            if isinstance(val, str):
                 val = val.lower() in ('true', '1', 'yes')
             setattr(prefs, field, val)
+
+    for field, value in prefs_update.validated_data.items():
+        setattr(prefs, field, value)
     prefs.save()
 
     try:
@@ -868,6 +880,11 @@ class CustomTokenObtainPairView(TokenObtainPairView):
         # Key on the field the serializer authenticates (USERNAME_FIELD), not
         # on any extra untrusted field: a caller can rotate `username` while
         # the password being checked belongs to the email account.
+        if not isinstance(request.data, dict):
+            return Response(
+                {'error': 'Invalid JSON data'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         key = account_lockout_key(
             request,
             request.data.get(CustomUser.USERNAME_FIELD, ''),
