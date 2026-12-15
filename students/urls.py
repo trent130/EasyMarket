@@ -7,6 +7,8 @@ from django.http import Http404
 from django.urls import include, path, re_path
 from django.views.static import serve
 
+from users.middlewares import two_factor_session
+
 from .views import healthz
 
 # Only the public part of MEDIA_ROOT is ever served, and only in DEBUG.
@@ -37,6 +39,7 @@ urlpatterns = [
         serve_media,
     ),
     path('admin/', admin.site.urls),
+    path('2fa/challenge/', two_factor_session.challenge, name='session_2fa_challenge'),
     path('api/', include('staticpages.urls')),
     path('api/marketplace/', include('marketplace.urls')),
     path('api/products/', include('products.urls', namespace='products')),

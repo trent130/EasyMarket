@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Two-factor authentication</title>
+</head>
+<body>
+  <main>
+    <h1>Two-factor authentication</h1>
+    <p>Enter the 6-digit code from your authenticator app, or one of your backup codes.</p>
+    <form method="post" novalidate>
+      {% csrf_token %}
+      {{ form.next }}
+      <p>
+        <label for="{{ form.code.id_for_label }}">Code</label>
+        {{ form.code }}
+      </p>
+      {{ form.code.errors }}
+      {{ form.non_field_errors }}
+      <button type="submit">Verify</button>
+    </form>
+    <form method="post" action="{% url 'admin:logout' %}">
+      {% csrf_token %}
+      <button type="submit">Log out</button>
+    </form>
+  </main>
+</body>
+</html>
