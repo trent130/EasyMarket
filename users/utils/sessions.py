@@ -1,10 +1,53 @@
 """JWT/session revocation helpers."""
+from django.utils import timezone
 from rest_framework_simplejwt.token_blacklist.models import (
     BlacklistedToken,
     OutstandingToken,
 )
 
 from ..models import UserSession
+from .security_cache import security_cache, security_cache_operation
+
+# Access tokens are stateless, so logout records the presented token's jti
+# here for its remaining lifetime. Only that token is affected: the user's
+# other sessions keep working.
+ACCESS_REVOKED_PREFIX = 'auth-access-revoked:'
+
+
+def _seconds_until(exp):
+    """Remaining lifetime of an ``exp`` epoch claim (0 when missing/past)."""
+    if not exp:
+        return 0
+    return max(0, int(exp - timezone.now().timestamp()))
+
+
+def revoke_access_token(token):
+    """Reject ``token`` (a validated access token) until it expires.
+
+    Raises ``AuthBackendUnavailable`` when the security cache is down: an
+    unrecorded revocation would leave the token valid, so the request fails
+    closed instead.
+    """
+    if token is None:
+        return
+    jti = token.get('jti')
+    ttl = _seconds_until(token.get('exp'))
+    if not jti or ttl <= 0:
+        return
+    with security_cache_operation():
+        security_cache().set(f'{ACCESS_REVOKED_PREFIX}{jti}', True, ttl)
+
+
+def is_access_token_revoked(jti):
+    """Whether ``jti`` was revoked by logout.
+
+    Fails closed (``AuthBackendUnavailable``) when the cache is unreachable:
+    "unknown" must not be treated as "not revoked".
+    """
+    if not jti:
+        return False
+    with security_cache_operation():
+        return bool(security_cache().get(f'{ACCESS_REVOKED_PREFIX}{jti}'))
 
 
 def blacklist_jti(jti):

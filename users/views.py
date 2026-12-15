@@ -73,7 +73,7 @@ from .utils.lockout import (
     record_failure,
     user_lockout_key,
 )
-from .utils.sessions import blacklist_jti, revoke_user_tokens
+from .utils.sessions import blacklist_jti, revoke_access_token, revoke_user_tokens
 from .utils.two_factor import (
     consume_challenge_token,
     consume_totp,
@@ -760,7 +760,11 @@ def validate_backup_code(request):
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def signout(request):
-    """Logout a user and blacklist the refresh token (also after rotation)."""
+    """Logout a user, revoking the presented access and refresh tokens."""
+    # Targeted access-token revocation: only this token's jti is recorded
+    # (TTL = remaining lifetime), so the user's other sessions stay valid.
+    # Fails closed (503) when the security cache is unavailable.
+    revoke_access_token(request.auth)
     refresh_token = (
         request.data.get('refresh')
         or request.META.get('HTTP_X_REFRESH_TOKEN')
