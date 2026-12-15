@@ -16,7 +16,7 @@ from rest_framework.response import Response
 from users.pagination import StandardPagination
 from users.permissions import TwoFactorVerified, is_admin_user
 
-from .models import Order, Refund
+from .models import Order
 from .serializers import (
     OrderAdminUpdateSerializer,
     OrderCancellationSerializer,
@@ -66,17 +66,13 @@ def _queue_refund_after_cancel(order):
 
     The customer has paid but the order is canceled, so the money must go
     back. Creating the pending Refund puts it in the admin queue instead of
-    leaving it to manual intervention.
+    leaving it to manual intervention. Idempotent: an already open request
+    is reused rather than duplicated.
     """
     if not order.payment_status:
         return
-    if Refund.objects.filter(
-        order=order, status__in=['pending', 'approved']
-    ).exists():
-        return
-    Refund.objects.create(
-        order=order,
-        reason='Order canceled after payment; refund required.',
+    order.create_refund_request(
+        'Order canceled after payment; refund required.'
     )
 
 
@@ -332,19 +328,44 @@ class OrderViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def request_refund(self, request, pk=None):
         order = self.get_object()
-        if not order.can_request_refund:
-            return Response(
-                {'error': 'Refund cannot be requested for this order.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        reason = request.data.get('reason', '').strip()
-        if not reason:
-            return Response(
-                {'error': 'Refund reason is required.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        refund = order.create_refund_request(reason)
-        return Response({'status': 'Refund requested.', 'refund_id': refund.id})
+        with db_transaction.atomic():
+            # Serialise with the cancel/admin paths that also create refunds:
+            # the open-refund check and the insert must not interleave.
+            order = Order.objects.select_for_update().get(pk=order.pk)
+            existing = order.open_refund_request()
+            if existing is not None:
+                # 200 rather than 409: the request is idempotent, so a client
+                # retrying after a timeout can read the id from a success
+                # response instead of treating the retry as a failure.
+                return Response({
+                    'status': 'Refund already open.',
+                    'refund_id': existing.id,
+                    'created': False,
+                })
+            if not order.can_request_refund:
+                return Response(
+                    {'error': 'Refund cannot be requested for this order.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            reason = request.data.get('reason', '').strip()
+            if not reason:
+                return Response(
+                    {'error': 'Refund reason is required.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            refund, created = order.get_or_create_refund_request(reason)
+        if not created:
+            # A concurrent request won the insert between our checks.
+            return Response({
+                'status': 'Refund already open.',
+                'refund_id': refund.id,
+                'created': False,
+            })
+        return Response({
+            'status': 'Refund requested.',
+            'refund_id': refund.id,
+            'created': True,
+        })
 
     @action(detail=True, methods=['get'])
     def payment_status(self, request, pk=None):
