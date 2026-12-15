@@ -15,3 +15,18 @@ worktrees/
 media/
 users/management/commands/seed_existing_users.py
 users/tests/test_seed_existing_users.py
+
+# Database files and dumps must never be committed (see SECURITY.md).
+# scripts/check_no_db_files.py enforces the same patterns in CI; add an
+# intentional test fixture to scripts/db_file_allowlist.txt instead.
+*.sqlite3
+*.sqlite
+*.db
+*.db3
+*.dump
+*.sql.gz
+*.psql
+*.pgdump
+dump.sql
+database.sql
+backup.sql
