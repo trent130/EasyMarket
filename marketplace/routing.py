@@ -12,6 +12,9 @@ websocket_urlpatterns = [
     re_path(r'^ws/?$', consumers.MarketplaceConsumer.as_asgi()),
     re_path(r'^ws/marketplace/?$', consumers.MarketplaceConsumer.as_asgi()),
     re_path(r'^ws/chat/(?P<room_name>\w+)/?$', consumers.ChatConsumer.as_asgi()),
+    # Catch-all: an unroutable path must be rejected, not raise ValueError
+    # (which the ASGI server reports as an HTTP 500 handshake). Must stay last.
+    re_path(r'^.*$', consumers.RejectConsumer.as_asgi()),
 ]
 
 application = ProtocolTypeRouter({

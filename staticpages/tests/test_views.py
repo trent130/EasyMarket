@@ -1,10 +1,21 @@
 import pytest
 from django.core.cache import cache
+from rest_framework.settings import api_settings
 
 from staticpages.models import StaticPage
 from users.models import CustomUser
 
 pytestmark = pytest.mark.django_db
+
+
+def _set_throttle_rate(monkeypatch, scope, rate):
+    """Lower one DRF throttle rate for this test.
+
+    SimpleRateThrottle binds THROTTLE_RATES at import time, so the shared
+    rates dict is patched in place (monkeypatch restores it afterwards)
+    instead of replacing settings.REST_FRAMEWORK.
+    """
+    monkeypatch.setitem(api_settings.DEFAULT_THROTTLE_RATES, scope, rate)
 
 
 class TestFooterAPI:
@@ -151,6 +162,32 @@ class TestContactMessageValidation:
             {"name": "Ada", "email": "not-an-email", "message": "Hello"},
         )
         assert resp.status_code == 400
+
+
+class TestPublicWriteThrottles:
+    def test_contact_posts_are_throttled(self, client, monkeypatch):
+        _set_throttle_rate(monkeypatch, 'public_contact', '1/min')
+        payload = {
+            'name': 'Ada',
+            'email': 'ada@example.com',
+            'message': 'Is this still available?',
+        }
+
+        first = client.post('/api/contact/', payload)
+        second = client.post('/api/contact/', payload)
+
+        assert first.status_code == 201
+        assert second.status_code == 429
+
+    def test_newsletter_subscriptions_are_throttled(self, client, monkeypatch):
+        _set_throttle_rate(monkeypatch, 'public_newsletter', '1/min')
+        payload = {'email': 'ada@example.com'}
+
+        first = client.post('/api/newsletter/subscribe/', payload)
+        second = client.post('/api/newsletter/subscribe/', payload)
+
+        assert first.status_code == 200
+        assert second.status_code == 429
 
 
 class TestNewsletterAndFeedback:

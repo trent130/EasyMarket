@@ -9,9 +9,15 @@ from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status, viewsets
-from rest_framework.decorators import action, api_view, permission_classes
+from rest_framework.decorators import (
+    action,
+    api_view,
+    permission_classes,
+    throttle_classes,
+)
 from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.throttling import SimpleRateThrottle
 
 from orders.models import Order, Refund
 from users.permissions import TwoFactorVerified
@@ -32,6 +38,22 @@ logger = logging.getLogger(__name__)
 
 PAYMENT_TIMEOUT_SECONDS = 120
 CLOSED_ORDER_STATUSES = ('canceled', 'refunded', 'returned')
+
+
+class MpesaStatusResultThrottle(SimpleRateThrottle):
+    """IP-keyed throttle for the anonymous M-Pesa status-result webhook.
+
+    SimpleRateThrottle (not AnonRateThrottle) so a caller presenting a valid
+    token cannot bypass the limit on this unauthenticated callback.
+    """
+
+    scope = 'mpesa_status_result'
+
+    def get_cache_key(self, request, view):
+        return self.cache_format % {
+            'scope': self.scope,
+            'ident': self.get_ident(request),
+        }
 
 
 def _normalise_payment_status(value):
@@ -1440,6 +1462,7 @@ def mpesa_reversal_callback(request):
 
 @api_view(['POST'])
 @permission_classes([AllowAny])
+@throttle_classes([MpesaStatusResultThrottle])
 def mpesa_status_result(request):
     """Handle the asynchronous result of a transaction status query.
 
