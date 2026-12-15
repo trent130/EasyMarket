@@ -609,6 +609,9 @@ class ProductValidationSerializer(serializers.Serializer):
         }
 
 
+MAX_PRODUCT_IMAGE_PIXELS = 25_000_000  # decompression-bomb guard before full decode
+
+
 class ImageUploadSerializer(serializers.Serializer):
     """Serializer for image upload"""
     image = serializers.ImageField()
@@ -623,6 +626,21 @@ class ImageUploadSerializer(serializers.Serializer):
         allowed_types = ['image/jpeg', 'image/png', 'image/webp']
         if value.content_type not in allowed_types:
             raise serializers.ValidationError("Invalid image format. Only JPEG, PNG, and WebP are allowed.")
+
+        # The byte-size check above says nothing about the decoded size: a
+        # small file can expand to a huge bitmap. Reject it from the header
+        # dimensions before anything decodes or stores it.
+        value.seek(0)
+        try:
+            from PIL import Image
+
+            with Image.open(value) as image:
+                if image.width * image.height > MAX_PRODUCT_IMAGE_PIXELS:
+                    raise serializers.ValidationError(
+                        "Image dimensions are too large. Maximum is 25 megapixels."
+                    )
+        finally:
+            value.seek(0)
 
         return value
 

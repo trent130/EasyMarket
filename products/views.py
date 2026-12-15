@@ -291,7 +291,7 @@ class ProductViewSet(viewsets.ModelViewSet):
 
             return Response(data)
 
-        except Product.DoesNotExist:
+        except (Http404, Product.DoesNotExist):
             logger.warning(f"Product not found for slug: {slug}")
             return Response({
                 'detail': 'Product not found'
