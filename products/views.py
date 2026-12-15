@@ -15,6 +15,7 @@ from rest_framework.response import Response
 
 from marketplace.models import Review
 from users.pagination import StandardPagination
+from users.permissions import TwoFactorVerified
 from users.utils.profiles import require_student_profile
 
 from .models import Category, Product, ProductVariant
@@ -72,7 +73,7 @@ class ProductViewSet(viewsets.ModelViewSet):
             'save_draft', 'manage_draft', 'publish_draft', 'bulk_action',
             'update_stock', 'upload_image', 'delete_image',
         ]:
-            permission_classes = [IsAuthenticated]
+            permission_classes = [IsAuthenticated, TwoFactorVerified]
         else:
             permission_classes = [AllowAny]
         return [permission() for permission in permission_classes]

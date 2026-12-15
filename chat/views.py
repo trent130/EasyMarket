@@ -5,6 +5,7 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 
 from products.models import Product
+from users.permissions import TwoFactorVerified
 
 from .models import Conversation, Message
 from .serializers import ConversationSerializer, MessageSerializer
@@ -13,7 +14,7 @@ CustomUser = get_user_model()
 
 
 class ConversationViewSet(viewsets.ModelViewSet):
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, TwoFactorVerified]
     serializer_class = ConversationSerializer
 
     def get_queryset(self):
