@@ -426,12 +426,17 @@ def verify_2fa(request):
         user.two_factor_enabled = True
         user.save(update_fields=['two_factor_enabled'])
         backup_codes = user.generate_backup_codes()
-        refresh = _issue_tokens(request.user, two_factor_verified=True)
-        _record_session(request, request.user, refresh)
+        # Enrolment revokes every session issued before 2FA existed (refresh
+        # tokens blacklisted, token_version bumped). The replacement pair is
+        # minted after the bump, so it carries the new token_version and is
+        # the only pair that stays valid.
+        revoke_user_tokens(user)
+        refresh = _issue_tokens(user, two_factor_verified=True)
+        _record_session(request, user, refresh)
         return Response({
             'success': True,
             'backup_codes': backup_codes,
-            **_auth_payload(request.user, refresh),
+            **_auth_payload(user, refresh),
         })
 
     return Response({'success': True})

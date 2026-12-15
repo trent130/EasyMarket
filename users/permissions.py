@@ -64,6 +64,14 @@ class IsOwnerOrAdmin(permissions.BasePermission):
         return False
 
 
+# Management endpoints under /api/users/auth/2fa/ stay reachable with a
+# pre-verification token so a user can finish setup, verify, disable 2FA or
+# solve the login challenge. Shared by TwoFactorVerified and the JWT
+# authentication class, which enforces the claim globally.
+TWO_FACTOR_EXEMPT_PREFIXES = ('/api/users/auth/2fa/',)
+TWO_FACTOR_REQUIRED = {'error': 'Two-factor authentication required', 'code': '2FA_REQUIRED'}
+
+
 class TwoFactorVerified(permissions.BasePermission):
     """Require a per-login 2FA-verified token for accounts with 2FA enabled.
 
@@ -72,8 +80,8 @@ class TwoFactorVerified(permissions.BasePermission):
     endpoints under /api/users/auth/2fa/ stay reachable so a user can finish
     setup, verify or disable 2FA.
     """
-    message = {'error': 'Two-factor authentication required', 'code': '2FA_REQUIRED'}
-    exempt_prefixes = ('/api/users/auth/2fa/',)
+    message = TWO_FACTOR_REQUIRED
+    exempt_prefixes = TWO_FACTOR_EXEMPT_PREFIXES
 
     def has_permission(self, request, view):
         user = getattr(request, 'user', None)
