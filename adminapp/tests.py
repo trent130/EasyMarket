@@ -84,6 +84,44 @@ def test_admin_api_requires_verified_2fa_claim_when_enabled(settings):
     ).status_code == 200
 
 
+# I3: user_type is the app-level admin definition; legacy is_staff accounts
+# keep working and 2FA is still required on top.
+
+def test_admin_api_allows_role_admin_without_staff(settings):
+    settings.SECURE_SSL_REDIRECT = False
+    admin = CustomUserFactory(user_type='admin', is_staff=False)
+
+    assert _jwt_client(admin).get('/api/admin/dashboard/').status_code == 200
+
+
+def test_admin_api_allows_legacy_staff_account(settings):
+    settings.SECURE_SSL_REDIRECT = False
+    staff = CustomUserFactory(user_type='student', is_staff=True)
+
+    assert _jwt_client(staff).get('/api/admin/dashboard/').status_code == 200
+
+
+def test_admin_api_rejects_non_admin(settings):
+    settings.SECURE_SSL_REDIRECT = False
+    student = CustomUserFactory(user_type='student', is_staff=False)
+
+    assert _jwt_client(student).get('/api/admin/dashboard/').status_code == 403
+
+
+def test_role_admin_without_staff_still_needs_2fa(settings):
+    settings.SECURE_SSL_REDIRECT = False
+    admin = CustomUserFactory(
+        user_type='admin', is_staff=False, two_factor_enabled=True
+    )
+
+    assert _jwt_client(admin, **{'2fa': False}).get(
+        '/api/admin/dashboard/'
+    ).status_code == 403
+    assert _jwt_client(admin, **{'2fa': True}).get(
+        '/api/admin/dashboard/'
+    ).status_code == 200
+
+
 # B10: bad ids and parameters must be 404/400, never 500.
 
 def test_unknown_admin_targets_return_404(admin_api_client):

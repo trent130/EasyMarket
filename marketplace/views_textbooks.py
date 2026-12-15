@@ -10,7 +10,7 @@ from products.models import Product
 from products.serializers import ProductListSerializer
 from users.models import Student
 from users.pagination import StandardPagination
-from users.permissions import IsStudentOrAdmin
+from users.permissions import IsStudentOrAdmin, is_admin_user
 
 
 class TextbookConflict(APIException):
@@ -44,7 +44,7 @@ class IsTextbookOwnerOrAdmin(permissions.BasePermission):
     """Only the seller owning the textbook (or an admin) may modify it."""
 
     def has_object_permission(self, request, view, obj):
-        if request.user.is_staff or request.user.user_type == 'admin':
+        if is_admin_user(request.user):
             return True
         seller = getattr(request.user, 'student_profile', None)
         return seller is not None and obj.student_id == seller.id
@@ -82,7 +82,7 @@ class TextbookViewSet(viewsets.ModelViewSet):
 
         if self.action in ['update', 'partial_update', 'destroy']:
             user = self.request.user
-            if user.is_staff or getattr(user, 'user_type', None) == 'admin':
+            if is_admin_user(user):
                 queryset = Product.objects.filter(
                     isbn__isnull=False
                 ).exclude(isbn='')
@@ -133,7 +133,7 @@ class TextbookViewSet(viewsets.ModelViewSet):
 
         if self.action in ('update', 'partial_update', 'destroy'):
             user = self.request.user
-            if not (user.is_staff or getattr(user, 'user_type', None) == 'admin'):
+            if not is_admin_user(user):
                 seller = getattr(user, 'student_profile', None)
                 if seller is None:
                     raise Http404
@@ -155,7 +155,7 @@ class TextbookViewSet(viewsets.ModelViewSet):
             serializer.save(student=seller)
             return
 
-        if self.request.user.is_staff or getattr(self.request.user, 'user_type', None) == 'admin':
+        if is_admin_user(self.request.user):
             # Admins have no seller profile, so they must name the seller.
             student_id = self.request.data.get('student')
             if not student_id:

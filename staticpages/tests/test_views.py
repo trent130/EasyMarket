@@ -3,6 +3,7 @@ from django.core.cache import cache
 from rest_framework.settings import api_settings
 
 from staticpages.models import StaticPage
+from tests.factories import CustomUserFactory
 from users.models import CustomUser
 
 pytestmark = pytest.mark.django_db
@@ -56,6 +57,29 @@ class TestStaticPageAPI:
 
         assert resp.status_code == 403
         assert not StaticPage.objects.filter(slug="injected").exists()
+
+    def test_role_admin_without_staff_can_mutate_static_pages(self, jwt_client_factory):
+        admin = CustomUserFactory(user_type='admin', is_staff=False)
+        client = jwt_client_factory(admin)
+
+        resp = client.post(
+            "/api/pages/",
+            {"title": "Admin page", "content": "Written by an app admin"},
+        )
+
+        assert resp.status_code == 201
+        assert StaticPage.objects.filter(title="Admin page").exists()
+
+    def test_role_admin_without_staff_sees_unpublished_pages(self, jwt_client_factory):
+        admin = CustomUserFactory(user_type='admin', is_staff=False)
+        draft = StaticPage.objects.create(
+            title="Draft", content="WIP", slug="draft", is_published=False
+        )
+
+        resp = jwt_client_factory(admin).get("/api/pages/")
+
+        assert resp.status_code == 200
+        assert str(draft.id) in [str(page["id"]) for page in resp.json()["results"]]
 
 
 class TestSiteSettingsAPI:

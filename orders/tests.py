@@ -838,11 +838,23 @@ class TestOrderListFilters:
         assert len(resp.json()['results']) == 2
 
     def test_admin_can_filter_orders_by_user(self, jwt_client_factory):
-        admin = CustomUserFactory(user_type='admin')
+        # The model role alone grants admin access: no is_staff needed.
+        admin = CustomUserFactory(user_type='admin', is_staff=False)
         customer = CustomUserFactory()
         wanted = self._orders(customer)
         self._orders(admin)
         client = jwt_client_factory(admin)
+
+        resp = client.get(self.URL, {'user': customer.id})
+
+        assert resp.status_code == 200
+        assert [row['id'] for row in resp.json()['results']] == [wanted.id]
+
+    def test_legacy_staff_can_filter_orders_by_user(self, jwt_client_factory):
+        staff = CustomUserFactory(user_type='customer', is_staff=True)
+        customer = CustomUserFactory()
+        wanted = self._orders(customer)
+        client = jwt_client_factory(staff)
 
         resp = client.get(self.URL, {'user': customer.id})
 

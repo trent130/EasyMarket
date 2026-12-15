@@ -471,6 +471,33 @@ class TestPaymentAPI:
         transaction.refresh_from_db()
         assert transaction.status == 'completed'
 
+    def test_refund_allows_role_admin_without_staff(self, client, jwt_client_factory):
+        # user_type='admin' is the app-level admin role; is_staff is legacy.
+        admin = CustomUserFactory(user_type='admin', is_staff=False)
+        order = OrderFactory(user=admin, payment_status=True)
+        RefundFactory(order=order, status='approved')
+        transaction = TransactionFactory(
+            user=admin,
+            order=order,
+            status='completed',
+            mpesa_receipt='R-ROLE-ADMIN',
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.process_refund.return_value = {
+                'success': True,
+                'conversation_id': 'CONV-ROLE-ADMIN',
+            }
+            response = jwt_client_factory(admin).post(
+                f'/api/payment/transactions/{transaction.transaction_id}/refund/',
+                {'reason': 'Defective item'},
+                content_type='application/json',
+            )
+
+        assert response.status_code == 202
+        transaction.refresh_from_db()
+        assert transaction.status == 'refund_pending'
+
     def test_refund_requires_two_factor_verification(self, client, jwt_client_factory):
         from rest_framework_simplejwt.tokens import AccessToken
 

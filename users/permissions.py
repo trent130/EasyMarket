@@ -1,10 +1,30 @@
 from rest_framework import permissions
 
 
+def is_admin_user(user):
+    """The single app-level definition of an admin account.
+
+    The model role is the source of truth (``user_type == 'admin'``); legacy
+    accounts that only carry ``is_staff`` keep working. Django's own admin
+    site still requires ``is_staff`` separately.
+    """
+    return bool(
+        user
+        and user.is_authenticated
+        and (user.is_staff or getattr(user, 'user_type', None) == 'admin')
+    )
+
+
 class IsAdmin(permissions.BasePermission):
-    """Allow access only to admin users"""
+    """Allow access only to admin users (see ``is_admin_user``)"""
     def has_permission(self, request, view):
-        return request.user and request.user.is_authenticated and request.user.user_type == 'admin'
+        return is_admin_user(request.user)
+
+
+class IsAppAdmin(permissions.BasePermission):
+    """Allow access to app admins, whichever flag grants the role."""
+    def has_permission(self, request, view):
+        return is_admin_user(request.user)
 
 
 class IsStudent(permissions.BasePermission):
@@ -31,7 +51,7 @@ class IsOwnerOrAdmin(permissions.BasePermission):
         return request.user and request.user.is_authenticated
 
     def has_object_permission(self, request, view, obj):
-        if request.user.user_type == 'admin':
+        if is_admin_user(request.user):
             return True
         # Check if object has user or student field
         if hasattr(obj, 'user'):

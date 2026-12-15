@@ -7,9 +7,11 @@ from django.template.loader import render_to_string
 from django.utils.html import strip_tags
 from rest_framework import status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes
-from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.throttling import SimpleRateThrottle
+
+from users.permissions import IsAppAdmin, is_admin_user
 
 from .models import ContactInfo, ContactMessage, Faq, FooterLinks, StaticPage, Testimonial
 from .serializers import (
@@ -71,11 +73,11 @@ class StaticPageViewSet(viewsets.ModelViewSet):
     def get_permissions(self):
         if self.action in {'list', 'retrieve', 'home', 'meta'}:
             return [AllowAny()]
-        return [IsAdminUser()]
+        return [IsAppAdmin()]
 
     def get_queryset(self):
         queryset = super().get_queryset()
-        if self.request.user.is_staff:
+        if is_admin_user(self.request.user):
             return StaticPage.objects.all()
         return queryset
 
@@ -114,7 +116,7 @@ class FAQViewSet(viewsets.ModelViewSet):
     def get_permissions(self):
         if self.action in {'list', 'retrieve', 'by_category', 'search'}:
             return [AllowAny()]
-        return [IsAdminUser()]
+        return [IsAppAdmin()]
 
     @action(detail=False, methods=['get'])
     def by_category(self, request):
@@ -186,7 +188,7 @@ class TestimonialViewSet(viewsets.ModelViewSet):
     def get_permissions(self):
         if self.action in {'list', 'retrieve'}:
             return [AllowAny()]
-        return [IsAdminUser()]
+        return [IsAppAdmin()]
 
     def get_queryset(self):
         queryset = super().get_queryset()
