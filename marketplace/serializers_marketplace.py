@@ -52,6 +52,28 @@ class ReviewSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Rating must be between 1 and 5")
         return value
 
+    def validate(self, attrs):
+        request = self.context.get('request')
+        # On update `product` may be absent; the stored one still applies.
+        product = attrs.get(
+            'product', self.instance.product if self.instance else None
+        )
+        user = getattr(request, 'user', None)
+        if product is None or user is None or not user.is_authenticated:
+            return attrs
+        if product.student.user_id == user.id:
+            raise serializers.ValidationError(
+                {'error': 'You cannot review your own product.'}
+            )
+        duplicates = Review.objects.filter(product=product, reviewer=user)
+        if self.instance is not None:
+            duplicates = duplicates.exclude(pk=self.instance.pk)
+        if duplicates.exists():
+            raise serializers.ValidationError(
+                {'error': 'You have already reviewed this product.'}
+            )
+        return attrs
+
 
 class CartItemSerializer(serializers.ModelSerializer):
     product = ProductSerializer(read_only=True)
