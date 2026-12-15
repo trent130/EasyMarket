@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Permissions for {{ group.name }}</title></head>
+<body>
+  <h1>Permissions for {{ group.name }}</h1>
+  <ul>
+    {% for permission in permissions %}
+      <li>{{ permission.name }}</li>
+    {% empty %}
+      <li>No permissions.</li>
+    {% endfor %}
+  </ul>
+</body>
+</html>

@@ -739,7 +739,7 @@ class TestAnalyticsAPI:
     def test_analytics_data_invalid_start_date_returns_error(self, admin_client):
         resp = admin_client.get(f'{ADMIN}/analytics/', {'metric': 'users', 'start_date': 'nope'})
 
-        assert resp.status_code == 500
+        assert resp.status_code == 400
         assert 'error' in resp.json()
 
     @pytest.mark.parametrize('period', ['week', 'month', 'year'])
