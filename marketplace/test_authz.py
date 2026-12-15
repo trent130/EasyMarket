@@ -641,6 +641,29 @@ class TestAsgiWebsocketStack:
         connected, _ = self._connect(user, allowed_origin)
         assert connected is True
 
+    def test_unroutable_path_is_rejected_not_500(self):
+        from students.asgi import application
+
+        allowed_origin = f'http://{settings.ALLOWED_HOSTS[0]}'.encode()
+        communicator = WebsocketCommunicator(
+            application,
+            '/ws/chat/abc-def/',
+            headers=[(b'origin', allowed_origin)],
+        )
+
+        async def scenario():
+            try:
+                return await communicator.connect()
+            finally:
+                await communicator.disconnect()
+
+        connected, close_code = async_to_sync(scenario)()
+
+        assert connected is False
+        # 4404 is the application "not found" close code: the handshake is
+        # rejected cleanly instead of URLRouter raising ValueError (HTTP 500).
+        assert close_code == 4404
+
 
 class TestReviewViewSetAuthorization:
     def _review(self):

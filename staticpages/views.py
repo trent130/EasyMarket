@@ -9,6 +9,7 @@ from rest_framework import status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.throttling import SimpleRateThrottle
 
 from .models import ContactInfo, ContactMessage, Faq, FooterLinks, StaticPage, Testimonial
 from .serializers import (
@@ -24,6 +25,28 @@ from .serializers import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class PublicWriteRateThrottle(SimpleRateThrottle):
+    """IP-keyed throttle for anonymous public write endpoints.
+
+    SimpleRateThrottle (not AnonRateThrottle) so an authenticated caller
+    cannot bypass the limit: these endpoints are public either way.
+    """
+
+    def get_cache_key(self, request, view):
+        return self.cache_format % {
+            'scope': self.scope,
+            'ident': self.get_ident(request),
+        }
+
+
+class ContactRateThrottle(PublicWriteRateThrottle):
+    scope = 'public_contact'
+
+
+class NewsletterRateThrottle(PublicWriteRateThrottle):
+    scope = 'public_newsletter'
 
 
 @api_view(['GET'])
@@ -119,6 +142,7 @@ class ContactMessageViewSet(viewsets.ModelViewSet):
     queryset = ContactMessage.objects.all()
     serializer_class = ContactMessageSerializer
     permission_classes = [AllowAny]
+    throttle_classes = [ContactRateThrottle]
     http_method_names = ['post', 'head']
 
     def create(self, request, *args, **kwargs):
@@ -197,6 +221,7 @@ class SiteSettingsViewSet(viewsets.ViewSet):
 
 class NewsletterViewSet(viewsets.ViewSet):
     permission_classes = [AllowAny]
+    throttle_classes = [NewsletterRateThrottle]
 
     def create(self, request):
         """Subscribe to newsletter"""

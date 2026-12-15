@@ -355,6 +355,11 @@ REST_FRAMEWORK = {
         'auth_2fa_challenge': '10/min',
         'auth_2fa_manage': '10/min',
         'auth_password_reset': '5/min',
+        # Public write endpoints, IP-keyed (see staticpages/views.py and
+        # payment/views.py). Bounded to stop form spam and audit-log flooding.
+        'public_contact': '5/min',
+        'public_newsletter': '5/min',
+        'mpesa_status_result': '120/min',
     }
 }
 

@@ -6,6 +6,7 @@ import pytest
 from django.core.exceptions import ValidationError
 from django.test import override_settings
 from django.utils import timezone
+from rest_framework.settings import api_settings
 
 from orders.models import Order
 from payment import utils as payment_utils
@@ -19,6 +20,16 @@ from tests.factories import (
 )
 
 pytestmark = pytest.mark.django_db
+
+
+def _set_throttle_rate(monkeypatch, scope, rate):
+    """Lower one DRF throttle rate for this test.
+
+    SimpleRateThrottle binds THROTTLE_RATES at import time, so the shared
+    rates dict is patched in place (monkeypatch restores it afterwards)
+    instead of replacing settings.REST_FRAMEWORK.
+    """
+    monkeypatch.setitem(api_settings.DEFAULT_THROTTLE_RATES, scope, rate)
 
 
 @pytest.fixture(autouse=True)
@@ -3344,3 +3355,23 @@ class TestReconcileRefunds:
         transaction.refresh_from_db()
         assert transaction.status == 'refund_pending'
         assert transaction.refunded_amount == Decimal('0.00')
+
+
+class TestMpesaStatusResultThrottle:
+    def test_anonymous_status_result_webhook_is_throttled(self, client, monkeypatch):
+        _set_throttle_rate(monkeypatch, 'mpesa_status_result', '1/min')
+        payload = {'Result': {'ResultCode': 0, 'TransactionID': 'R-THROTTLE'}}
+
+        first = client.post(
+            '/api/payment/webhooks/mpesa/status/',
+            payload,
+            content_type='application/json',
+        )
+        second = client.post(
+            '/api/payment/webhooks/mpesa/status/',
+            payload,
+            content_type='application/json',
+        )
+
+        assert first.status_code == 200
+        assert second.status_code == 429

@@ -67,6 +67,19 @@ class BaseConsumer(AsyncWebsocketConsumer):
         await self.send(text_data=json.dumps(data))
 
 
+class RejectConsumer(AsyncWebsocketConsumer):
+    """Reject a WebSocket handshake that matched no route.
+
+    Without a catch-all, channels' URLRouter raises ValueError("No route
+    found"), which the ASGI server turns into an HTTP 500 during the
+    handshake. Closing before accept rejects the handshake cleanly instead;
+    4404 is the application "not found" close code.
+    """
+
+    async def connect(self):
+        await self.close(code=4404)
+
+
 class MarketplaceConsumer(BaseConsumer):
     """Consumer for marketplace real-time updates"""
 
