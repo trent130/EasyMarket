@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Activity logs</title></head>
+<body>
+  <h1>Activity logs</h1>
+  <ul>
+    {% for log in logs %}
+      <li>{{ log.action_time }} - {{ log.user }} - {{ log.object_repr }} ({{ log.get_action_flag_display }})</li>
+    {% empty %}
+      <li>No activity.</li>
+    {% endfor %}
+  </ul>
+</body>
+</html>

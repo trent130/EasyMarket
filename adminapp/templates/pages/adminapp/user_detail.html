@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>{{ object.username }}</title></head>
+<body>
+  <h1>{{ object.username }}</h1>
+  <dl>
+    <dt>Email</dt><dd>{{ object.email }}</dd>
+    <dt>Type</dt><dd>{{ object.user_type }}</dd>
+    <dt>Active</dt><dd>{{ object.is_active }}</dd>
+    <dt>Staff</dt><dd>{{ object.is_staff }}</dd>
+  </dl>
+  <p><a href="{% url 'user_permissions' object.pk %}">Permissions</a></p>
+</body>
+</html>

@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Users</title></head>
+<body>
+  <h1>Users</h1>
+  <ul>
+    {% for user_obj in object_list %}
+      <li>
+        <a href="{% url 'user_detail' user_obj.pk %}">{{ user_obj.username }}</a>
+        ({{ user_obj.email }})
+      </li>
+    {% empty %}
+      <li>No users.</li>
+    {% endfor %}
+  </ul>
+</body>
+</html>

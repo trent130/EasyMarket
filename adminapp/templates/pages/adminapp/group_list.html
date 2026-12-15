@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Groups</title></head>
+<body>
+  <h1>Groups</h1>
+  <ul>
+    {% for group_obj in object_list %}
+      <li>
+        <a href="{% url 'group_detail' group_obj.pk %}">{{ group_obj.name }}</a>
+      </li>
+    {% empty %}
+      <li>No groups.</li>
+    {% endfor %}
+  </ul>
+</body>
+</html>

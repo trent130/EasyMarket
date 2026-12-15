@@ -6,15 +6,15 @@ urlpatterns = [
     # Traditional admin views
     path('', views.admin_home, name='admin_home'),
     path('web/users/', views.UserList.as_view(), name='user_list'),
-    path('web/users/<int:pk>/', views.UserDetailView.as_view(), name='user_detail'),
-    path('web/users/<int:pk>/delete/', views.UserDeleteView.as_view(), name='user_delete'),
-    path('web/users/<int:pk>/assign_role/', views.assign_role, name='assign_role'),
+    path('web/users/<uuid:pk>/', views.UserDetailView.as_view(), name='user_detail'),
+    path('web/users/<uuid:pk>/delete/', views.UserDeleteView.as_view(), name='user_delete'),
+    path('web/users/<uuid:user_id>/assign_role/', views.assign_role, name='assign_role'),
     path('web/groups/', views.GroupListView.as_view(), name='group_list'),
     path('web/groups/<int:pk>/', views.GroupDetailView.as_view(), name='group_detail'),
     path('web/groups/<int:pk>/delete/', views.GroupDeleteView.as_view(), name='group_delete'),
     path('web/activity_logs/', views.user_activity_logs, name='user_activity_logs'),
-    path('web/users/<int:pk>/permissions/', views.user_permissions, name='user_permissions'),
-    path('web/groups/<int:pk>/permissions/', views.group_permissions, name='group_permissions'),
+    path('web/users/<uuid:user_id>/permissions/', views.user_permissions, name='user_permissions'),
+    path('web/groups/<int:group_id>/permissions/', views.group_permissions, name='group_permissions'),
 
     # API endpoints for admin dashboard
     path('dashboard/', views.dashboard_data, name='admin_dashboard_api'),

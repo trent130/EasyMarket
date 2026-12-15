@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Delete user</title></head>
+<body>
+  <h1>Delete user</h1>
+  <p>Delete {{ object.username }}?</p>
+  <form method="post">
+    {% csrf_token %}
+    <button type="submit">Delete</button>
+  </form>
+</body>
+</html>

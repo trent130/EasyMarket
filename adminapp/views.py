@@ -28,6 +28,7 @@ from rest_framework.response import Response
 from orders.models import Order, OrderItem
 from products.models import Product
 from users.models import Student
+from users.permissions import TwoFactorVerified
 
 from .forms import UserRoleForm
 from .models import AuditLog, Report, SystemSettings, VerificationRequest
@@ -93,7 +94,7 @@ def assign_role(request, user_id):
             group = Group.objects.get(name=group_name)
             user.groups.clear()
             user.groups.add(group)
-            return redirect('user_detail', user_id=user_id)
+            return redirect('user_detail', pk=user_id)
     else:
         form = UserRoleForm()
     return render(request, 'pages/adminapp/assign_role.html', {'form': form})
@@ -143,7 +144,7 @@ def admin_home(request):
 # API Views for Admin Dashboard
 
 @api_view(['GET'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAdminUser, TwoFactorVerified])
 def dashboard_data(request):
     """Get admin dashboard statistics.
 
@@ -244,7 +245,7 @@ def dashboard_data(request):
 
 
 @api_view(['GET', 'POST'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAdminUser, TwoFactorVerified])
 def admin_users_list(request):
     """List users (GET) or create one (POST).
 
@@ -390,7 +391,7 @@ def _admin_change_target(user_id):
 
 
 @api_view(['GET', 'PATCH'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAdminUser, TwoFactorVerified])
 def admin_user_detail(request, pk):
     """Read (GET) or update (PATCH) a single user.
 
@@ -477,7 +478,7 @@ def admin_user_detail(request, pk):
 
 
 @api_view(['PUT'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAdminUser, TwoFactorVerified])
 def update_user_status(request, user_id):
     """Update user status, enforcing the same lockout guards as the detail API."""
     try:
@@ -524,7 +525,7 @@ def update_user_status(request, user_id):
 
 
 @api_view(['POST'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAdminUser, TwoFactorVerified])
 def suspend_user(request, user_id):
     """Suspend a user, enforcing the same lockout guards as the detail API."""
     try:
@@ -563,7 +564,7 @@ def suspend_user(request, user_id):
 
 
 @api_view(['POST'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAdminUser, TwoFactorVerified])
 def activate_user(request, user_id):
     """Activate a user"""
     try:
@@ -596,7 +597,7 @@ def activate_user(request, user_id):
 
 
 @api_view(['GET'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAdminUser, TwoFactorVerified])
 def admin_products_list(request):
     """Get products list with filtering and pagination"""
     try:
@@ -638,8 +639,14 @@ def admin_products_list(request):
             )
 
         # Pagination
-        page = int(request.GET.get('page', 1))
-        page_size = int(request.GET.get('page_size', 20))
+        try:
+            page = int(request.GET.get('page', 1))
+            page_size = int(request.GET.get('page_size', 20))
+        except (TypeError, ValueError):
+            return Response(
+                {'error': 'Invalid page or page_size'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
 
         paginator = Paginator(queryset, page_size)
         products_page = paginator.get_page(page)
@@ -660,7 +667,7 @@ def admin_products_list(request):
 
 
 @api_view(['POST'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAdminUser, TwoFactorVerified])
 def remove_product(request, product_id):
     """Remove/suspend a product"""
     try:
@@ -683,6 +690,8 @@ def remove_product(request, product_id):
 
         return Response({'message': 'Product removed successfully'})
 
+    except Http404:
+        raise
     except Exception as e:
         return Response(
             {'error': str(e)},
@@ -691,7 +700,7 @@ def remove_product(request, product_id):
 
 
 @api_view(['GET'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAdminUser, TwoFactorVerified])
 def admin_orders_list(request):
     """Get orders list with filtering and pagination"""
     try:
@@ -747,7 +756,7 @@ def admin_orders_list(request):
 
 
 @api_view(['GET'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAdminUser, TwoFactorVerified])
 def verification_requests_list(request):
     """Get verification requests with filtering and pagination"""
     try:
@@ -781,7 +790,7 @@ def verification_requests_list(request):
 
 
 @api_view(['GET'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAdminUser, TwoFactorVerified])
 def download_verification_document(request, request_id):
     """Staff-only download of a verification document.
 
@@ -804,7 +813,7 @@ def download_verification_document(request, request_id):
 
 
 @api_view(['POST'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAdminUser, TwoFactorVerified])
 def handle_verification_request(request, request_id, action):
     """Handle verification request (approve/reject)"""
     try:
@@ -836,6 +845,8 @@ def handle_verification_request(request, request_id, action):
 
         return Response({'message': f'Verification request {action}d successfully'})
 
+    except Http404:
+        raise
     except Exception as e:
         return Response(
             {'error': str(e)},
@@ -844,7 +855,7 @@ def handle_verification_request(request, request_id, action):
 
 
 @api_view(['GET'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAdminUser, TwoFactorVerified])
 def reports_list(request):
     """Get reports list with filtering and pagination"""
     try:
@@ -883,7 +894,7 @@ def reports_list(request):
 
 
 @api_view(['POST'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAdminUser, TwoFactorVerified])
 def handle_report(request, report_id, action):
     """Handle report (resolve/dismiss)"""
     try:
@@ -915,6 +926,8 @@ def handle_report(request, report_id, action):
 
         return Response({'message': f'Report {action}d successfully'})
 
+    except Http404:
+        raise
     except Exception as e:
         return Response(
             {'error': str(e)},
@@ -923,7 +936,7 @@ def handle_report(request, report_id, action):
 
 
 @api_view(['GET', 'PUT'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAdminUser, TwoFactorVerified])
 def system_settings(request):
     """Get or update system settings"""
     try:
@@ -960,7 +973,7 @@ def system_settings(request):
 
 
 @api_view(['GET'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAdminUser, TwoFactorVerified])
 def audit_logs_list(request):
     """Get audit logs with filtering and pagination"""
     try:
@@ -1007,7 +1020,7 @@ def audit_logs_list(request):
 
 
 @api_view(['GET'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAdminUser, TwoFactorVerified])
 def analytics_data(request):
     """Get analytics data"""
     try:
@@ -1027,7 +1040,13 @@ def analytics_data(request):
             date_range = today - timedelta(days=30)
 
         if start_date:
-            date_range = datetime.strptime(start_date, '%Y-%m-%d').date()
+            try:
+                date_range = datetime.strptime(start_date, '%Y-%m-%d').date()
+            except (TypeError, ValueError):
+                return Response(
+                    {'error': 'Invalid start_date, expected YYYY-MM-DD'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
 
         # Generate analytics data based on metric
         data = []
@@ -1120,7 +1139,7 @@ def analytics_data(request):
 
 
 @api_view(['GET'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAdminUser, TwoFactorVerified])
 def system_health(request):
     """Get system health information"""
     try:
@@ -1219,7 +1238,7 @@ def _backup_path(backup_id):
 
 
 @api_view(['POST'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAdminUser, TwoFactorVerified])
 def create_backup(request):
     """Write a JSON dump of the database into the private media storage."""
     backup_id = f"backup_{timezone.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
@@ -1262,7 +1281,7 @@ def create_backup(request):
 
 
 @api_view(['POST'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAdminUser, TwoFactorVerified])
 def restore_backup(request, backup_id):
     """Restore a backup written by create_backup (JSON dumpdata fixture)."""
     path = _backup_path(backup_id)
@@ -1297,7 +1316,7 @@ def restore_backup(request, backup_id):
 
 
 @api_view(['GET'])
-@permission_classes([IsAdminUser])
+@permission_classes([IsAdminUser, TwoFactorVerified])
 def analytics_dashboard(request):
     """Comprehensive analytics for the dashboard charts."""
     try:
