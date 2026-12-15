@@ -96,6 +96,14 @@ class TestUtilitiesFailClosed:
         with pytest.raises(AuthBackendUnavailable):
             session_utils.revoke_access_token(AccessToken.for_user(user))
 
+    def test_checking_a_session_revocation_fails_closed(self, cache_down):
+        with pytest.raises(AuthBackendUnavailable):
+            session_utils.is_session_revoked(1)
+
+    def test_recording_a_session_revocation_fails_closed(self, cache_down):
+        with pytest.raises(AuthBackendUnavailable):
+            session_utils.revoke_session_access(1)
+
     def test_authenticated_request_fails_closed(self, client, cache_down):
         # The revocation check cannot be read: refuse instead of trusting it.
         user = make_user()

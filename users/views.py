@@ -73,7 +73,12 @@ from .utils.lockout import (
     record_failure,
     user_lockout_key,
 )
-from .utils.sessions import blacklist_jti, revoke_access_token, revoke_user_tokens
+from .utils.sessions import (
+    blacklist_jti,
+    revoke_access_token,
+    revoke_session_access,
+    revoke_user_tokens,
+)
 from .utils.two_factor import (
     consume_challenge_token,
     consume_totp,
@@ -150,15 +155,22 @@ def _auth_payload(user, refresh):
 
 
 def _record_session(request, user, refresh):
+    """Track the login and tag its tokens with the session id (``sid``).
+
+    Access tokens copy the refresh token's claims, so every access token
+    derived from this session - now or after rotation - carries its ``sid``
+    and is rejected once the session is terminated.
+    """
     try:
-        UserSession.objects.create(
+        session = UserSession.objects.create(
             user=user,
             jti=refresh['jti'],
             ip_address=_request_ip(request),
             user_agent=request.META.get('HTTP_USER_AGENT', '')[:512],
         )
     except Exception:
-        pass
+        return
+    refresh['sid'] = str(session.pk)
 
 
 def _current_refresh_jti(request):
@@ -812,6 +824,7 @@ def list_sessions(request):
 
     others = UserSession.objects.filter(user=request.user, is_active=True).exclude(jti=current_jti)
     for session in others:
+        revoke_session_access(session.pk)
         blacklist_jti(session.jti)
     others.update(is_active=False)
     return Response({'message': 'All other sessions terminated'})
@@ -823,11 +836,15 @@ def terminate_session(request, session_id):
     """Terminate a specific session by ID."""
     session = get_object_or_404(UserSession, id=session_id, user=request.user)
     current_jti = _current_refresh_jti(request)
-    if current_jti and session.jti == current_jti:
+    current_sid = request.auth.get('sid') if request.auth else None
+    if (current_jti and session.jti == current_jti) or (
+        current_sid and str(session.pk) == current_sid
+    ):
         return Response(
             {'error': 'Cannot terminate the current session; use logout'},
             status=status.HTTP_400_BAD_REQUEST,
         )
+    revoke_session_access(session.pk)
     blacklist_jti(session.jti)
     session.is_active = False
     session.save(update_fields=['is_active'])
@@ -950,6 +967,12 @@ class CustomTokenRefreshSerializer(TokenRefreshSerializer):
             user = CustomUser.objects.filter(pk=user_id).first()
             if user is not None and claimed_version != user.token_version:
                 raise AuthenticationFailed('Token has been revoked', code='token_revoked')
+        if old_jti:
+            session = UserSession.objects.filter(jti=old_jti).first()
+            if session is not None and not session.is_active:
+                raise AuthenticationFailed(
+                    'Session has been terminated', code='session_terminated'
+                )
         data = super().validate(attrs)
         new_refresh = data.get('refresh')
         if old_jti and new_refresh:
