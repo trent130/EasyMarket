@@ -11,6 +11,7 @@ from django.contrib.auth.password_validation import validate_password
 from django.core.cache import cache
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.mail import send_mail
+from django.db import transaction
 from django.db.models.signals import post_save
 from django.dispatch import receiver
 from django.shortcuts import get_object_or_404
@@ -65,6 +66,7 @@ from .throttles import (
     TwoFactorChallengeThrottle,
     TwoFactorManageThrottle,
 )
+from .utils.credentials import clear_password_reset_state
 from .utils.lockout import (
     account_lockout_key,
     clear_failures,
@@ -467,10 +469,11 @@ def disable_2fa(request):
     user.backup_codes = []
     user.two_factor_created_at = None
     user.two_factor_last_used_at = None
-    user.save(update_fields=[
+    update_fields = [
         'two_factor_enabled', 'two_factor_secret', 'backup_codes',
         'two_factor_created_at', 'two_factor_last_used_at',
-    ])
+    ]
+    user.save(update_fields=clear_password_reset_state(user, update_fields))
 
     # Old tokens can still carry a 2fa=True claim; revoke them so re-enabling
     # 2FA later cannot resurrect them, then hand the caller a fresh pair.
@@ -569,22 +572,26 @@ def reset_password(request):
     if not confirm_password or new_password != confirm_password:
         return Response({'error': 'Password confirmation does not match'}, status=status.HTTP_400_BAD_REQUEST)
 
-    user = CustomUser.objects.filter(
-        reset_token=token,
-        reset_token_expiry__gt=timezone.now(),
-    ).first()
-    if user is None:
-        return Response({'error': 'Invalid or expired reset token'}, status=status.HTTP_400_BAD_REQUEST)
+    # Unknown, expired and invalidated tokens all take this single path: a
+    # token invalidated by a credential change is cleared from the row, so it
+    # cannot be told apart from one that was never issued.
+    with transaction.atomic():
+        # Lock the row so a concurrent password/2FA change cannot invalidate
+        # the token between this lookup and the save below.
+        user = CustomUser.objects.select_for_update().filter(
+            reset_token=token,
+            reset_token_expiry__gt=timezone.now(),
+        ).first()
+        if user is None:
+            return Response({'error': 'Invalid or expired reset token'}, status=status.HTTP_400_BAD_REQUEST)
 
-    try:
-        validate_password(new_password, user=user)
-    except DjangoValidationError as exc:
-        return Response({'error': exc.messages}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            validate_password(new_password, user=user)
+        except DjangoValidationError as exc:
+            return Response({'error': exc.messages}, status=status.HTTP_400_BAD_REQUEST)
 
-    user.set_password(new_password)
-    user.reset_token = ''
-    user.reset_token_expiry = None
-    user.save(update_fields=['password', 'reset_token', 'reset_token_expiry'])
+        user.set_password(new_password)
+        user.save(update_fields=clear_password_reset_state(user, ['password']))
     # Every JWT issued before the reset is revoked: refresh tokens are
     # blacklisted and token_version invalidates outstanding access tokens.
     revoke_user_tokens(user)
@@ -720,7 +727,9 @@ def change_password(request):
 
     was_verified = bool(request.auth) and request.auth.get('2fa') is True
     user.set_password(new_password)
-    user.save(update_fields=['password'])
+    # Any reset token issued before this change must die with the old
+    # password, in the same UPDATE that writes the new one.
+    user.save(update_fields=clear_password_reset_state(user, ['password']))
 
     # Revoke every session, bumping token_version so outstanding access tokens
     # die immediately, then hand the caller a fresh pair.
