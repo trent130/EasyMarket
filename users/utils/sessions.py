@@ -1,4 +1,6 @@
 """JWT/session revocation helpers."""
+import math
+
 from django.utils import timezone
 from rest_framework_simplejwt.token_blacklist.models import (
     BlacklistedToken,
@@ -15,10 +17,14 @@ ACCESS_REVOKED_PREFIX = 'auth-access-revoked:'
 
 
 def _seconds_until(exp):
-    """Remaining lifetime of an ``exp`` epoch claim (0 when missing/past)."""
+    """Remaining lifetime of an ``exp`` epoch claim (0 when missing/past).
+
+    Rounds up: truncating would drop a token with less than a second left and
+    could let the cache entry expire up to a second before the token does.
+    """
     if not exp:
         return 0
-    return max(0, int(exp - timezone.now().timestamp()))
+    return max(0, math.ceil(exp - timezone.now().timestamp()))
 
 
 def revoke_access_token(token):
