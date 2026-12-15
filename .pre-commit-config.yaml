@@ -1,0 +1,15 @@
+# Local secret scan, mirroring CI (.github/workflows/secret-scan.yml) on the
+# staged diff before each commit.
+#
+# One-time setup per clone:
+#   pip install pre-commit   # or: pipx install pre-commit
+#   pre-commit install
+#
+# Run it by hand with:
+#   pre-commit run gitleaks            # staged changes
+#   gitleaks git --redact --verbose .  # full history (needs the gitleaks binary)
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
