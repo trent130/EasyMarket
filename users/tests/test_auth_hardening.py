@@ -1,5 +1,6 @@
 """Regression tests for the hardened authentication / 2FA flows."""
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pyotp
 import pytest
@@ -1100,6 +1101,21 @@ class TestSessionRevocation:
 
         assert session_utils.is_access_token_revoked(jti) is False
 
+    def test_sub_second_access_token_is_still_recorded(self, monkeypatch):
+        # simplejwt truncates ``exp`` to whole seconds, so a real 900 ms token
+        # can already be expired depending on the clock fraction. Freeze the
+        # clock and set a sub-second remaining lifetime to pin the rounding.
+        now = timezone.now()
+        monkeypatch.setattr(
+            session_utils, 'timezone', SimpleNamespace(now=lambda: now)
+        )
+        token = AccessToken()
+        token['exp'] = now.timestamp() + 0.4
+
+        session_utils.revoke_access_token(token)
+
+        assert session_utils.is_access_token_revoked(token['jti']) is True
+
     def test_list_sessions_delete_without_header_blacklists_nothing(self, client):
         student = make_student()
         refresh = RefreshToken.for_user(student.user)
@@ -1203,6 +1219,37 @@ class TestSessionRevocation:
         assert resp.status_code == 404
         session.refresh_from_db()
         assert session.is_active is True
+
+
+# --- 7b. WebSocket auth shares the access-token revocation ------------------
+
+class TestWebsocketTokenRevocation:
+    """The WS middleware honours the jti revocation recorded by logout."""
+
+    @staticmethod
+    def _resolve_user(token):
+        from asgiref.sync import async_to_sync
+
+        from students.authentication import get_user_from_token
+
+        return async_to_sync(get_user_from_token)(token)
+
+    def test_revoked_access_token_is_anonymous(self):
+        student = make_student()
+        token = AccessToken.for_user(student.user)
+        session_utils.revoke_access_token(token)
+
+        resolved = self._resolve_user(str(token))
+
+        assert resolved.is_authenticated is False
+
+    def test_live_access_token_resolves_the_user(self):
+        student = make_student()
+        token = AccessToken.for_user(student.user)
+
+        resolved = self._resolve_user(str(token))
+
+        assert resolved.pk == student.user.pk
 
 
 # --- 8. Enumeration timing -------------------------------------------------

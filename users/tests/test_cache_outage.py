@@ -9,7 +9,8 @@ import pytest
 import redis
 from django.conf import settings as django_settings
 from django.core.cache import caches
-from rest_framework_simplejwt.tokens import AccessToken
+from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken
+from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 
 from users.models import CustomUser
 from users.utils import lockout
@@ -103,6 +104,37 @@ class TestUtilitiesFailClosed:
             HTTP_AUTHORIZATION=f'Bearer {AccessToken.for_user(user)}',
         )
         assert resp.status_code == 503
+
+    def test_logout_fails_closed_and_leaves_the_refresh_token_valid(
+        self, client, cache_down
+    ):
+        # The access-token revocation cannot be recorded, so logout must not
+        # pretend it succeeded - and it must not half-apply by blacklisting
+        # the refresh token.
+        user = make_user()
+        refresh = RefreshToken.for_user(user)
+        resp = client.post(
+            '/api/users/auth/logout/',
+            {'refresh': str(refresh)},
+            content_type='application/json',
+            HTTP_AUTHORIZATION=f'Bearer {AccessToken.for_user(user)}',
+        )
+        assert resp.status_code == 503
+        assert not BlacklistedToken.objects.filter(token__jti=refresh['jti']).exists()
+
+    def test_websocket_auth_rejects_cleanly(self, cache_down):
+        # A token-bearing WS handshake during an outage resolves to an
+        # anonymous user (the consumer closes 4403) instead of raising
+        # AuthBackendUnavailable out of the middleware.
+        from asgiref.sync import async_to_sync
+
+        from students.authentication import get_user_from_token
+
+        user = make_user()
+
+        resolved = async_to_sync(get_user_from_token)(str(AccessToken.for_user(user)))
+
+        assert resolved.is_authenticated is False
 
     def test_creating_a_challenge_fails_closed(self, cache_down):
         user = make_user()
