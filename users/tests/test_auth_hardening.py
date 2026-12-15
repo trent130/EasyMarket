@@ -17,6 +17,7 @@ from tests.factories import CustomUserFactory
 from users import views as user_views
 from users.authentication import EmailOrUsernameModelBackend
 from users.models import CustomUser, Student, UserSession
+from users.utils import sessions as session_utils
 from users.utils import two_factor as tf_utils
 from users.utils.lockout import (
     account_lockout_key,
@@ -1041,6 +1042,63 @@ class TestSessionRevocation:
         assert resp.status_code == 200
         assert BlacklistedToken.objects.filter(token__jti=rotated_jti).exists()
         assert UserSession.objects.filter(jti=rotated_jti, is_active=True).count() == 0
+
+    def test_signout_revokes_the_access_token_used(self, client):
+        student = make_student()
+        tokens = self._signin(client, student)
+        headers = {'HTTP_AUTHORIZATION': f"Bearer {tokens['access']}"}
+
+        resp = client.post(
+            '/api/users/auth/logout/',
+            {'refresh': tokens['refresh']},
+            content_type='application/json',
+            **headers,
+        )
+
+        assert resp.status_code == 200
+        # The access token used for logout is dead even though it has not expired.
+        assert client.get('/api/users/auth/me/', **headers).status_code == 401
+
+    def test_signout_without_refresh_still_revokes_the_access_token(self, client):
+        student = make_student()
+        tokens = self._signin(client, student)
+        headers = {'HTTP_AUTHORIZATION': f"Bearer {tokens['access']}"}
+
+        resp = client.post(
+            '/api/users/auth/logout/', content_type='application/json', **headers
+        )
+
+        assert resp.status_code == 200
+        assert client.get('/api/users/auth/me/', **headers).status_code == 401
+
+    def test_signout_keeps_other_sessions_of_the_same_user(self, client):
+        student = make_student()
+        first = self._signin(client, student)
+        second = self._signin(client, student)
+
+        resp = client.post(
+            '/api/users/auth/logout/',
+            {'refresh': first['refresh']},
+            content_type='application/json',
+            HTTP_AUTHORIZATION=f"Bearer {first['access']}",
+        )
+
+        assert resp.status_code == 200
+        # Revocation is targeted: the other session's access token still works.
+        resp = client.get(
+            '/api/users/auth/me/',
+            HTTP_AUTHORIZATION=f"Bearer {second['access']}",
+        )
+        assert resp.status_code == 200
+
+    def test_expired_access_token_is_not_recorded(self):
+        token = AccessToken()
+        token.set_exp(lifetime=timedelta(seconds=-1))
+        jti = token['jti']
+
+        session_utils.revoke_access_token(token)
+
+        assert session_utils.is_access_token_revoked(jti) is False
 
     def test_list_sessions_delete_without_header_blacklists_nothing(self, client):
         student = make_student()

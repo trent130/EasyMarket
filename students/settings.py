@@ -151,11 +151,32 @@ PAYMENT_ATTEMPT_TTL_SECONDS = _env_int(
 TIME_ZONE = 'UTC'
 LANGUAGE_CODE = 'en-us'
 
-_secret_key = os.getenv('SECRET_KEY', '').strip()
-if not _secret_key or _secret_key in {
+# Publicly known values that must never sign tokens for a real deployment.
+# 'change_me' is the checked-in dev .env value, so it stays usable in DEBUG.
+_LEGACY_SECRET_KEY_PLACEHOLDERS = {
     'django-insecure-change-me-in-production',
     'your-secret-key-here-generate-with-python-secrets',
-}:
+}
+_KNOWN_DEFAULT_SECRET_KEYS = _LEGACY_SECRET_KEY_PLACEHOLDERS | {'change_me'}
+
+_secret_key = os.getenv('SECRET_KEY', '').strip()
+if not _secret_key:
+    raise ImproperlyConfigured('SECRET_KEY must be set')
+if not DEBUG:
+    if _secret_key in _KNOWN_DEFAULT_SECRET_KEYS:
+        raise ImproperlyConfigured(
+            'SECRET_KEY must not be a known default value when DEBUG=False'
+        )
+    if len(_secret_key) < 50:
+        raise ImproperlyConfigured(
+            'SECRET_KEY must be at least 50 characters when DEBUG=False '
+            f'(got {len(_secret_key)})'
+        )
+    if len(set(_secret_key)) < 5:
+        raise ImproperlyConfigured(
+            'SECRET_KEY must contain at least 5 unique characters when DEBUG=False'
+        )
+elif _secret_key in _LEGACY_SECRET_KEY_PLACEHOLDERS:
     raise ImproperlyConfigured('SECRET_KEY must be set to a non-default value')
 SECRET_KEY = _secret_key
 

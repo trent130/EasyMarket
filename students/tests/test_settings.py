@@ -39,8 +39,13 @@ _SETTINGS_ENV = {
     'SOCIAL_LINKS',
 }
 
+# A production-grade key: >= 50 characters and many unique characters.
+_STRONG_SECRET_KEY = (
+    'pytest-strong-secret-key-0123456789-abcdefghijklmnopqrstuvwxyz-ABCDEFGHIJ'
+)
+
 _PRODUCTION_ENV = {
-    'SECRET_KEY': 'test-secret-key-not-for-deployment',
+    'SECRET_KEY': _STRONG_SECRET_KEY,
     'DEBUG': 'False',
     'ALLOWED_HOSTS': 'example.com',
     'FRONTEND_URL': 'https://frontend.example.com',
@@ -90,14 +95,38 @@ def test_debug_boots_with_minimal_env(tmp_path):
     _assert_boots(tmp_path, {'SECRET_KEY': 'test', 'DEBUG': 'True'})
 
 
+def test_debug_boots_with_the_checked_in_dev_secret(tmp_path):
+    # .env ships SECRET_KEY=change_me with DEBUG=True: weak keys are a
+    # production problem only, local development keeps working.
+    _assert_boots(tmp_path, {'SECRET_KEY': 'change_me', 'DEBUG': 'True'})
+
+
 def test_production_boots_with_full_env(tmp_path):
     _assert_boots(tmp_path, _PRODUCTION_ENV)
+
+
+@pytest.mark.parametrize(
+    'secret_key, message',
+    [
+        ('short-secret', 'SECRET_KEY must be at least 50 characters'),
+        ('a' * 50, 'SECRET_KEY must contain at least 5 unique characters'),
+        ('change_me', 'SECRET_KEY must not be a known default value'),
+        (
+            'django-insecure-change-me-in-production',
+            'SECRET_KEY must not be a known default value',
+        ),
+    ],
+)
+def test_production_rejects_weak_secret_keys(tmp_path, secret_key, message):
+    overrides = {**_PRODUCTION_ENV, 'SECRET_KEY': secret_key}
+    _assert_fails(tmp_path, overrides, message)
 
 
 @pytest.mark.parametrize(
     'missing, message',
     [
         ('ALLOWED_HOSTS', 'ALLOWED_HOSTS must be set'),
+        ('SECRET_KEY', 'SECRET_KEY must be set'),
         ('FRONTEND_URL', 'FRONTEND_URL must be set'),
         ('CORS_ALLOWED_ORIGINS', 'CORS_ALLOWED_ORIGINS must be set'),
         ('DB_NAME', 'DB_NAME must be set'),
@@ -233,7 +262,7 @@ def test_production_env_example_is_complete(tmp_path):
     # be present in the template for a production boot to succeed.
     values = _parse_env_file(BASE_DIR / '.env.production.example')
     values.update({
-        'SECRET_KEY': 'prod-secret',
+        'SECRET_KEY': _STRONG_SECRET_KEY,
         'MPESA_CONSUMER_KEY': 'prod-consumer-key',
         'MPESA_CONSUMER_SECRET': 'prod-consumer-secret',
         'MPESA_PASSKEY': 'prod-passkey',

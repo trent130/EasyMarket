@@ -9,9 +9,11 @@ import pytest
 import redis
 from django.conf import settings as django_settings
 from django.core.cache import caches
+from rest_framework_simplejwt.tokens import AccessToken
 
 from users.models import CustomUser
 from users.utils import lockout
+from users.utils import sessions as session_utils
 from users.utils import two_factor as tf_utils
 from users.utils.security_cache import AuthBackendUnavailable
 
@@ -84,6 +86,24 @@ class TestEndpointsReturn503:
 
 
 class TestUtilitiesFailClosed:
+    def test_checking_an_access_token_revocation_fails_closed(self, cache_down):
+        with pytest.raises(AuthBackendUnavailable):
+            session_utils.is_access_token_revoked('some-jti')
+
+    def test_recording_an_access_token_revocation_fails_closed(self, cache_down):
+        user = make_user()
+        with pytest.raises(AuthBackendUnavailable):
+            session_utils.revoke_access_token(AccessToken.for_user(user))
+
+    def test_authenticated_request_fails_closed(self, client, cache_down):
+        # The revocation check cannot be read: refuse instead of trusting it.
+        user = make_user()
+        resp = client.get(
+            '/api/users/auth/me/',
+            HTTP_AUTHORIZATION=f'Bearer {AccessToken.for_user(user)}',
+        )
+        assert resp.status_code == 503
+
     def test_creating_a_challenge_fails_closed(self, cache_down):
         user = make_user()
 

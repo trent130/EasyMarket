@@ -4,6 +4,8 @@ from django.db.models import Q
 from rest_framework_simplejwt.authentication import JWTAuthentication
 from rest_framework_simplejwt.exceptions import AuthenticationFailed
 
+from .utils.sessions import is_access_token_revoked
+
 CustomUser = get_user_model()
 
 
@@ -79,5 +81,10 @@ class TokenVersionJWTAuthentication(JWTAuthentication):
     def get_user(self, validated_token):
         user = super().get_user(validated_token)
         if validated_token.get('token_version', 0) != getattr(user, 'token_version', 0):
+            raise AuthenticationFailed('Token has been revoked', code='token_revoked')
+        # Logout revokes the exact access token used (jti recorded in the
+        # security cache until exp); other sessions of the user are untouched.
+        # A cache outage fails closed instead of accepting a maybe-revoked token.
+        if is_access_token_revoked(validated_token.get('jti')):
             raise AuthenticationFailed('Token has been revoked', code='token_revoked')
         return user
