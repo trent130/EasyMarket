@@ -4,6 +4,12 @@ from channels.db import database_sync_to_async
 from channels.middleware import BaseMiddleware
 from django.contrib.auth.models import AnonymousUser
 
+# Browsers cannot set an Authorization header on a WebSocket handshake, so the
+# access token is offered as a subprotocol:
+# ``Sec-WebSocket-Protocol: access_token, <access JWT>``. The server must echo
+# one of the offered subprotocols on accept, so consumers select this marker.
+TOKEN_SUBPROTOCOL = 'access_token'
+
 
 @database_sync_to_async
 def get_user_from_token(raw_token):
@@ -33,23 +39,36 @@ def get_user_from_token(raw_token):
 
 
 class JWTAuthMiddleware(BaseMiddleware):
-    """Authenticate WebSocket connections from the ``token`` query parameter.
+    """Authenticate WebSocket connections from the access token.
 
-    The marketplace frontend connects as
-    ``ws://host/ws/marketplace/?token=<access JWT>``; the same applies to
-    ``/ws/chat/<conversation_id>/?token=<access JWT>``.
+    Preferred transport is the ``access_token`` subprotocol (browser
+    settable). The legacy ``?token=<access JWT>`` query parameter is still
+    accepted for older clients, but proxies and access logs may record it.
     """
 
     async def __call__(self, scope, receive, send):
         scope = dict(scope)
-        raw_token = self.get_token(scope)
+        raw_token = self.get_subprotocol_token(scope)
+        if raw_token:
+            # Only echoed by consumers when the handshake is accepted.
+            scope['ws_token_subprotocol'] = TOKEN_SUBPROTOCOL
+        else:
+            raw_token = self.get_query_token(scope)
         scope['user'] = (
             await get_user_from_token(raw_token) if raw_token else AnonymousUser()
         )
         return await super().__call__(scope, receive, send)
 
     @staticmethod
-    def get_token(scope):
+    def get_subprotocol_token(scope):
+        subprotocols = scope.get('subprotocols') or []
+        for index, value in enumerate(subprotocols):
+            if value == TOKEN_SUBPROTOCOL and index + 1 < len(subprotocols):
+                return subprotocols[index + 1]
+        return None
+
+    @staticmethod
+    def get_query_token(scope):
         query_string = scope.get('query_string', b'')
         if isinstance(query_string, bytes):
             query_string = query_string.decode('utf-8', errors='ignore')

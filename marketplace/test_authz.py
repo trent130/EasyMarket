@@ -150,19 +150,37 @@ class TestTextbookViewSetAuthorization:
 
 @pytest.mark.django_db(transaction=True)
 class TestJWTAuthMiddleware:
-    def _resolve_user(self, query_string):
+    def _resolve_user(self, query_string=b'', subprotocols=None):
         captured = []
 
         async def app(scope, receive, send):
             captured.append(scope['user'])
 
         scope = {'type': 'websocket', 'query_string': query_string}
+        if subprotocols is not None:
+            scope['subprotocols'] = subprotocols
         async_to_sync(JWTAuthMiddleware(app))(scope, None, None)
         return captured[0]
 
     def test_valid_token_authenticates(self):
         user = CustomUserFactory()
         resolved = self._resolve_user(f'token={_token(user)}'.encode())
+        assert resolved.pk == user.pk
+
+    def test_valid_token_in_subprotocol_authenticates(self):
+        user = CustomUserFactory()
+        resolved = self._resolve_user(subprotocols=['access_token', _token(user)])
+        assert resolved.pk == user.pk
+
+    def test_invalid_subprotocol_token_is_anonymous(self):
+        resolved = self._resolve_user(subprotocols=['access_token', 'not-a-jwt'])
+        assert resolved.is_authenticated is False
+
+    def test_subprotocol_marker_without_token_falls_back_to_query(self):
+        user = CustomUserFactory()
+        resolved = self._resolve_user(
+            f'token={_token(user)}'.encode(), subprotocols=['access_token']
+        )
         assert resolved.pk == user.pk
 
     def test_missing_token_is_anonymous(self):
@@ -333,6 +351,41 @@ class TestMarketplaceConsumer:
         connected, _ = async_to_sync(scenario)()
         assert connected is True
 
+    def test_token_subprotocol_accepted_and_echoed(self):
+        user = CustomUserFactory()
+
+        async def scenario():
+            # No query string: the token is only offered as a subprotocol.
+            communicator = WebsocketCommunicator(
+                _ws_app(),
+                '/ws/marketplace/',
+                subprotocols=['access_token', _token(user)],
+            )
+            try:
+                return await communicator.connect()
+            finally:
+                await communicator.disconnect()
+
+        connected, subprotocol = async_to_sync(scenario)()
+        assert connected is True
+        assert subprotocol == 'access_token'
+
+    def test_invalid_subprotocol_token_rejected(self):
+        async def scenario():
+            communicator = WebsocketCommunicator(
+                _ws_app(),
+                '/ws/marketplace/',
+                subprotocols=['access_token', 'not-a-jwt'],
+            )
+            try:
+                return await communicator.connect()
+            finally:
+                await communicator.disconnect()
+
+        connected, code = async_to_sync(scenario)()
+        assert connected is False
+        assert code == 4403
+
     def test_heartbeat_acknowledged(self):
         user = CustomUserFactory()
 
@@ -476,6 +529,25 @@ class TestChatConsumer:
         connected, code = async_to_sync(scenario)()
         assert connected is False
         assert code == 4403
+
+    def test_member_connection_with_subprotocol_accepted(self):
+        member = CustomUserFactory()
+        conversation = self._conversation(member)
+
+        async def scenario():
+            communicator = WebsocketCommunicator(
+                _ws_app(),
+                f'/ws/chat/{conversation.id}/',
+                subprotocols=['access_token', _token(member)],
+            )
+            try:
+                return await communicator.connect()
+            finally:
+                await communicator.disconnect()
+
+        connected, subprotocol = async_to_sync(scenario)()
+        assert connected is True
+        assert subprotocol == 'access_token'
 
     def test_member_connection_accepted_and_message_broadcast(self):
         member = CustomUserFactory()

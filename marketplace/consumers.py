@@ -29,8 +29,16 @@ class BaseConsumer(AsyncWebsocketConsumer):
         if not self.user.is_authenticated:
             await self.close(code=CLOSE_UNAUTHORIZED)
             return False
-        await self.accept()
+        await self.accept_connection()
         return True
+
+    async def accept_connection(self):
+        """Accept the handshake, echoing the negotiated token subprotocol."""
+        subprotocol = self.scope.get('ws_token_subprotocol')
+        if subprotocol:
+            await self.accept(subprotocol=subprotocol)
+        else:
+            await self.accept()
 
     async def disconnect(self, close_code):
         # Clean up logic here
@@ -149,7 +157,7 @@ class ChatConsumer(BaseConsumer):
             await self.close(code=CLOSE_UNAUTHORIZED)
             return
 
-        await self.accept()
+        await self.accept_connection()
         await self.channel_layer.group_add(self.room_group_name, self.channel_name)
         self._group_joined = True
 
