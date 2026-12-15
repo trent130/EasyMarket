@@ -52,6 +52,14 @@ class TestConversationCreate:
         assert resp.status_code == 404
         assert resp.json() == {'error': 'User not found'}
 
+    def test_malformed_user_id_is_400(self, jwt_client_factory):
+        client = jwt_client_factory(CustomUserFactory())
+
+        resp = client.post(CONVERSATIONS_URL, {'user_id': 'not-a-uuid'}, format='json')
+
+        assert resp.status_code == 400
+        assert Conversation.objects.count() == 0
+
     def test_cannot_start_a_conversation_with_self(self, jwt_client_factory):
         user = CustomUserFactory()
         client = jwt_client_factory(user)
@@ -99,6 +107,32 @@ class TestConversationCreate:
         assert resp.status_code == 201
         assert Conversation.objects.count() == 2
         assert resp.json()['product']['id'] == product.id
+
+    def test_unknown_product_is_400_or_404(self, jwt_client_factory):
+        me, other = CustomUserFactory(), CustomUserFactory()
+        client = jwt_client_factory(me)
+
+        resp = client.post(
+            CONVERSATIONS_URL,
+            {'user_id': str(other.id), 'product_id': 999999},
+            format='json',
+        )
+
+        assert resp.status_code in (400, 404)
+        assert Conversation.objects.count() == 0
+
+    def test_malformed_product_id_is_400(self, jwt_client_factory):
+        me, other = CustomUserFactory(), CustomUserFactory()
+        client = jwt_client_factory(me)
+
+        resp = client.post(
+            CONVERSATIONS_URL,
+            {'user_id': str(other.id), 'product_id': 'not-an-int'},
+            format='json',
+        )
+
+        assert resp.status_code == 400
+        assert Conversation.objects.count() == 0
 
 
 class TestConversationMessages:

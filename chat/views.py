@@ -1,7 +1,10 @@
 from django.contrib.auth import get_user_model
+from django.core.exceptions import ValidationError
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
+
+from products.models import Product
 
 from .models import Conversation, Message
 from .serializers import ConversationSerializer, MessageSerializer
@@ -32,20 +35,31 @@ class ConversationViewSet(viewsets.ModelViewSet):
             other_user = CustomUser.objects.get(id=other_user_id)
         except CustomUser.DoesNotExist:
             return Response({'error': 'User not found'}, status=status.HTTP_404_NOT_FOUND)
+        except (ValidationError, ValueError, TypeError):
+            return Response({'error': 'Invalid user_id'}, status=status.HTTP_400_BAD_REQUEST)
 
         if other_user == request.user:
             return Response({'error': 'Cannot start a conversation with yourself'}, status=status.HTTP_400_BAD_REQUEST)
 
+        product = None
+        if product_id:
+            try:
+                product = Product.objects.filter(pk=product_id).first()
+            except (ValidationError, ValueError, TypeError):
+                return Response({'error': 'Invalid product_id'}, status=status.HTTP_400_BAD_REQUEST)
+            if product is None:
+                return Response({'error': 'Product not found'}, status=status.HTTP_404_NOT_FOUND)
+
         # Return existing conversation if found
         qs = Conversation.objects.filter(participants=request.user).filter(participants=other_user)
-        qs = qs.filter(product_id=product_id) if product_id else qs.filter(product__isnull=True)
+        qs = qs.filter(product=product) if product else qs.filter(product__isnull=True)
         existing = qs.first()
 
         if existing:
             serializer = self.get_serializer(existing)
             return Response(serializer.data)
 
-        conversation = Conversation.objects.create(product_id=product_id or None)
+        conversation = Conversation.objects.create(product=product)
         conversation.participants.add(request.user, other_user)
         serializer = self.get_serializer(conversation)
         return Response(serializer.data, status=status.HTTP_201_CREATED)
