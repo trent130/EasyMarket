@@ -123,9 +123,16 @@ MPESA_PASSKEY = os.getenv('MPESA_PASSKEY')
 MPESA_INITIATOR_USERNAME = os.getenv('MPESA_INITIATOR_USERNAME')
 MPESA_INITIATOR_SECURITY_CREDENTIALS = os.getenv('MPESA_INITIATOR_SECURITY_CREDENTIALS')
 if not DEBUG:
+    # Credential material only: shortcodes, the initiator username and the
+    # callback allowlist have safe defaults / are not secrets.
     _missing_mpesa = [
         name
-        for name in ('MPESA_CONSUMER_KEY', 'MPESA_CONSUMER_SECRET', 'MPESA_PASSKEY')
+        for name in (
+            'MPESA_CONSUMER_KEY',
+            'MPESA_CONSUMER_SECRET',
+            'MPESA_PASSKEY',
+            'MPESA_INITIATOR_SECURITY_CREDENTIALS',
+        )
         if not os.getenv(name, '').strip()
     ]
     if _missing_mpesa:
