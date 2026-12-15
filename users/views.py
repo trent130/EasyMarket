@@ -73,7 +73,12 @@ from .utils.lockout import (
     record_failure,
     user_lockout_key,
 )
-from .utils.sessions import blacklist_jti, revoke_access_token, revoke_user_tokens
+from .utils.sessions import (
+    blacklist_jti,
+    blacklist_user_tokens,
+    revoke_access_token,
+    revoke_user_tokens,
+)
 from .utils.two_factor import (
     consume_challenge_token,
     consume_totp,
@@ -814,6 +819,10 @@ def list_sessions(request):
     for session in others:
         blacklist_jti(session.jti)
     others.update(is_active=False)
+    # Also revoke refresh tokens that were never tracked as a session; unlike
+    # revoke_user_tokens this never bumps token_version, so the caller stays
+    # signed in.
+    blacklist_user_tokens(request.user, exclude_jti=current_jti)
     return Response({'message': 'All other sessions terminated'})
 
 
@@ -885,6 +894,8 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
                 'challenge_token': create_challenge_token(self.user),
             }
         refresh = self.get_token(self.user)
+        # Surfaced so the view can record the session for this token pair.
+        self.refresh = refresh
         data['refresh'] = str(refresh)
         data['access'] = str(refresh.access_token)
         if jwt_settings.UPDATE_LAST_LOGIN:
@@ -930,6 +941,9 @@ class CustomTokenObtainPairView(TokenObtainPairView):
             # Password-only success must not reset the 2FA challenge budget;
             # the challenge endpoint clears the shared bucket after 2FA.
             clear_failures(key)
+            # The primary SPA login path must track its session like signin
+            # does, or "terminate all other sessions" cannot revoke it.
+            _record_session(request, serializer.user, serializer.refresh)
         return Response(serializer.validated_data)
 
 

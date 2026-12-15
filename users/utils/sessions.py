@@ -64,6 +64,20 @@ def blacklist_jti(jti):
         BlacklistedToken.objects.get_or_create(token=token)
 
 
+def blacklist_user_tokens(user, exclude_jti=None):
+    """Blacklist every outstanding refresh token of ``user`` but ``exclude_jti``.
+
+    Defence in depth for "terminate all other sessions": a refresh token that
+    was never recorded as a ``UserSession`` (e.g. a future issuance path that
+    forgets to record one) is still revoked.
+    """
+    tokens = OutstandingToken.objects.filter(user=user)
+    if exclude_jti:
+        tokens = tokens.exclude(jti=exclude_jti)
+    for token in tokens:
+        BlacklistedToken.objects.get_or_create(token=token)
+
+
 def revoke_user_tokens(user, keep_jti=None, bump_version=True):
     """Revoke a user's JWTs and mark their sessions inactive.
 
