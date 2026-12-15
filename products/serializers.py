@@ -416,7 +416,13 @@ class ProductUpdateSerializer(serializers.ModelSerializer):
 
 class ProductSearchSerializer(serializers.Serializer):
     query = serializers.CharField(required=False, allow_blank=True)
-    category = serializers.IntegerField(required=False)
+    # Category PKs are 32-bit signed integers (Django AutoField); an unbounded
+    # value overflows the column in the ORM and raises an unhandled error.
+    category = serializers.IntegerField(
+        required=False,
+        min_value=1,
+        max_value=2**31 - 1,
+    )
     min_price = serializers.DecimalField(
         required=False,
         max_digits=10,
