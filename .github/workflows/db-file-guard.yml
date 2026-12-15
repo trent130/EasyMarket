@@ -1,0 +1,40 @@
+name: Database file guard
+
+# db.sqlite3 spent months in this repository's history (see SECURITY.md).
+# This check keeps new database files and dumps out of pushes and PRs.
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        # The range check diffs against the previous commit / PR base, so the
+        # full history has to be present.
+        fetch-depth: 0
+    - name: Test the guard
+      run: python scripts/test_check_no_db_files.py
+    - name: Check pushed or pull-request diff
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        BEFORE_SHA: ${{ github.event.before }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        PUSH_SHA: ${{ github.sha }}
+      run: |
+        if [ "$EVENT_NAME" = "pull_request" ]; then
+          RANGE="$BASE_SHA...$HEAD_SHA"
+        else
+          RANGE="$BEFORE_SHA..$PUSH_SHA"
+        fi
+        python scripts/check_no_db_files.py --range "$RANGE"
+    - name: Check the current tree
+      # The range check only sees new changes; this catches a database file
+      # that was committed earlier and is still tracked.
+      run: python scripts/check_no_db_files.py --tracked

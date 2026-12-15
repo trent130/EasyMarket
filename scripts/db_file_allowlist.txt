@@ -1,0 +1,8 @@
+# Exception list for scripts/check_no_db_files.py.
+#
+# One glob per line; it is matched against the full path and the file name.
+# Add an entry only for a deliberate, reviewed test fixture - never for a real
+# database or dump. Blank lines and lines starting with "#" are ignored.
+#
+# Example:
+#   fixtures/*.sqlite3
