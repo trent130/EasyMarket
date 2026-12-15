@@ -296,6 +296,17 @@ def get_current_user(request):
     return Response(serializer.data, status=status.HTTP_200_OK)
 
 
+def _coerce_boolean(value):
+    """Return a bool for accepted payload values, or None when invalid."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        return value.lower() in ('true', '1', 'yes')
+    return None
+
+
 @api_view(['GET', 'PATCH'])
 @permission_classes([IsAuthenticated, TwoFactorVerified])
 @parser_classes([MultiPartParser, FormParser, JSONParser])
@@ -327,6 +338,19 @@ def user_settings(request):
     if not prefs_update.is_valid():
         return Response(prefs_update.errors, status=status.HTTP_400_BAD_REQUEST)
 
+    bool_fields = {'email_notifications', 'push_notifications', 'dark_mode'}
+    bool_values = {}
+    bool_errors = {}
+    for field in bool_fields:
+        if field in request.data:
+            value = _coerce_boolean(request.data[field])
+            if value is None:
+                bool_errors[field] = ['Must be a boolean.']
+            else:
+                bool_values[field] = value
+    if bool_errors:
+        return Response(bool_errors, status=status.HTTP_400_BAD_REQUEST)
+
     if 'avatar' in request.FILES:
         avatar_serializer = AvatarUploadSerializer(data={'avatar': request.FILES['avatar']})
         avatar_serializer.is_valid(raise_exception=True)
@@ -334,13 +358,8 @@ def user_settings(request):
         save_avatar(profile, avatar_serializer.validated_data['avatar'])
         request.user.refresh_from_db()
 
-    bool_fields = {'email_notifications', 'push_notifications', 'dark_mode'}
-    for field in bool_fields:
-        if field in request.data:
-            val = request.data[field]
-            if isinstance(val, str):
-                val = val.lower() in ('true', '1', 'yes')
-            setattr(prefs, field, val)
+    for field, value in bool_values.items():
+        setattr(prefs, field, value)
 
     for field, value in prefs_update.validated_data.items():
         setattr(prefs, field, value)
