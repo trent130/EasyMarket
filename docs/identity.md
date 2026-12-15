@@ -141,3 +141,13 @@ The function performs the following steps:
 If all criteria are met, the function returns `True`, indicating that the document is valid. Otherwise, it returns `False`.
 
 Note that this is just an example, and you may need to modify the implementation to fit your specific requirements. Additionally, you may want to consider using more advanced OCR techniques or machine learning models to improve the accuracy of the verification process.
+
+## WebSocket identity
+
+Browsers cannot set an `Authorization` header on a WebSocket handshake, so the
+access token is offered as a subprotocol instead:
+`Sec-WebSocket-Protocol: access_token, <access JWT>`. The server reads the token
+from there, echoes `access_token` on accept, and never puts the token in the
+URL. The legacy `?token=<access JWT>` query parameter is still accepted for
+older clients, but it may end up in proxy and access logs, so new clients
+should not use it.
