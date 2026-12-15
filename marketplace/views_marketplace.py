@@ -2,8 +2,9 @@ import logging
 import uuid
 from decimal import Decimal, InvalidOperation
 
-from django.db import transaction as db_transaction
+from django.db import IntegrityError, transaction as db_transaction
 from django.db.models import Avg, Count, F, Prefetch, Q
+from django.http import Http404
 from django.shortcuts import get_object_or_404
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action, api_view
@@ -118,7 +119,13 @@ class CartViewSet(viewsets.ModelViewSet):
 
         try:
             # Validate quantity
-            quantity = int(quantity)
+            try:
+                quantity = int(quantity)
+            except (TypeError, ValueError):
+                return Response(
+                    {'error': 'Invalid quantity value'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
             if quantity <= 0:
                 return Response(
                     {'error': 'quantity must be greater than 0'},
@@ -132,6 +139,11 @@ class CartViewSet(viewsets.ModelViewSet):
                 return Response(
                     {'error': 'Product not found'},
                     status=status.HTTP_404_NOT_FOUND
+                )
+            except (TypeError, ValueError):
+                return Response(
+                    {'error': 'Invalid product_id'},
+                    status=status.HTTP_400_BAD_REQUEST
                 )
 
             if product.student.user_id == request.user.id:
@@ -231,7 +243,7 @@ class CartViewSet(viewsets.ModelViewSet):
                         {'error': 'quantity must be greater than 0'},
                         status=status.HTTP_400_BAD_REQUEST
                     )
-            except ValueError:
+            except (TypeError, ValueError):
                 return Response(
                     {'error': 'Invalid quantity value'},
                     status=status.HTTP_400_BAD_REQUEST
@@ -252,6 +264,13 @@ class CartViewSet(viewsets.ModelViewSet):
                     return Response(
                         {'error': 'Product not found'},
                         status=status.HTTP_404_NOT_FOUND
+                    )
+                except (TypeError, ValueError):
+                    # id is not an integer (e.g. "1 OR 1=1" or [1]);
+                    # the ORM raises before it ever reaches the database.
+                    return Response(
+                        {'error': 'Invalid product_id'},
+                        status=status.HTTP_400_BAD_REQUEST
                     )
 
                 if product.student.user_id == request.user.id:
@@ -345,7 +364,7 @@ class CartViewSet(viewsets.ModelViewSet):
                         {'error': 'quantity cannot be negative'},
                         status=status.HTTP_400_BAD_REQUEST
                     )
-            except ValueError:
+            except (TypeError, ValueError):
                 return Response(
                     {'error': 'Invalid quantity value'},
                     status=status.HTTP_400_BAD_REQUEST
@@ -371,6 +390,11 @@ class CartViewSet(viewsets.ModelViewSet):
                     return Response(
                         {'error': 'Product not found'},
                         status=status.HTTP_404_NOT_FOUND
+                    )
+                except (TypeError, ValueError):
+                    return Response(
+                        {'error': 'Invalid product_id'},
+                        status=status.HTTP_400_BAD_REQUEST
                     )
 
                 if product.student.user_id == request.user.id:
@@ -477,6 +501,11 @@ class WishListViewSet(viewsets.ModelViewSet):
                     {'error': 'Product not found'},
                     status=status.HTTP_404_NOT_FOUND
                 )
+            except (TypeError, ValueError):
+                return Response(
+                    {'error': 'Invalid product_id'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
 
             # Check if product is already in wishlist
             if wishlist.products.filter(id=product.id).exists():
@@ -529,7 +558,7 @@ class WishListViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_200_OK
             )
 
-        except Product.DoesNotExist:
+        except (Product.DoesNotExist, Http404):
             return Response(
                 {'error': 'Product not found'},
                 status=status.HTTP_404_NOT_FOUND
@@ -569,6 +598,11 @@ class WishListViewSet(viewsets.ModelViewSet):
                 return Response(
                     {'error': 'Product not found'},
                     status=status.HTTP_404_NOT_FOUND
+                )
+            except (TypeError, ValueError):
+                return Response(
+                    {'error': 'Invalid product_id'},
+                    status=status.HTTP_400_BAD_REQUEST
                 )
 
             # Remove product from wishlist
@@ -613,7 +647,7 @@ class WishListViewSet(viewsets.ModelViewSet):
                 {'error': 'Wishlist not found'},
                 status=status.HTTP_404_NOT_FOUND
             )
-        except Product.DoesNotExist:
+        except (Product.DoesNotExist, Http404):
             return Response(
                 {'error': 'Product not found'},
                 status=status.HTTP_404_NOT_FOUND
@@ -648,7 +682,7 @@ class WishListViewSet(viewsets.ModelViewSet):
                 'in_wishlist': False,
                 'product_slug': product_slug
             })
-        except Product.DoesNotExist:
+        except (Product.DoesNotExist, Http404):
             return Response(
                 {'error': 'Product not found'},
                 status=status.HTTP_404_NOT_FOUND
@@ -794,8 +828,44 @@ class ReviewViewSet(viewsets.ModelViewSet):
 
         return queryset.order_by('-timestamp')
 
+    @staticmethod
+    def _save_with_integrity_guard(serializer, **save_kwargs):
+        """Turn a duplicate-review UNIQUE race into a 400 instead of a 500.
+
+        The serializer's exists() check can pass and then lose the race to a
+        concurrent insert, so the database constraint is the real backstop.
+        After the savepoint rolls back, only report a duplicate when one
+        actually exists for (product, reviewer); any other integrity failure
+        is logged and re-raised unchanged.
+        """
+        try:
+            with db_transaction.atomic():
+                serializer.save(**save_kwargs)
+        except IntegrityError:
+            instance = serializer.instance
+            product = serializer.validated_data.get('product')
+            reviewer = save_kwargs.get('reviewer')
+            if instance is not None:
+                product = product or instance.product
+                reviewer = reviewer or instance.reviewer
+            if product is not None and reviewer is not None:
+                duplicates = Review.objects.filter(
+                    product=product, reviewer=reviewer
+                )
+                if instance is not None:
+                    duplicates = duplicates.exclude(pk=instance.pk)
+                if duplicates.exists():
+                    raise ValidationError(
+                        {'error': 'You have already reviewed this product.'}
+                    )
+            logger.exception('Review save failed with an integrity error')
+            raise
+
     def perform_create(self, serializer):
-        serializer.save(reviewer=self.request.user)
+        self._save_with_integrity_guard(serializer, reviewer=self.request.user)
+
+    def perform_update(self, serializer):
+        self._save_with_integrity_guard(serializer)
 
 
 class SearchView(APIView):

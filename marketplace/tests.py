@@ -5,7 +5,11 @@ from django.db import IntegrityError, transaction
 from django.urls import reverse
 
 from marketplace.models import CartItem, WishList
-from marketplace.serializers_marketplace import WishListItemSerializer
+from marketplace.serializers_marketplace import (
+    ReviewSerializer,
+    WishListItemSerializer,
+)
+from marketplace.views_marketplace import ReviewViewSet
 from tests.factories import (
     CartFactory,
     CartItemFactory,
@@ -959,3 +963,278 @@ class TestCartAddItem:
 
         assert resp.status_code == 404
         assert not CartItem.objects.filter(cart=cart).exists()
+
+
+class TestWishlistMissingProduct:
+    """A missing product slug is a 404, not a 500."""
+
+    def test_check_missing_slug_returns_404(self, jwt_client_factory):
+        user = CustomUserFactory()
+
+        resp = jwt_client_factory(user).get(
+            '/api/marketplace/wishlist/does-not-exist/check/'
+        )
+
+        assert resp.status_code == 404
+
+    def test_add_missing_slug_returns_404(self, jwt_client_factory):
+        user = CustomUserFactory()
+
+        resp = jwt_client_factory(user).post(
+            '/api/marketplace/wishlist/does-not-exist/add/'
+        )
+
+        assert resp.status_code == 404
+
+    def test_remove_missing_slug_returns_404(self, jwt_client_factory):
+        user = CustomUserFactory()
+
+        resp = jwt_client_factory(user).post(
+            '/api/marketplace/wishlist/does-not-exist/remove/'
+        )
+
+        assert resp.status_code == 404
+
+
+class TestWishlistMalformedProductId:
+    """A non-integer product_id is a 400, not a 500."""
+
+    @pytest.mark.parametrize('product_id', ['abc', [1]])
+    def test_add_by_id_returns_400(self, jwt_client_factory, product_id):
+        user = CustomUserFactory()
+
+        resp = jwt_client_factory(user).post(
+            '/api/marketplace/wishlist/add/',
+            {'product_id': product_id},
+            format='json',
+        )
+
+        assert resp.status_code == 400
+
+    @pytest.mark.parametrize('product_id', ['abc', [1]])
+    def test_remove_by_id_returns_400(self, jwt_client_factory, product_id):
+        user = CustomUserFactory()
+
+        resp = jwt_client_factory(user).post(
+            '/api/marketplace/wishlist/remove/',
+            {'product_id': product_id},
+            format='json',
+        )
+
+        assert resp.status_code == 400
+
+
+class TestCartAddInvalidProductId:
+    """A malformed product_id is a 400, not a 500."""
+
+    @pytest.mark.parametrize('product_id', ['1 OR 1=1', [1]])
+    def test_malformed_product_id_returns_400(self, jwt_client_factory, product_id):
+        user = CustomUserFactory()
+
+        resp = jwt_client_factory(user).post(
+            '/api/marketplace/cart/add/',
+            {'product_id': product_id, 'quantity': 1},
+            format='json',
+        )
+
+        assert resp.status_code == 400
+
+
+class TestCartMalformedPayloads:
+    """Malformed ids and quantities are 400s, never 500s."""
+
+    @pytest.mark.parametrize('quantity', [[1], {'a': 1}])
+    def test_add_with_malformed_quantity_returns_400(
+        self, jwt_client_factory, quantity
+    ):
+        user = CustomUserFactory()
+        product = ProductFactory()
+
+        resp = jwt_client_factory(user).post(
+            '/api/marketplace/cart/add/',
+            {'product_id': product.id, 'quantity': quantity},
+            format='json',
+        )
+
+        assert resp.status_code == 400
+
+    @pytest.mark.parametrize('product', [[1], {'a': 1}])
+    def test_add_item_with_malformed_product_returns_400(
+        self, jwt_client_factory, product
+    ):
+        user = CustomUserFactory()
+        cart = CartFactory(user=user)
+
+        resp = jwt_client_factory(user).post(
+            f'/api/marketplace/cart/{cart.id}/add/',
+            {'product': product, 'quantity': 1},
+            format='json',
+        )
+
+        assert resp.status_code == 400
+
+    def test_add_item_with_malformed_quantity_returns_400(
+        self, jwt_client_factory
+    ):
+        user = CustomUserFactory()
+        cart = CartFactory(user=user)
+        product = ProductFactory(stock=5)
+
+        resp = jwt_client_factory(user).post(
+            f'/api/marketplace/cart/{cart.id}/add/',
+            {'product': product.id, 'quantity': [1]},
+            format='json',
+        )
+
+        assert resp.status_code == 400
+
+    @pytest.mark.parametrize('product_id', ['abc', [1]])
+    def test_update_quantity_with_malformed_product_returns_400(
+        self, jwt_client_factory, product_id
+    ):
+        user = CustomUserFactory()
+        CartFactory(user=user)
+
+        resp = jwt_client_factory(user).post(
+            '/api/marketplace/cart/update-quantity/',
+            {'product_id': product_id, 'quantity': 2},
+            format='json',
+        )
+
+        assert resp.status_code == 400
+
+    def test_update_quantity_with_malformed_quantity_returns_400(
+        self, jwt_client_factory
+    ):
+        user = CustomUserFactory()
+        product = ProductFactory()
+
+        resp = jwt_client_factory(user).post(
+            '/api/marketplace/cart/update-quantity/',
+            {'product_id': product.id, 'quantity': [1]},
+            format='json',
+        )
+
+        assert resp.status_code == 400
+
+
+class TestReviewRules:
+    """One review per buyer per product; sellers cannot review their own."""
+
+    URL = '/api/marketplace/reviews/'
+
+    def _post(self, client, product, rating=5):
+        return client.post(
+            self.URL,
+            {'product': product.id, 'rating': rating},
+            format='json',
+        )
+
+    def test_second_review_by_same_buyer_returns_400(self, jwt_client_factory):
+        user = CustomUserFactory()
+        product = ProductFactory()
+        client = jwt_client_factory(user)
+
+        first = self._post(client, product)
+        second = self._post(client, product, rating=4)
+
+        assert first.status_code == 201
+        assert second.status_code == 400
+        assert 'already reviewed' in str(second.json())
+
+    def test_seller_cannot_review_own_product(self, jwt_client_factory):
+        product = ProductFactory()
+        seller = product.student.user
+
+        resp = self._post(jwt_client_factory(seller), product)
+
+        assert resp.status_code == 400
+        assert 'own product' in str(resp.json())
+
+    def test_other_buyer_can_review(self, jwt_client_factory):
+        product = ProductFactory()
+        buyer = CustomUserFactory()
+
+        resp = self._post(jwt_client_factory(buyer), product)
+
+        assert resp.status_code == 201
+
+    def test_patch_onto_already_reviewed_product_returns_400(
+        self, jwt_client_factory
+    ):
+        user = CustomUserFactory()
+        first = ProductFactory()
+        second = ProductFactory()
+        ReviewFactory(product=second, reviewer=user)
+        review = ReviewFactory(product=first, reviewer=user)
+
+        resp = jwt_client_factory(user).patch(
+            f'{self.URL}{review.id}/',
+            {'product': second.id},
+            format='json',
+        )
+
+        assert resp.status_code == 400
+        review.refresh_from_db()
+        assert review.product_id == first.id
+
+    def test_patch_onto_own_product_returns_400(self, jwt_client_factory):
+        product = ProductFactory()
+        seller = product.student.user
+        review = ReviewFactory(reviewer=seller)
+
+        resp = jwt_client_factory(seller).patch(
+            f'{self.URL}{review.id}/',
+            {'product': product.id},
+            format='json',
+        )
+
+        assert resp.status_code == 400
+        review.refresh_from_db()
+        assert review.product_id != product.id
+
+    def test_create_race_on_unique_constraint_returns_400(
+        self, jwt_client_factory, monkeypatch
+    ):
+        user = CustomUserFactory()
+        product = ProductFactory()
+        ReviewFactory(product=product, reviewer=user)
+        # Simulate the TOCTOU window: the pre-save check passes, then the
+        # insert collides with the UNIQUE constraint.
+        monkeypatch.setattr(
+            ReviewSerializer, 'validate', lambda self, attrs: attrs
+        )
+
+        resp = self._post(jwt_client_factory(user), product)
+
+        assert resp.status_code == 400
+
+    def test_patch_race_on_unique_constraint_returns_400(
+        self, jwt_client_factory, monkeypatch
+    ):
+        user = CustomUserFactory()
+        first = ProductFactory()
+        second = ProductFactory()
+        ReviewFactory(product=second, reviewer=user)
+        review = ReviewFactory(product=first, reviewer=user)
+        monkeypatch.setattr(
+            ReviewSerializer, 'validate', lambda self, attrs: attrs
+        )
+
+        resp = jwt_client_factory(user).patch(
+            f'{self.URL}{review.id}/',
+            {'product': second.id},
+            format='json',
+        )
+
+        assert resp.status_code == 400
+
+    def test_non_duplicate_integrity_error_is_not_mislabelled(self):
+        product = ProductFactory()
+        # No reviewer: save() violates NOT NULL, which has nothing to do
+        # with the duplicate-review rule.
+        serializer = ReviewSerializer(data={'product': product.id, 'rating': 5})
+        assert serializer.is_valid(), serializer.errors
+
+        with pytest.raises(IntegrityError):
+            ReviewViewSet._save_with_integrity_guard(serializer)
