@@ -14,7 +14,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from users.pagination import StandardPagination
-from users.permissions import TwoFactorVerified
+from users.permissions import TwoFactorVerified, is_admin_user
 
 from .models import Order, Refund
 from .serializers import (
@@ -122,11 +122,7 @@ class OrderViewSet(viewsets.ModelViewSet):
         # customers page sends ?user=<id>); everyone else is scoped to their
         # own orders.
         requested_user = params.get('user')
-        is_admin = (
-            self.request.user.is_staff
-            or getattr(self.request.user, 'user_type', None) == 'admin'
-        )
-        if requested_user and is_admin:
+        if requested_user and is_admin_user(self.request.user):
             try:
                 requested_uuid = uuid.UUID(str(requested_user))
             except (TypeError, ValueError):

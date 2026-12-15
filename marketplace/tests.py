@@ -842,6 +842,40 @@ class TestTextbookSearchOrdering:
         assert self._titles(resp) == ['One']
 
 
+class TestTextbookOwnerChecks:
+    def test_role_admin_without_staff_can_update_any_textbook(self, jwt_client_factory):
+        product = ProductFactory(
+            isbn='9780000000123', is_active=True, is_draft=False
+        )
+        admin = CustomUserFactory(user_type='admin', is_staff=False)
+
+        resp = jwt_client_factory(admin).patch(
+            f'/api/marketplace/textbooks/{product.isbn}/',
+            {'title': 'Renamed by admin'},
+            content_type='application/json',
+        )
+
+        assert resp.status_code == 200
+        product.refresh_from_db()
+        assert product.title == 'Renamed by admin'
+
+    def test_student_cannot_update_another_sellers_textbook(self, jwt_client_factory):
+        product = ProductFactory(
+            isbn='9780000000124', is_active=True, is_draft=False
+        )
+        other = CustomUserFactory(user_type='student')
+
+        resp = jwt_client_factory(other).patch(
+            f'/api/marketplace/textbooks/{product.isbn}/',
+            {'title': 'Hijacked'},
+            content_type='application/json',
+        )
+
+        assert resp.status_code in (403, 404)
+        product.refresh_from_db()
+        assert product.title != 'Hijacked'
+
+
 class TestCartAddItem:
     def _url(self, cart):
         return f'/api/marketplace/cart/{cart.id}/add/'

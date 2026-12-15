@@ -15,12 +15,12 @@ from rest_framework.decorators import (
     permission_classes,
     throttle_classes,
 )
-from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.throttling import SimpleRateThrottle
 
 from orders.models import Order, Refund
-from users.permissions import TwoFactorVerified
+from users.permissions import IsAppAdmin, TwoFactorVerified
 
 from .models import PaymentAuditLog, Transaction
 from .mpesa import MpesaClient, reversal_status_from_result
@@ -893,7 +893,7 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
         methods=['post'],
         # Overriding the viewset permissions must not drop the per-login
         # 2FA check: a refund moves money out of the merchant account.
-        permission_classes=[IsAdminUser, TwoFactorVerified],
+        permission_classes=[IsAppAdmin, TwoFactorVerified],
     )
     def refund(self, request, transaction_id=None):
         # Staff can refund any transaction, so do not scope this to the
