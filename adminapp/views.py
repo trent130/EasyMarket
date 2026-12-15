@@ -52,6 +52,19 @@ from .serializers import (
 CustomUser = get_user_model()
 
 
+def _parse_pagination(request, default_page_size=20):
+    """Parse page/page_size query params, clamping them to safe values.
+
+    Returns (page, page_size), or None when either value is not an integer.
+    """
+    try:
+        page = int(request.GET.get('page', 1))
+        page_size = int(request.GET.get('page_size', default_page_size))
+    except (TypeError, ValueError):
+        return None
+    return max(page, 1), max(page_size, 1)
+
+
 def is_staff_or_admin(user):
     return (
         user.is_authenticated
@@ -639,14 +652,13 @@ def admin_products_list(request):
             )
 
         # Pagination
-        try:
-            page = int(request.GET.get('page', 1))
-            page_size = int(request.GET.get('page_size', 20))
-        except (TypeError, ValueError):
+        pagination = _parse_pagination(request)
+        if pagination is None:
             return Response(
                 {'error': 'Invalid page or page_size'},
                 status=status.HTTP_400_BAD_REQUEST
             )
+        page, page_size = pagination
 
         paginator = Paginator(queryset, page_size)
         products_page = paginator.get_page(page)
@@ -734,8 +746,13 @@ def admin_orders_list(request):
             queryset = queryset.filter(created_at__date__lte=end_date)
 
         # Pagination
-        page = int(request.GET.get('page', 1))
-        page_size = int(request.GET.get('page_size', 20))
+        pagination = _parse_pagination(request)
+        if pagination is None:
+            return Response(
+                {'error': 'Invalid page or page_size'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        page, page_size = pagination
 
         paginator = Paginator(queryset, page_size)
         orders_page = paginator.get_page(page)
@@ -768,8 +785,13 @@ def verification_requests_list(request):
             queryset = queryset.filter(status=request_status)
 
         # Pagination
-        page = int(request.GET.get('page', 1))
-        page_size = int(request.GET.get('page_size', 20))
+        pagination = _parse_pagination(request)
+        if pagination is None:
+            return Response(
+                {'error': 'Invalid page or page_size'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        page, page_size = pagination
 
         paginator = Paginator(queryset, page_size)
         requests_page = paginator.get_page(page)
@@ -872,8 +894,13 @@ def reports_list(request):
             queryset = queryset.filter(status=report_status)
 
         # Pagination
-        page = int(request.GET.get('page', 1))
-        page_size = int(request.GET.get('page_size', 20))
+        pagination = _parse_pagination(request)
+        if pagination is None:
+            return Response(
+                {'error': 'Invalid page or page_size'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        page, page_size = pagination
 
         paginator = Paginator(queryset, page_size)
         reports_page = paginator.get_page(page)
@@ -998,8 +1025,13 @@ def audit_logs_list(request):
             queryset = queryset.filter(timestamp__date__lte=end_date)
 
         # Pagination
-        page = int(request.GET.get('page', 1))
-        page_size = int(request.GET.get('page_size', 50))
+        pagination = _parse_pagination(request, default_page_size=50)
+        if pagination is None:
+            return Response(
+                {'error': 'Invalid page or page_size'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        page, page_size = pagination
 
         paginator = Paginator(queryset, page_size)
         logs_page = paginator.get_page(page)

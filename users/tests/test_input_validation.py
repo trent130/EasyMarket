@@ -172,6 +172,41 @@ class TestUserSettingsPatchValidation:
         assert resp.status_code == 200
         assert UserPreferences.objects.get(user=user).dark_mode is True
 
+    def test_false_string_is_stored_as_false(self, client):
+        user = make_user()
+
+        resp = self._patch(client, user, {'dark_mode': 'false'})
+
+        assert resp.status_code == 200
+        assert UserPreferences.objects.get(user=user).dark_mode is False
+
+    def test_real_booleans_are_stored(self, client):
+        user = make_user()
+
+        resp = self._patch(
+            client, user, {'dark_mode': True, 'email_notifications': False}
+        )
+
+        assert resp.status_code == 200
+        prefs = UserPreferences.objects.get(user=user)
+        assert prefs.dark_mode is True
+        assert prefs.email_notifications is False
+
+    @pytest.mark.parametrize('payload', [
+        {'dark_mode': [1, 2]},
+        {'email_notifications': {'a': 1}},
+        {'dark_mode': None},
+    ])
+    def test_non_boolean_values_are_400(self, client, payload):
+        user = make_user()
+
+        resp = self._patch(client, user, payload)
+
+        assert resp.status_code == 400
+        prefs = UserPreferences.objects.get(user=user)
+        assert prefs.dark_mode is False
+        assert prefs.email_notifications is True
+
 
 # --- S3: signup email normalization, case-insensitive duplicates, throttle --
 

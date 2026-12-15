@@ -107,6 +107,23 @@ def test_invalid_admin_query_params_return_400(admin_api_client):
     ).status_code == 400
 
 
+@pytest.mark.parametrize('url,params', [
+    ('/api/admin/orders/', {'page_size': 'abc'}),
+    ('/api/admin/verifications/', {'page': 'abc'}),
+    ('/api/admin/reports/', {'page_size': 'abc'}),
+    ('/api/admin/audit-logs/', {'page_size': 'abc'}),
+])
+def test_malformed_pagination_returns_400(admin_api_client, url, params):
+    assert admin_api_client.get(url, params).status_code == 400
+
+
+@pytest.mark.parametrize('page_size', ['0', '-5'])
+def test_non_positive_page_size_is_clamped(admin_api_client, page_size):
+    resp = admin_api_client.get('/api/admin/products/', {'page_size': page_size})
+
+    assert resp.status_code == 200
+
+
 # B9: the HTML admin pages must render for staff and stay closed to others.
 
 def test_staff_html_admin_pages_render(client):
@@ -147,3 +164,21 @@ def test_non_staff_html_admin_pages_are_denied(client):
     ]
     for url in urls:
         assert client.get(url).status_code in (302, 403), url
+
+
+# WI-9: assign_role must offer existing groups and assign the chosen one.
+
+def test_assign_role_assigns_existing_group(client):
+    staff = CustomUserFactory(is_staff=True)
+    target = CustomUserFactory()
+    Group.objects.create(name='support')
+    client.force_login(staff)
+
+    resp = client.post(
+        f'/api/admin/web/users/{target.id}/assign_role/',
+        {'role': 'support'},
+    )
+
+    assert resp.status_code == 302
+    assert list(target.groups.values_list('name', flat=True)) == ['support']
+
