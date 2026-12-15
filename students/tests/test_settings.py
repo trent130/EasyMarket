@@ -17,6 +17,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent.parent
 # the developer's shell or CI environment.
 _SETTINGS_ENV = {
     'SECRET_KEY',
+    'JWT_SIGNING_KEY',
     'DEBUG',
     'ALLOWED_HOSTS',
     'FRONTEND_URL',
@@ -43,9 +44,14 @@ _SETTINGS_ENV = {
 _STRONG_SECRET_KEY = (
     'pytest-strong-secret-key-0123456789-abcdefghijklmnopqrstuvwxyz-ABCDEFGHIJ'
 )
+# JWT signing has its own key and must never reuse SECRET_KEY.
+_STRONG_JWT_SIGNING_KEY = (
+    'pytest-strong-jwt-signing-key-0123456789-abcdefghijklmnopqrstuvwxyz-ABCDEFGHIJ'
+)
 
 _PRODUCTION_ENV = {
     'SECRET_KEY': _STRONG_SECRET_KEY,
+    'JWT_SIGNING_KEY': _STRONG_JWT_SIGNING_KEY,
     'DEBUG': 'False',
     'ALLOWED_HOSTS': 'example.com',
     'FRONTEND_URL': 'https://frontend.example.com',
@@ -57,6 +63,14 @@ _PRODUCTION_ENV = {
     'MPESA_CONSUMER_KEY': 'test-consumer-key',
     'MPESA_CONSUMER_SECRET': 'test-consumer-secret',
     'MPESA_PASSKEY': 'test-passkey',
+}
+
+# Development-mode baseline: only the production strength rules are relaxed,
+# the JWT signing key is validated in DEBUG too.
+_DEBUG_ENV = {
+    'SECRET_KEY': 'test',
+    'JWT_SIGNING_KEY': _STRONG_JWT_SIGNING_KEY,
+    'DEBUG': 'True',
 }
 
 
@@ -92,13 +106,59 @@ def _assert_fails(tmp_path, overrides, message):
 
 
 def test_debug_boots_with_minimal_env(tmp_path):
-    _assert_boots(tmp_path, {'SECRET_KEY': 'test', 'DEBUG': 'True'})
+    _assert_boots(tmp_path, _DEBUG_ENV)
 
 
-def test_debug_boots_with_the_checked_in_dev_secret(tmp_path):
-    # .env ships SECRET_KEY=change_me with DEBUG=True: weak keys are a
-    # production problem only, local development keeps working.
-    _assert_boots(tmp_path, {'SECRET_KEY': 'change_me', 'DEBUG': 'True'})
+@pytest.mark.parametrize(
+    'secret_key',
+    [
+        'change_me',
+        'django-insecure-change-me-in-production',
+        'your-secret-key-here-generate-with-python-secrets',
+    ],
+)
+def test_debug_rejects_known_default_secret_keys(tmp_path, secret_key):
+    # DEBUG only relaxes the strength rules: a publicly known key is refused
+    # in every mode, so it can never sign sessions or tokens.
+    overrides = {**_DEBUG_ENV, 'SECRET_KEY': secret_key}
+    _assert_fails(tmp_path, overrides, 'SECRET_KEY must not be a known default value')
+
+
+@pytest.mark.parametrize(
+    'jwt_signing_key, message',
+    [
+        ('short-key', 'JWT_SIGNING_KEY must be at least 50 characters'),
+        ('a' * 50, 'JWT_SIGNING_KEY must contain at least 5 unique characters'),
+        ('change_me', 'JWT_SIGNING_KEY must not be a known default value'),
+        (_STRONG_SECRET_KEY, 'JWT_SIGNING_KEY must differ from SECRET_KEY'),
+    ],
+)
+def test_rejects_weak_jwt_signing_keys(tmp_path, jwt_signing_key, message):
+    overrides = {**_PRODUCTION_ENV, 'JWT_SIGNING_KEY': jwt_signing_key}
+    _assert_fails(tmp_path, overrides, message)
+
+
+def test_jwt_signing_key_is_required_even_in_debug(tmp_path):
+    overrides = dict(_DEBUG_ENV)
+    del overrides['JWT_SIGNING_KEY']
+    _assert_fails(tmp_path, overrides, 'JWT_SIGNING_KEY must be set')
+
+
+def test_jwt_signing_key_is_validated_even_in_debug(tmp_path):
+    overrides = {**_DEBUG_ENV, 'JWT_SIGNING_KEY': 'change_me'}
+    _assert_fails(
+        tmp_path, overrides, 'JWT_SIGNING_KEY must not be a known default value'
+    )
+
+
+def test_simple_jwt_signing_key_is_dedicated(tmp_path):
+    code = (
+        'import students.settings as s\n'
+        f'assert s.SIMPLE_JWT["SIGNING_KEY"] == {_STRONG_JWT_SIGNING_KEY!r}\n'
+        'assert s.SIMPLE_JWT["SIGNING_KEY"] != s.SECRET_KEY\n'
+    )
+    result = _run_settings_code(tmp_path, _PRODUCTION_ENV, code)
+    assert result.returncode == 0, result.stderr
 
 
 def test_production_boots_with_full_env(tmp_path):
@@ -127,6 +187,7 @@ def test_production_rejects_weak_secret_keys(tmp_path, secret_key, message):
     [
         ('ALLOWED_HOSTS', 'ALLOWED_HOSTS must be set'),
         ('SECRET_KEY', 'SECRET_KEY must be set'),
+        ('JWT_SIGNING_KEY', 'JWT_SIGNING_KEY must be set'),
         ('FRONTEND_URL', 'FRONTEND_URL must be set'),
         ('CORS_ALLOWED_ORIGINS', 'CORS_ALLOWED_ORIGINS must be set'),
         ('DB_NAME', 'DB_NAME must be set'),
@@ -163,7 +224,7 @@ def test_empty_mpesa_environment_fails_even_in_debug(tmp_path):
     # Empty used to mean production endpoints; it is now rejected.
     _assert_fails(
         tmp_path,
-        {'SECRET_KEY': 'test', 'DEBUG': 'True', 'MPESA_ENVIRONMENT': ''},
+        {**_DEBUG_ENV, 'MPESA_ENVIRONMENT': ''},
         "MPESA_ENVIRONMENT must be explicitly 'sandbox' or 'production'",
     )
 
@@ -196,22 +257,18 @@ def _social_links(tmp_path, overrides):
 
 
 def test_social_links_default_to_empty(tmp_path):
-    assert _social_links(tmp_path, {'SECRET_KEY': 'test', 'DEBUG': 'True'}) == {}
+    assert _social_links(tmp_path, _DEBUG_ENV) == {}
 
 
 def test_social_links_can_come_from_env(tmp_path):
     links = {'github': 'https://github.com/acme'}
-    overrides = {
-        'SECRET_KEY': 'test',
-        'DEBUG': 'True',
-        'SOCIAL_LINKS': json.dumps(links),
-    }
+    overrides = {**_DEBUG_ENV, 'SOCIAL_LINKS': json.dumps(links)}
     assert _social_links(tmp_path, overrides) == links
 
 
 @pytest.mark.parametrize('value', ['not-json', '["https://example.com"]'])
 def test_social_links_must_be_a_json_object(tmp_path, value):
-    overrides = {'SECRET_KEY': 'test', 'DEBUG': 'True', 'SOCIAL_LINKS': value}
+    overrides = {**_DEBUG_ENV, 'SOCIAL_LINKS': value}
     _assert_fails(tmp_path, overrides, 'SOCIAL_LINKS must be')
 
 
@@ -250,9 +307,11 @@ def _parse_env_file(path):
 
 
 def test_dev_env_example_stays_bootable(tmp_path):
-    # README step: copy .env.example and replace the SECRET_KEY placeholder.
+    # README step: copy .env.example and replace the SECRET_KEY and
+    # JWT_SIGNING_KEY placeholders.
     values = _parse_env_file(BASE_DIR / '.env.example')
     values['SECRET_KEY'] = 'dev-secret'
+    values['JWT_SIGNING_KEY'] = _STRONG_JWT_SIGNING_KEY
     assert values['DEBUG'] == 'True'
     _assert_boots(tmp_path, values)
 
@@ -263,6 +322,7 @@ def test_production_env_example_is_complete(tmp_path):
     values = _parse_env_file(BASE_DIR / '.env.production.example')
     values.update({
         'SECRET_KEY': _STRONG_SECRET_KEY,
+        'JWT_SIGNING_KEY': _STRONG_JWT_SIGNING_KEY,
         'MPESA_CONSUMER_KEY': 'prod-consumer-key',
         'MPESA_CONSUMER_SECRET': 'prod-consumer-secret',
         'MPESA_PASSKEY': 'prod-passkey',
