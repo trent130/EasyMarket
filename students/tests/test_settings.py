@@ -36,6 +36,7 @@ _SETTINGS_ENV = {
     'MPESA_CONSUMER_KEY',
     'MPESA_CONSUMER_SECRET',
     'MPESA_PASSKEY',
+    'MPESA_INITIATOR_SECURITY_CREDENTIALS',
     'TWO_FACTOR_ENCRYPTION_KEY',
     'SOCIAL_LINKS',
 }
@@ -63,6 +64,7 @@ _PRODUCTION_ENV = {
     'MPESA_CONSUMER_KEY': 'test-consumer-key',
     'MPESA_CONSUMER_SECRET': 'test-consumer-secret',
     'MPESA_PASSKEY': 'test-passkey',
+    'MPESA_INITIATOR_SECURITY_CREDENTIALS': 'test-initiator-security-credential',
 }
 
 # Development-mode baseline: only the production strength rules are relaxed,
@@ -196,6 +198,7 @@ def test_production_rejects_weak_secret_keys(tmp_path, secret_key, message):
         ('MPESA_CONSUMER_KEY', 'M-Pesa is not configured'),
         ('MPESA_CONSUMER_SECRET', 'M-Pesa is not configured'),
         ('MPESA_PASSKEY', 'M-Pesa is not configured'),
+        ('MPESA_INITIATOR_SECURITY_CREDENTIALS', 'M-Pesa is not configured'),
         ('MPESA_ENVIRONMENT', "MPESA_ENVIRONMENT must be explicitly 'sandbox' or 'production'"),
     ],
 )
@@ -208,6 +211,18 @@ def test_production_requires_env(tmp_path, missing, message):
 def test_production_requires_https_payment_host(tmp_path):
     overrides = {**_PRODUCTION_ENV, 'PAYMENT_HOST': 'http://easymarket.example.com'}
     _assert_fails(tmp_path, overrides, 'PAYMENT_HOST must use HTTPS')
+
+
+@pytest.mark.parametrize('value', ['', '   '])
+def test_production_rejects_empty_mpesa_initiator_credentials(tmp_path, value):
+    # Present but blank is the same failure as missing: never boot production
+    # with an empty credential.
+    overrides = {**_PRODUCTION_ENV, 'MPESA_INITIATOR_SECURITY_CREDENTIALS': value}
+    _assert_fails(
+        tmp_path,
+        overrides,
+        'MPESA_INITIATOR_SECURITY_CREDENTIALS must be set when DEBUG=False',
+    )
 
 
 @pytest.mark.parametrize('environment', ['', 'staging', 'prod'])
@@ -326,6 +341,7 @@ def test_production_env_example_is_complete(tmp_path):
         'MPESA_CONSUMER_KEY': 'prod-consumer-key',
         'MPESA_CONSUMER_SECRET': 'prod-consumer-secret',
         'MPESA_PASSKEY': 'prod-passkey',
+        'MPESA_INITIATOR_SECURITY_CREDENTIALS': 'prod-initiator-security-credential',
     })
     assert values['DEBUG'] == 'False'
     _assert_boots(tmp_path, values)
