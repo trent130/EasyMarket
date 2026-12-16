@@ -5,11 +5,16 @@ from decimal import Decimal
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
-from django.db import models
+from django.db import IntegrityError, models
+from django.db import transaction as db_transaction
 from django.db.models import F
 from django.utils import timezone
 
 logger = logging.getLogger(__name__)
+
+# A refund in one of these states is still "open": the money has not been
+# decided yet. At most one open refund may exist per order.
+OPEN_REFUND_STATUSES = ('pending', 'approved')
 
 
 class ShippingAddress(models.Model):
@@ -86,7 +91,16 @@ class Order(models.Model):
 
     @property
     def can_request_refund(self):
-        return self.status == 'delivered' and self.is_paid
+        if self.status != 'delivered' or not self.is_paid:
+            return False
+        if Refund.objects.filter(
+            order=self, status__in=OPEN_REFUND_STATUSES
+        ).exists():
+            return False
+        # A completed reversal can leave the order paid and delivered (a
+        # refund_required charge, or a partial refund); the transaction is
+        # then the source of truth that the money already went back.
+        return not self.transactions.filter(status='refunded').exists()
 
     def send_cancellation_notification(self):
         pass
@@ -97,8 +111,37 @@ class Order(models.Model):
     def generate_invoice(self):
         return b'PDF content'
 
+    def open_refund_request(self):
+        """The order's pending or approved refund, if any."""
+        return (
+            Refund.objects
+            .filter(order=self, status__in=OPEN_REFUND_STATUSES)
+            .order_by('created_at', 'id')
+            .first()
+        )
+
+    def get_or_create_refund_request(self, reason):
+        """Return ``(refund, created)`` for the order's single open request.
+
+        Concurrent callers race on the insert; the partial unique constraint
+        on Refund lets exactly one win and the loser resolves to the winner's
+        row instead of creating a duplicate.
+        """
+        existing = self.open_refund_request()
+        if existing is not None:
+            return existing, False
+        try:
+            with db_transaction.atomic():
+                return Refund.objects.create(order=self, reason=reason), True
+        except IntegrityError:
+            refund = self.open_refund_request()
+            if refund is None:
+                raise
+            return refund, False
+
     def create_refund_request(self, reason):
-        return Refund.objects.create(order=self, reason=reason)
+        refund, _ = self.get_or_create_refund_request(reason)
+        return refund
 
     def release_reserved_stock(self):
         """Release the stock reserved for this order's items.
@@ -213,6 +256,18 @@ class Refund(models.Model):
     reason = models.TextField()
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
     created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            # One open refund per order, enforced by the database so two
+            # concurrent requests cannot both insert. Rejected and paid-out
+            # rows are outside the condition and may accumulate as history.
+            models.UniqueConstraint(
+                fields=['order'],
+                condition=models.Q(status__in=OPEN_REFUND_STATUSES),
+                name='unique_open_refund_per_order',
+            ),
+        ]
 
     def __str__(self):
         return f'Refund for Order #{self.order_id} — {self.status}'
