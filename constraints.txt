@@ -30,7 +30,7 @@ djangorestframework_simplejwt==5.5.1
 django-widget-tweaks==1.6.0
 factory_boy==3.3.3
 Faker==40.69.0
-filelock==4.5.2
+filelock==4.5.3
 hyperlink==21.0.0
 idna==3.22
 Incremental==24.11.0
@@ -53,7 +53,7 @@ pycparser==3.12
 Pygments==2.21.0
 PyJWT==2.15.1
 pyOpenSSL==26.5.1
-PyOTP==2.12.4
+PyOTP==2.12.5
 pyparsing==3.3.3
 py-serializable==2.2.0
 pytest==9.2.0
