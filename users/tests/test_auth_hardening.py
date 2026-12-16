@@ -1357,6 +1357,90 @@ class TestSessionRevocation:
         assert resp.status_code == 401
 
 
+class TestTokenEndpointSessions:
+    """Pairs from the primary SPA login path are tracked and revocable."""
+
+    def _login(self, client, student):
+        resp = client.post(
+            '/api/users/auth/token/',
+            {'email': student.user.email, 'password': PASSWORD},
+            content_type='application/json',
+        )
+        assert resp.status_code == 200
+        return resp.json()
+
+    def test_token_endpoint_pair_is_listed_and_revocable(self, client):
+        student = make_student()
+        first = self._login(client, student)
+        first_jti = RefreshToken(first['refresh'])['jti']
+
+        # The issued pair is recorded and shows up as the current session.
+        listed = client.get(
+            '/api/users/auth/sessions/',
+            HTTP_X_REFRESH_TOKEN=first['refresh'],
+            HTTP_AUTHORIZATION=f"Bearer {first['access']}",
+        )
+        assert listed.status_code == 200
+        rows = listed.json()
+        assert len(rows) == 1
+        assert rows[0]['is_current'] is True
+
+        caller = self._login(client, student)
+        resp = client.delete(
+            '/api/users/auth/sessions/',
+            HTTP_X_REFRESH_TOKEN=caller['refresh'],
+            HTTP_AUTHORIZATION=f"Bearer {caller['access']}",
+        )
+
+        assert resp.status_code == 200
+        assert UserSession.objects.get(jti=first_jti).is_active is False
+        assert BlacklistedToken.objects.filter(token__jti=first_jti).exists()
+        refused = client.post(
+            '/api/users/auth/token/refresh/',
+            {'refresh': first['refresh']},
+            content_type='application/json',
+        )
+        assert refused.status_code == 401
+        # The caller's own pair keeps working.
+        kept = client.post(
+            '/api/users/auth/token/refresh/',
+            {'refresh': caller['refresh']},
+            content_type='application/json',
+        )
+        assert kept.status_code == 200
+
+    def test_token_endpoint_2fa_challenge_creates_no_session(self, client):
+        student = make_student(enable_2fa=True)
+
+        resp = client.post(
+            '/api/users/auth/token/',
+            {'email': student.user.email, 'password': PASSWORD},
+            content_type='application/json',
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()['requires_2fa'] is True
+        assert not UserSession.objects.filter(user=student.user).exists()
+
+    def test_bulk_termination_revokes_untracked_refresh_tokens(self, client):
+        student = make_student()
+        caller = self._login(client, student)
+        # A refresh token with no UserSession row must not survive either.
+        untracked = RefreshToken.for_user(student.user)
+
+        resp = client.delete(
+            '/api/users/auth/sessions/',
+            HTTP_X_REFRESH_TOKEN=caller['refresh'],
+            HTTP_AUTHORIZATION=f"Bearer {caller['access']}",
+        )
+
+        assert resp.status_code == 200
+        assert BlacklistedToken.objects.filter(token__jti=untracked['jti']).exists()
+        assert not BlacklistedToken.objects.filter(
+            token__jti=RefreshToken(caller['refresh'])['jti']
+        ).exists()
+
+
 # --- 7b. WebSocket auth shares the access-token revocation ------------------
 
 class TestWebsocketTokenRevocation:
