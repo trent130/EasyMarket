@@ -5,6 +5,7 @@ validation runs exactly as it would on a real deployment.
 """
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -39,6 +40,8 @@ _SETTINGS_ENV = {
     'MPESA_INITIATOR_SECURITY_CREDENTIALS',
     'TWO_FACTOR_ENCRYPTION_KEY',
     'SOCIAL_LINKS',
+    'EMAIL_HOST_USER',
+    'EMAIL_HOST_PASSWORD',
 }
 
 # A production-grade key: >= 50 characters and many unique characters.
@@ -310,6 +313,76 @@ def test_redis_is_best_effort_but_auth_cache_fails_closed(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
+_CONSOLE_EMAIL_BACKEND = 'django.core.mail.backends.console.EmailBackend'
+_SMTP_EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
+_EMAIL_CREDENTIALS = ('EMAIL_HOST_USER', 'EMAIL_HOST_PASSWORD')
+
+
+def _email_settings(tmp_path, overrides):
+    code = (
+        'import json\n'
+        'import students.settings as s\n'
+        'print(json.dumps({\n'
+        "    'backend': s.EMAIL_BACKEND,\n"
+        "    'user': s.EMAIL_HOST_USER,\n"
+        "    'password': s.EMAIL_HOST_PASSWORD,\n"
+        "    'host': getattr(s, 'EMAIL_HOST', None),\n"
+        "    'port': getattr(s, 'EMAIL_PORT', None),\n"
+        "    'use_tls': getattr(s, 'EMAIL_USE_TLS', None),\n"
+        '}))\n'
+    )
+    result = _run_settings_code(tmp_path, overrides, code)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def test_email_backend_is_console_without_credentials(tmp_path):
+    email = _email_settings(tmp_path, {'SECRET_KEY': 'test', 'DEBUG': 'True'})
+    assert email['backend'] == _CONSOLE_EMAIL_BACKEND
+    assert email['user'] is None
+    assert email['password'] is None
+    # Never SMTP with empty credentials: the SMTP host is only set when both
+    # credentials are present.
+    assert email['host'] is None
+
+
+@pytest.mark.parametrize('name', _EMAIL_CREDENTIALS)
+def test_email_backend_falls_back_to_console_with_partial_credentials(tmp_path, name):
+    email = _email_settings(
+        tmp_path, {'SECRET_KEY': 'test', 'DEBUG': 'True', name: 'only-one-set'}
+    )
+    assert email['backend'] == _CONSOLE_EMAIL_BACKEND
+    assert email['host'] is None
+
+
+def test_email_backend_falls_back_to_console_with_empty_credentials(tmp_path):
+    overrides = {
+        'SECRET_KEY': 'test',
+        'DEBUG': 'True',
+        'EMAIL_HOST_USER': '',
+        'EMAIL_HOST_PASSWORD': '',
+    }
+    email = _email_settings(tmp_path, overrides)
+    assert email['backend'] == _CONSOLE_EMAIL_BACKEND
+    assert email['host'] is None
+
+
+def test_email_backend_uses_smtp_when_both_credentials_are_set(tmp_path):
+    overrides = {
+        'SECRET_KEY': 'test',
+        'DEBUG': 'True',
+        'EMAIL_HOST_USER': 'sender@example.com',
+        'EMAIL_HOST_PASSWORD': 'test-app-password',
+    }
+    email = _email_settings(tmp_path, overrides)
+    assert email['backend'] == _SMTP_EMAIL_BACKEND
+    assert email['user'] == 'sender@example.com'
+    assert email['password'] == 'test-app-password'
+    assert email['host'] == 'smtp.gmail.com'
+    assert email['port'] == 587
+    assert email['use_tls'] is True
+
+
 def _parse_env_file(path):
     values = {}
     for line in path.read_text().splitlines():
@@ -345,3 +418,39 @@ def test_production_env_example_is_complete(tmp_path):
     })
     assert values['DEBUG'] == 'False'
     _assert_boots(tmp_path, values)
+
+
+# Guard against committed credentials coming back (see
+# docs/security/email-credential-rotation.md). Assignments of these names must
+# be environment reads; a quoted literal or any other expression fails.
+_EMAIL_CREDENTIAL_ASSIGNMENT = re.compile(
+    r'^\s*(?P<name>EMAIL_HOST_USER|EMAIL_HOST_PASSWORD)\s*=\s*(?P<value>.*)$'
+)
+_ENV_READ_PREFIXES = ('os.getenv(', 'os.environ.get(', 'os.environ[')
+
+
+def test_settings_read_email_credentials_from_the_environment_only():
+    settings_file = BASE_DIR / 'students' / 'settings.py'
+    offenders = []
+    env_reads = set()
+    for number, line in enumerate(
+        settings_file.read_text(encoding='utf-8').splitlines(), 1
+    ):
+        match = _EMAIL_CREDENTIAL_ASSIGNMENT.match(line)
+        if not match:
+            continue
+        if match.group('value').lstrip().startswith(_ENV_READ_PREFIXES):
+            env_reads.add(match.group('name'))
+        else:
+            offenders.append(f'{settings_file.name}:{number} ({match.group("name")})')
+    assert not offenders, 'email credentials must come from the env: ' + ', '.join(
+        offenders
+    )
+    assert env_reads == set(_EMAIL_CREDENTIALS)
+
+
+@pytest.mark.parametrize('template', ['.env.example', '.env.production.example'])
+def test_env_templates_never_ship_email_credentials(template):
+    values = _parse_env_file(BASE_DIR / template)
+    for name in _EMAIL_CREDENTIALS:
+        assert values.get(name, '') == '', f'{template} must keep {name} empty'
