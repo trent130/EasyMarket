@@ -331,6 +331,9 @@ def _email_settings(tmp_path, overrides):
         "    'use_tls': getattr(s, 'EMAIL_USE_TLS', None),\n"
         '}))\n'
     )
+    # JWT signing is required at boot; these cases only exercise email, so
+    # supply a valid key unless the caller overrides it.
+    overrides = {'JWT_SIGNING_KEY': _STRONG_JWT_SIGNING_KEY, **overrides}
     result = _run_settings_code(tmp_path, overrides, code)
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
