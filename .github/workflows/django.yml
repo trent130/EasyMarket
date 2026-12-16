@@ -11,8 +11,9 @@ jobs:
     # SQLite job: fast feedback on every push/PR.
     env:
       # Tests use SQLite and never contact external payment services.
-      # This value is intentionally ephemeral and must not be reused in deployments.
+      # These values are intentionally ephemeral and must not be reused in deployments.
       SECRET_KEY: ci-only-not-for-deployment
+      JWT_SIGNING_KEY: ci-only-jwt-signing-key-0123456789-abcdefghijklmnopqrstuvwxyz
       # The test client uses HTTP. Keep production's SSL redirect disabled here
       # so endpoint tests exercise application responses rather than redirects.
       DEBUG: "True"
@@ -59,6 +60,7 @@ jobs:
     # whole suite - including the payment/order tests that rely on row locks.
     env:
       SECRET_KEY: ci-only-not-for-deployment
+      JWT_SIGNING_KEY: ci-only-jwt-signing-key-0123456789-abcdefghijklmnopqrstuvwxyz
       DEBUG: "True"
       DB_NAME: easymarket
       DB_USER: easymarket_user

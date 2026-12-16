@@ -3,7 +3,8 @@
 The backend test suite runs on pytest + pytest-django.
 
 ```bash
-# Full suite (SQLite, no external services)
+# Full suite (SQLite, no external services; students/test_settings.py supplies
+# a test-only JWT_SIGNING_KEY)
 SECRET_KEY=test DEBUG=True python -m pytest
 
 # With coverage (threshold enforced in CI)
