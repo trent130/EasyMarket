@@ -895,6 +895,13 @@ class SearchView(APIView):
                     {'error': 'category must be an integer id'},
                     status=status.HTTP_400_BAD_REQUEST
                 )
+            # Category PKs are 32-bit signed integers (Django AutoField);
+            # larger values overflow the column in the ORM.
+            if not 1 <= category_id <= 2**31 - 1:
+                return Response(
+                    {'error': 'category must be a valid category id'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
             products = products.filter(category_id=category_id)
 
         if min_price:
