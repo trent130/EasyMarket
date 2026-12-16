@@ -15,10 +15,12 @@ RUN pip install --no-cache-dir -r requirements.txt -c constraints.txt
 
 COPY . .
 
-# collectstatic imports settings in production mode, so give the build step a
-# throwaway SECRET_KEY plus explicit fallback opt-ins. None of these values are
-# used at runtime: the container must be started with real configuration.
-RUN SECRET_KEY=build-only-collectstatic \
+# collectstatic imports settings in production mode, so give the build step
+# throwaway SECRET_KEY/JWT_SIGNING_KEY values plus explicit fallback opt-ins.
+# None of these values are used at runtime: the container must be started with
+# real configuration.
+RUN SECRET_KEY=build-only-collectstatic-secret-key-0123456789-abcdefghij \
+    JWT_SIGNING_KEY=build-only-jwt-signing-key-0123456789-abcdefghijklmnop \
     ALLOWED_HOSTS=localhost \
     FRONTEND_URL=http://localhost \
     CORS_ALLOWED_ORIGINS=http://localhost \

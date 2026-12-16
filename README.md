@@ -53,11 +53,11 @@ source easymarket/bin/activate
 uv pip install -r requirements.txt -r test-requirements.txt -c constraints.txt
 ```
 
-3. Create your local configuration and replace the placeholder `SECRET_KEY` with a random value:
+3. Create your local configuration and replace the `SECRET_KEY` and `JWT_SIGNING_KEY` placeholders with two different random values:
 
 ```bash
 cp .env.example .env
-python -c "import secrets; print(secrets.token_urlsafe(50))"
+python -c "import secrets; print(secrets.token_urlsafe(50))"  # run once per key
 ```
 
 The example ships `DEBUG=True`, which boots with SQLite and in-memory fallbacks. It is a development template - deployments start from `.env.production.example` instead (see [Running with Docker](#running-with-docker)).
@@ -117,7 +117,7 @@ docker build -t easymarket .
 docker run --env-file .env -p 8000:8000 easymarket
 ```
 
-With `DEBUG=False` the settings refuse to start unless the production configuration is complete: `SECRET_KEY`, `ALLOWED_HOSTS`, `FRONTEND_URL`, `CORS_ALLOWED_ORIGINS`, `DB_NAME` (PostgreSQL), `REDIS_HOST`, `PAYMENT_HOST` (must be HTTPS) and the M-Pesa configuration (`MPESA_ENVIRONMENT` set to `sandbox` or `production`, plus `MPESA_CONSUMER_KEY`, `MPESA_CONSUMER_SECRET` and `MPESA_PASSKEY`) must be set. `ALLOW_SQLITE=1` / `ALLOW_IN_MEMORY_CHANNEL_LAYER=1` are explicit opt-ins for the local-dev fallbacks and should not be used in production. Set `TRUSTED_PROXY_COUNT` when running behind a reverse proxy so `X-Forwarded-Proto` is trusted.
+`SECRET_KEY` and `JWT_SIGNING_KEY` are always required, must differ from each other and are rejected if they are known placeholders (DEBUG included). With `DEBUG=False` the settings refuse to start unless the production configuration is complete: `ALLOWED_HOSTS`, `FRONTEND_URL`, `CORS_ALLOWED_ORIGINS`, `DB_NAME` (PostgreSQL), `REDIS_HOST`, `PAYMENT_HOST` (must be HTTPS) and the M-Pesa configuration (`MPESA_ENVIRONMENT` set to `sandbox` or `production`, plus `MPESA_CONSUMER_KEY`, `MPESA_CONSUMER_SECRET` and `MPESA_PASSKEY`) must be set. `ALLOW_SQLITE=1` / `ALLOW_IN_MEMORY_CHANNEL_LAYER=1` are explicit opt-ins for the local-dev fallbacks and should not be used in production. Set `TRUSTED_PROXY_COUNT` when running behind a reverse proxy so `X-Forwarded-Proto` is trusted.
 
 The container exposes an unauthenticated `GET /healthz` endpoint that checks the database and the cache; the image declares a `HEALTHCHECK` against it, so `docker ps` shows the container as `healthy` once both dependencies answer.
 

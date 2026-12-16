@@ -152,7 +152,8 @@ TIME_ZONE = 'UTC'
 LANGUAGE_CODE = 'en-us'
 
 # Publicly known values that must never sign tokens for a real deployment.
-# 'change_me' is the checked-in dev .env value, so it stays usable in DEBUG.
+# They are rejected regardless of DEBUG: a stable local secret belongs in the
+# untracked .env file, not in the source tree.
 _LEGACY_SECRET_KEY_PLACEHOLDERS = {
     'django-insecure-change-me-in-production',
     'your-secret-key-here-generate-with-python-secrets',
@@ -162,11 +163,9 @@ _KNOWN_DEFAULT_SECRET_KEYS = _LEGACY_SECRET_KEY_PLACEHOLDERS | {'change_me'}
 _secret_key = os.getenv('SECRET_KEY', '').strip()
 if not _secret_key:
     raise ImproperlyConfigured('SECRET_KEY must be set')
+if _secret_key in _KNOWN_DEFAULT_SECRET_KEYS:
+    raise ImproperlyConfigured('SECRET_KEY must not be a known default value')
 if not DEBUG:
-    if _secret_key in _KNOWN_DEFAULT_SECRET_KEYS:
-        raise ImproperlyConfigured(
-            'SECRET_KEY must not be a known default value when DEBUG=False'
-        )
     if len(_secret_key) < 50:
         raise ImproperlyConfigured(
             'SECRET_KEY must be at least 50 characters when DEBUG=False '
@@ -176,8 +175,6 @@ if not DEBUG:
         raise ImproperlyConfigured(
             'SECRET_KEY must contain at least 5 unique characters when DEBUG=False'
         )
-elif _secret_key in _LEGACY_SECRET_KEY_PLACEHOLDERS:
-    raise ImproperlyConfigured('SECRET_KEY must be set to a non-default value')
 SECRET_KEY = _secret_key
 
 
@@ -384,8 +381,32 @@ REST_FRAMEWORK = {
     }
 }
 
+# JWT signing uses a dedicated key, never SECRET_KEY: a leaked dev default or
+# a session-key rotation must not be able to mint access tokens. Validated on
+# every boot, DEBUG included, so it can never silently fall back.
+_KNOWN_DEFAULT_JWT_SIGNING_KEYS = _KNOWN_DEFAULT_SECRET_KEYS | {
+    'your-jwt-signing-key-here-generate-with-python-secrets',
+}
+_jwt_signing_key = os.getenv('JWT_SIGNING_KEY', '').strip()
+if not _jwt_signing_key:
+    raise ImproperlyConfigured('JWT_SIGNING_KEY must be set')
+if _jwt_signing_key in _KNOWN_DEFAULT_JWT_SIGNING_KEYS:
+    raise ImproperlyConfigured('JWT_SIGNING_KEY must not be a known default value')
+if _jwt_signing_key == _secret_key:
+    raise ImproperlyConfigured('JWT_SIGNING_KEY must differ from SECRET_KEY')
+if len(_jwt_signing_key) < 50:
+    raise ImproperlyConfigured(
+        'JWT_SIGNING_KEY must be at least 50 characters '
+        f'(got {len(_jwt_signing_key)})'
+    )
+if len(set(_jwt_signing_key)) < 5:
+    raise ImproperlyConfigured(
+        'JWT_SIGNING_KEY must contain at least 5 unique characters'
+    )
+
 # JWT Settings
 SIMPLE_JWT = {
+    'SIGNING_KEY': _jwt_signing_key,
     'ACCESS_TOKEN_LIFETIME': timedelta(minutes=60),
     'REFRESH_TOKEN_LIFETIME': timedelta(days=1),
     'ROTATE_REFRESH_TOKENS': True,
