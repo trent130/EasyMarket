@@ -553,6 +553,22 @@ def _settlement_ids(locked, conversation_id='', originator_id=''):
     }
 
 
+def _reversal_callback_matches(transaction, callback_ids):
+    """True when an unauthenticated callback names the in-flight reversal.
+
+    The M-Pesa receipt is known to the payer (it is on their SMS), so it may
+    only locate a candidate claim, never prove a reversal. The conversation
+    ids are issued by Daraja for this reversal: at least one of them must be
+    echoed by the callback before anything is applied.
+    """
+    callback_ids = {str(value) for value in callback_ids if value}
+    claim_ids = {
+        transaction.reversal_conversation_id,
+        transaction.reversal_originator_conversation_id,
+    } - {'', None}
+    return bool(callback_ids and claim_ids and callback_ids & claim_ids)
+
+
 def _reversal_already_settled(transaction, callback_ids):
     """True when a reversal callback belongs to an earlier settled reversal.
 
@@ -1292,10 +1308,12 @@ def mpesa_reversal_callback(request):
     """Handle an M-Pesa reversal (refund) result callback.
 
     The result does not carry a CheckoutRequestID, so it must not be routed
-    through the STK handler. Because the callback is unauthenticated it is
-    only applied when its ConversationID and TransactionID match the
-    in-flight reversal and stored M-Pesa receipt of a ``refund_pending``
-    transaction.
+    through the STK handler. The callback is unauthenticated, so it only
+    locates a claim: its ConversationID (or OriginatorConversationID) must
+    match the Daraja-issued ids of the in-flight reversal, its TransactionID
+    must match the stored receipt, and a successful result is only applied
+    after the provider confirms the reversal. A rejected result reopens the
+    claim; a timeout or unconfirmed success keeps it for a later callback.
     """
     if not _callback_ip_allowed(request):
         logger.warning(
@@ -1369,6 +1387,7 @@ def mpesa_reversal_callback(request):
     # locks Order then Transaction, so the reverse could deadlock.
     order = transaction.order or _order_for_transaction(transaction)
     order_id = order.pk if order is not None else None
+    callback_ids = {conversation_id, originator_id}
     with db_transaction.atomic():
         locked_order = (
             Order.objects.select_for_update().filter(pk=order_id).first()
@@ -1378,12 +1397,22 @@ def mpesa_reversal_callback(request):
         locked = Transaction.objects.select_for_update().get(pk=transaction.pk)
         if locked.status != 'refund_pending':
             return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
+        # The callback is unauthenticated: it may locate a claim (even by
+        # receipt) but only the Daraja-issued ids of the in-flight reversal
+        # prove it belongs to that claim.
+        if not _reversal_callback_matches(locked, callback_ids):
+            logger.warning(
+                'Ignoring reversal callback %s/%s: it does not carry the '
+                'conversation id of the in-flight reversal for transaction %s',
+                conversation_id,
+                originator_id,
+                locked.transaction_id,
+            )
+            return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
         # Re-checked under the lock: a new claim may have started between the
         # lookup above and this lock, and a delayed callback for an earlier
         # reversal must never settle it (that would count it twice).
-        if _reversal_already_settled(
-            locked, {conversation_id, originator_id}
-        ):
+        if _reversal_already_settled(locked, callback_ids):
             logger.warning(
                 'Ignoring reversal callback %s/%s: it belongs to an earlier '
                 'reversal of transaction %s',
@@ -1422,26 +1451,7 @@ def mpesa_reversal_callback(request):
                 },
             )
             return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
-        if result_code == '0':
-            # The reversal callback carries no amount: accumulate what was
-            # claimed so partial refunds add up instead of resetting.
-            refunded_now = locked.refund_amount
-            if refunded_now is None:
-                refunded_now = locked.amount - locked.refunded_amount
-            _finalise_refund(
-                locked,
-                locked_order,
-                refunded_now,
-                source='reversal_callback',
-                details={
-                    **_settlement_ids(
-                        locked, conversation_id, originator_id
-                    ),
-                    'result_code': result_code,
-                    'matched_by': matched_by,
-                },
-            )
-        else:
+        if result_code != '0':
             # Reversal rejected: the payment remains valid.
             _reopen_refund(
                 locked,
@@ -1457,6 +1467,81 @@ def mpesa_reversal_callback(request):
                     'matched_by': matched_by,
                 },
             )
+            return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
+        settled = locked
+
+    # A success body is not proof of a reversal: Daraja must confirm it, the
+    # same way the STK callback resolves success through the provider. The
+    # query uses the stored receipt and conversation id, never body values,
+    # and runs outside the row lock (network I/O). Anything but a definitive
+    # "reversed" keeps the claim open so a later genuine failure callback can
+    # still be applied.
+    provider_status, provider_result = _query_reversal_status(settled)
+    if provider_status != 'reversed':
+        logger.warning(
+            'Reversal callback for transaction %s not confirmed by the '
+            'provider (status=%s); keeping the claim',
+            settled.transaction_id,
+            provider_status,
+        )
+        PaymentAuditLog.objects.create(
+            transaction=settled,
+            order=locked_order,
+            action='refund_unverified',
+            details={
+                **_settlement_ids(
+                    settled, conversation_id, originator_id
+                ),
+                'result_code': result_code,
+                'provider_status': provider_status,
+                'provider_message': _bounded_text(
+                    (provider_result or {}).get('message')
+                ),
+                'matched_by': matched_by,
+            },
+        )
+        return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
+
+    # The provider confirmed the reversal: settle exactly once. Re-validate
+    # under the lock because another callback or the reconcile command may
+    # have changed the claim while the provider was queried.
+    with db_transaction.atomic():
+        locked_order = (
+            Order.objects.select_for_update().filter(pk=order_id).first()
+            if order_id is not None
+            else None
+        )
+        locked = Transaction.objects.select_for_update().get(pk=transaction.pk)
+        if locked.status != 'refund_pending':
+            return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
+        if not _reversal_callback_matches(locked, callback_ids):
+            return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
+        if _reversal_already_settled(locked, callback_ids):
+            return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
+        if (
+            not locked.mpesa_receipt
+            or result_transaction_id != locked.mpesa_receipt
+        ):
+            return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
+        # The reversal callback carries no amount: accumulate what was
+        # claimed so partial refunds add up instead of resetting.
+        refunded_now = locked.refund_amount
+        if refunded_now is None:
+            refunded_now = locked.amount - locked.refunded_amount
+        _finalise_refund(
+            locked,
+            locked_order,
+            refunded_now,
+            source='reversal_callback',
+            details={
+                **_settlement_ids(
+                    locked, conversation_id, originator_id
+                ),
+                'result_code': result_code,
+                'matched_by': matched_by,
+                'provider_status': provider_status,
+            },
+        )
     return Response({'ResultCode': 0, 'ResultDesc': 'Accepted'})
 
 
