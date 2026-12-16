@@ -185,6 +185,36 @@ class TestConversationMessages:
         assert client.get(f'{_detail_url(conversation)}messages/').status_code == 404
 
 
+class TestConversationProductVisibility:
+    """Only publicly listed products can be attached to a conversation."""
+
+    def test_draft_product_is_not_attachable(self, jwt_client_factory):
+        me, other = CustomUserFactory(), CustomUserFactory()
+        draft = ProductFactory(is_draft=True)
+
+        resp = jwt_client_factory(me).post(
+            CONVERSATIONS_URL,
+            {'user_id': str(other.id), 'product_id': draft.id},
+            format='json',
+        )
+
+        assert resp.status_code == 404
+        assert Conversation.objects.count() == 0
+
+    def test_visible_product_is_attachable(self, jwt_client_factory):
+        me, other = CustomUserFactory(), CustomUserFactory()
+        product = ProductFactory()
+
+        resp = jwt_client_factory(me).post(
+            CONVERSATIONS_URL,
+            {'user_id': str(other.id), 'product_id': product.id},
+            format='json',
+        )
+
+        assert resp.status_code == 201
+        assert resp.json()['product']['id'] == product.id
+
+
 class TestConversationRead:
     def test_marks_only_the_other_side_messages_as_read(self, jwt_client_factory):
         me, other = CustomUserFactory(), CustomUserFactory()

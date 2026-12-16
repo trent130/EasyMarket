@@ -134,7 +134,7 @@ class CartViewSet(viewsets.ModelViewSet):
 
             # Get the product
             try:
-                product = Product.objects.get(id=product_id, is_active=True)
+                product = Product.objects.visible().get(id=product_id)
             except Product.DoesNotExist:
                 return Response(
                     {'error': 'Product not found'},
@@ -257,8 +257,8 @@ class CartViewSet(viewsets.ModelViewSet):
                 # get-or-create below is then race-free, and the unique
                 # constraint on (cart, product) is the final backstop.
                 try:
-                    product = Product.objects.select_for_update().get(
-                        id=product_id, is_active=True
+                    product = Product.objects.select_for_update().visible().get(
+                        id=product_id
                     )
                 except Product.DoesNotExist:
                     return Response(
@@ -383,8 +383,8 @@ class CartViewSet(viewsets.ModelViewSet):
                 # Lock product then cart line: the locked rows make the
                 # stock check and the quantity write one consistent step.
                 try:
-                    product = Product.objects.select_for_update().get(
-                        id=product_id, is_active=True
+                    product = Product.objects.select_for_update().visible().get(
+                        id=product_id
                     )
                 except Product.DoesNotExist:
                     return Response(
@@ -495,7 +495,7 @@ class WishListViewSet(viewsets.ModelViewSet):
 
             # Get product by ID
             try:
-                product = Product.objects.get(id=product_id, is_active=True)
+                product = Product.objects.visible().get(id=product_id)
             except Product.DoesNotExist:
                 return Response(
                     {'error': 'Product not found'},
@@ -539,7 +539,7 @@ class WishListViewSet(viewsets.ModelViewSet):
             wishlist, created = WishList.objects.get_or_create(user=request.user)
 
             # Get product by slug
-            product = get_object_or_404(Product, slug=product_slug, is_active=True)
+            product = get_object_or_404(Product.objects.visible(), slug=product_slug)
 
             # Check if product is already in wishlist
             if wishlist.products.filter(id=product.id).exists():
@@ -593,7 +593,7 @@ class WishListViewSet(viewsets.ModelViewSet):
 
             # Get product by ID
             try:
-                product = Product.objects.get(id=product_id, is_active=True)
+                product = Product.objects.visible().get(id=product_id)
             except Product.DoesNotExist:
                 return Response(
                     {'error': 'Product not found'},
@@ -630,7 +630,7 @@ class WishListViewSet(viewsets.ModelViewSet):
             wishlist = WishList.objects.get(user=request.user)
 
             # Get product by slug
-            product = get_object_or_404(Product, slug=product_slug, is_active=True)
+            product = get_object_or_404(Product.objects.visible(), slug=product_slug)
 
             # Remove product from wishlist
             wishlist.products.remove(product)
@@ -667,7 +667,7 @@ class WishListViewSet(viewsets.ModelViewSet):
             wishlist = WishList.objects.get(user=request.user)
 
             # Get product by slug
-            product = get_object_or_404(Product, slug=product_slug, is_active=True)
+            product = get_object_or_404(Product.objects.visible(), slug=product_slug)
 
             # Check if product is in wishlist
             is_in_wishlist = wishlist.products.filter(id=product.id).exists()
@@ -804,6 +804,7 @@ class ReviewViewSet(viewsets.ModelViewSet):
             queryset = Review.objects.filter(
                 product_id=product_id,
                 product__is_active=True,
+                product__is_draft=False,
             ).select_related('reviewer')
         else:
             queryset = Review.objects.filter(
