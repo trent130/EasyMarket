@@ -2,7 +2,8 @@ import logging
 import uuid
 from decimal import Decimal, InvalidOperation
 
-from django.db import IntegrityError, transaction as db_transaction
+from django.db import IntegrityError
+from django.db import transaction as db_transaction
 from django.db.models import Avg, Count, F, Prefetch, Q
 from django.http import Http404
 from django.shortcuts import get_object_or_404

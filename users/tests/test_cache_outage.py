@@ -130,6 +130,7 @@ class TestUtilitiesFailClosed:
         assert resp.status_code == 503
         assert not BlacklistedToken.objects.filter(token__jti=refresh['jti']).exists()
 
+    @pytest.mark.django_db(transaction=True)
     def test_websocket_auth_rejects_cleanly(self, cache_down):
         # A token-bearing WS handshake during an outage resolves to an
         # anonymous user (the consumer closes 4403) instead of raising

@@ -1538,8 +1538,14 @@ class TestTokenEndpointSessions:
 
 # --- 7b. WebSocket auth shares the access-token revocation ------------------
 
+@pytest.mark.django_db(transaction=True)
 class TestWebsocketTokenRevocation:
-    """The WS middleware honours the jti revocation recorded by logout."""
+    """The WS middleware honours the jti revocation recorded by logout.
+
+    ``transaction=True``: the ORM call runs in the async wrapper's thread with
+    its own connection, which cannot see a test wrapped in an open transaction
+    (PostgreSQL), so the test data must be committed.
+    """
 
     @staticmethod
     def _resolve_user(token):
