@@ -44,7 +44,7 @@ class ConversationViewSet(viewsets.ModelViewSet):
         product = None
         if product_id:
             try:
-                product = Product.objects.filter(pk=product_id).first()
+                product = Product.objects.visible().filter(pk=product_id).first()
             except (ValidationError, ValueError, TypeError):
                 return Response({'error': 'Invalid product_id'}, status=status.HTTP_400_BAD_REQUEST)
             if product is None:

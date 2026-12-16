@@ -61,6 +61,14 @@ class ReviewSerializer(serializers.ModelSerializer):
         user = getattr(request, 'user', None)
         if product is None or user is None or not user.is_authenticated:
             return attrs
+        # Drafts and inactive listings are not public: treat them like a
+        # missing product on create, and when a review is moved to one.
+        if (self.instance is None or 'product' in attrs) and not (
+            product.is_active and not product.is_draft
+        ):
+            raise serializers.ValidationError(
+                {'product': 'Product not found.'}
+            )
         if product.student.user_id == user.id:
             raise serializers.ValidationError(
                 {'error': 'You cannot review your own product.'}
@@ -196,7 +204,7 @@ class WishListSerializer(serializers.ModelSerializer):
         product_ids = validated_data.pop('product_ids', [])
         wishlist = WishList.objects.create(**validated_data)
         if product_ids:
-            products = Product.objects.filter(id__in=product_ids)
+            products = Product.objects.visible().filter(id__in=product_ids)
             wishlist.products.set(products)
         return wishlist
 
