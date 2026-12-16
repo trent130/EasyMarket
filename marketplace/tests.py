@@ -625,6 +625,55 @@ class TestSearchAPI:
             assert set(entry["seller"]) == {"id", "username"}
 
 
+class TestSearchCategoryValidation:
+    URL = "/api/marketplace/search/"
+
+    @pytest.mark.parametrize('category', [2**31, 10**30])
+    def test_out_of_range_category_returns_400(self, client, category):
+        user = CustomUserFactory()
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(user)
+        resp = client.get(
+            self.URL,
+            {"category": category},
+            HTTP_AUTHORIZATION=f"Bearer {token}"
+        )
+
+        assert resp.status_code == 400
+        body = resp.content.decode()
+        assert 'Traceback' not in body
+        assert 'OverflowError' not in body
+
+    def test_non_integer_category_returns_400(self, client):
+        user = CustomUserFactory()
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(user)
+        resp = client.get(
+            self.URL,
+            {"category": "not-a-number"},
+            HTTP_AUTHORIZATION=f"Bearer {token}"
+        )
+
+        assert resp.status_code == 400
+
+    def test_in_range_category_still_filters(self, client):
+        user = CustomUserFactory()
+        matching = CategoryFactory()
+        other = CategoryFactory()
+        ProductFactory(category=matching, title='Matching product')
+        ProductFactory(category=other, title='Other product')
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(user)
+        resp = client.get(
+            self.URL,
+            {"category": matching.id},
+            HTTP_AUTHORIZATION=f"Bearer {token}"
+        )
+
+        assert resp.status_code == 200
+        assert [item['title'] for item in resp.json()['products']] == ['Matching product']
+
+
 class TestReviewAPI:
     def test_create_review_requires_auth(self, client):
         resp = client.post("/api/marketplace/reviews/", {"rating": 5})
