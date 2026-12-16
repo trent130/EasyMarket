@@ -1,4 +1,9 @@
+from urllib.parse import unquote
+
 import pytest
+from django.urls import resolve
+
+from students.urls import serve_media
 
 pytestmark = pytest.mark.django_db
 
@@ -79,6 +84,10 @@ def test_public_product_image_served(client, media_root):
         "/media/product_images/../private/secret.txt",
         "/media/%2e%2e/media/private/secret.txt",
         "/media/../outside.txt",
+        # vuln-0004 PoC: %2F-encoded separators are unquoted only after URL
+        # resolution, so the view receives a literal ../ path.
+        "/media/%2e%2e%2fmedia%2fprivate%2fsecret.txt",
+        "/media/%2e%2e%2foutside.txt",
     ],
 )
 def test_traversal_cannot_escape_public_media(client, media_root, url):
@@ -87,6 +96,38 @@ def test_traversal_cannot_escape_public_media(client, media_root, url):
     assert response.status_code == 404
     assert b"TOP-SECRET-CONTENT" not in response.content
     assert b"OUTSIDE-CONTENT" not in response.content
+
+
+def test_encoded_slash_traversal_poc_is_closed(client, media_root):
+    """vuln-0004: /media/%2e%2e%2fmedia%2fprivate%2f... must not serve private files.
+
+    The request has to reach ``serve_media`` with the intact ``..`` segments
+    (otherwise a 404 would prove nothing), but the private file must never be
+    served, while public media keeps working and leaving MEDIA_ROOT is refused.
+    """
+    poc = "/media/%2e%2e%2fmedia%2fprivate%2fsecret.txt"
+
+    # What the WSGI layer passes on: %2F is decoded after URL resolution.
+    match = resolve(unquote(poc))
+    assert match.func is serve_media
+    assert match.kwargs["path"] == "../media/private/secret.txt"
+
+    response = client.get(poc, secure=True)
+    assert response.status_code == 404
+    assert b"TOP-SECRET-CONTENT" not in response.content
+
+    # Baseline: the direct private path is refused as well.
+    assert client.get("/media/private/secret.txt", secure=True).status_code == 404
+
+    # Control: public media is still served.
+    control = client.get("/media/product_images/pic.txt", secure=True)
+    assert control.status_code == 200
+    assert control["X-Content-Type-Options"] == "nosniff"
+
+    # Containment: a traversal that leaves MEDIA_ROOT is refused.
+    escape = client.get("/media/%2e%2e%2foutside.txt", secure=True)
+    assert escape.status_code == 404
+    assert b"OUTSIDE-CONTENT" not in escape.content
 
 
 def test_static_served_by_whitenoise_in_debug(client, settings):
