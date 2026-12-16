@@ -7,6 +7,7 @@ from django.http import Http404
 from django.urls import include, path, re_path
 from django.views.static import serve
 
+from users.admin_login import admin_login
 from users.middlewares import two_factor_session
 
 from .views import healthz
@@ -38,6 +39,8 @@ urlpatterns = [
         rf'^{_media_url_prefix}(?!{re.escape(_private_media_prefix)}/)(?P<path>.*)$',
         serve_media,
     ),
+    # Must precede admin.site.urls so the lockout-protected view wins.
+    path('admin/login/', admin_login),
     path('admin/', admin.site.urls),
     path('2fa/challenge/', two_factor_session.challenge, name='session_2fa_challenge'),
     path('api/', include('staticpages.urls')),
