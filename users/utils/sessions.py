@@ -2,6 +2,7 @@
 import math
 
 from django.utils import timezone
+from rest_framework_simplejwt.settings import api_settings as jwt_settings
 from rest_framework_simplejwt.token_blacklist.models import (
     BlacklistedToken,
     OutstandingToken,
@@ -14,6 +15,19 @@ from .security_cache import security_cache, security_cache_operation
 # here for its remaining lifetime. Only that token is affected: the user's
 # other sessions keep working.
 ACCESS_REVOKED_PREFIX = 'auth-access-revoked:'
+
+# Access tokens carry the id of the tracked session they were minted for (the
+# ``sid`` claim, copied from the refresh token), so terminating a session
+# revokes every one of them at once - including tokens minted by a refresh
+# that races the termination, and after refresh-token rotation.
+SESSION_REVOKED_PREFIX = 'auth-session-revoked:'
+# The entry must outlive the longest-lived access token that can carry the
+# sid: one may have been minted just before the session was terminated.
+SESSION_REVOCATION_MARGIN = 60
+
+
+def _session_revocation_ttl():
+    return int(jwt_settings.ACCESS_TOKEN_LIFETIME.total_seconds()) + SESSION_REVOCATION_MARGIN
 
 
 def _seconds_until(exp):
@@ -54,6 +68,28 @@ def is_access_token_revoked(jti):
         return False
     with security_cache_operation():
         return bool(security_cache().get(f'{ACCESS_REVOKED_PREFIX}{jti}'))
+
+
+def revoke_session_access(sid):
+    """Reject every access token of session ``sid`` until they all expire."""
+    if not sid:
+        return
+    with security_cache_operation():
+        security_cache().set(
+            f'{SESSION_REVOKED_PREFIX}{sid}', True, _session_revocation_ttl()
+        )
+
+
+def is_session_revoked(sid):
+    """Whether session ``sid`` was terminated.
+
+    Fails closed (``AuthBackendUnavailable``) when the cache is unreachable,
+    for the same reason as ``is_access_token_revoked``.
+    """
+    if not sid:
+        return False
+    with security_cache_operation():
+        return bool(security_cache().get(f'{SESSION_REVOKED_PREFIX}{sid}'))
 
 
 def blacklist_jti(jti):
