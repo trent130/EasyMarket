@@ -1,8 +1,12 @@
+import importlib
 from datetime import datetime
 from datetime import timezone as dt_timezone
 from decimal import Decimal
 
 import pytest
+from django.apps import apps as django_apps
+from django.db import IntegrityError, connection
+from django.db import transaction as db_transaction
 
 from marketplace.models import CartItem
 from orders.models import Order, Refund
@@ -55,6 +59,23 @@ class TestOrderModel:
     def test_cannot_request_refund_canceled(self):
         order = OrderFactory(status='canceled', payment_status=True)
         assert order.can_request_refund is False
+
+    def test_cannot_request_refund_while_a_refund_is_open(self):
+        order = OrderFactory(status='delivered', payment_status=True)
+        Refund.objects.create(order=order, reason='Defective item')
+        assert order.can_request_refund is False
+
+    def test_cannot_request_refund_after_the_refund_completed(self):
+        order = OrderFactory(status='delivered', payment_status=True)
+        TransactionFactory(user=order.user, order=order, status='refunded')
+        assert order.can_request_refund is False
+
+    def test_can_request_refund_after_a_rejected_refund(self):
+        order = OrderFactory(status='delivered', payment_status=True)
+        Refund.objects.create(
+            order=order, reason='Defective item', status='rejected'
+        )
+        assert order.can_request_refund is True
 
     def test_create_refund_request(self):
         order = OrderFactory(status='delivered', payment_status=True)
@@ -156,6 +177,43 @@ class TestRefund:
         order = OrderFactory()
         refund = Refund.objects.create(order=order, reason="Damaged")
         assert refund.status == 'pending'
+
+    def test_database_allows_only_one_open_refund_per_order(self):
+        order = OrderFactory()
+        Refund.objects.create(order=order, reason='First')
+
+        with pytest.raises(IntegrityError):
+            with db_transaction.atomic():
+                Refund.objects.create(order=order, reason='Second')
+
+    def test_rejected_refund_does_not_block_a_new_open_one(self):
+        order = OrderFactory()
+        Refund.objects.create(order=order, reason='First', status='rejected')
+
+        refund = Refund.objects.create(order=order, reason='Second')
+
+        assert refund.status == 'pending'
+
+    def test_get_or_create_resolves_a_lost_insert_race(self, monkeypatch):
+        order = OrderFactory()
+        winner = Refund.objects.create(order=order, reason='First')
+        real_open = Order.open_refund_request
+        reads = []
+
+        def stale_then_real(self):
+            # The losing request checked before the winner committed.
+            if not reads:
+                reads.append(self.pk)
+                return None
+            return real_open(self)
+
+        monkeypatch.setattr(Order, 'open_refund_request', stale_then_real)
+
+        refund, created = order.get_or_create_refund_request('Second')
+
+        assert refund.pk == winner.pk
+        assert created is False
+        assert Refund.objects.filter(order=order).count() == 1
 
 
 class TestOrderAPI:
@@ -977,3 +1035,105 @@ class TestOrderActions:
 
         assert resp.status_code == 400
         assert not Refund.objects.filter(order=order).exists()
+
+    def test_second_request_refund_returns_the_existing_refund(
+        self, jwt_client_factory
+    ):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, status='delivered', payment_status=True)
+        client = jwt_client_factory(user)
+        url = f'/api/orders/orders/{order.id}/request_refund/'
+
+        first = client.post(
+            url, {'reason': 'Broken item'}, content_type='application/json'
+        )
+        second = client.post(
+            url, {'reason': 'Broken item again'}, content_type='application/json'
+        )
+
+        assert first.status_code == 200
+        assert first.json()['created'] is True
+        assert second.status_code == 200
+        assert second.json()['created'] is False
+        assert second.json()['refund_id'] == first.json()['refund_id']
+        assert second.json()['status'] == 'Refund already open.'
+        assert Refund.objects.filter(order=order).count() == 1
+        assert Refund.objects.get(order=order).reason == 'Broken item'
+
+    def test_request_refund_handles_a_lost_insert_race(
+        self, jwt_client_factory, monkeypatch
+    ):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, status='delivered', payment_status=True)
+        winner = Refund.objects.create(order=order, reason='Winner')
+        real_open = Order.open_refund_request
+        stale_reads = []
+
+        def stale_then_real(self):
+            # Both pre-checks (view and model) ran before the winner
+            # committed; after the failed insert the reads see it again.
+            if len(stale_reads) < 2:
+                stale_reads.append(self.pk)
+                return None
+            return real_open(self)
+
+        monkeypatch.setattr(Order, 'open_refund_request', stale_then_real)
+        monkeypatch.setattr(
+            Order, 'can_request_refund', property(lambda self: True)
+        )
+
+        resp = jwt_client_factory(user).post(
+            f'/api/orders/orders/{order.id}/request_refund/',
+            {'reason': 'Loser'},
+            content_type='application/json',
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()['created'] is False
+        assert resp.json()['refund_id'] == winner.id
+        assert Refund.objects.filter(order=order).count() == 1
+
+
+class TestRefundDedupeMigration:
+    """0009 must reconcile duplicates without deleting Refund rows."""
+
+    MIGRATION = 'orders.migrations.0009_refund_unique_open_per_order'
+
+    @classmethod
+    def _run(cls):
+        module = importlib.import_module(cls.MIGRATION)
+        module._reconcile_duplicate_open_refunds(django_apps)
+
+    def test_keeps_every_row_and_leaves_one_open_refund_per_order(self):
+        order = OrderFactory()
+        Refund.objects.create(order=order, reason='First')
+        untouched = Refund.objects.create(
+            order=OrderFactory(), reason='Only one', status='approved'
+        )
+
+        # The test schema already has the new constraint (--nomigrations
+        # builds it from the models), so drop its index to recreate the
+        # pre-migration data. The surrounding test transaction rolls the
+        # DDL back afterwards (SQLite and PostgreSQL support this).
+        with connection.cursor() as cursor:
+            cursor.execute('DROP INDEX unique_open_refund_per_order')
+        Refund.objects.create(order=order, reason='Second')
+        approved = Refund.objects.create(
+            order=order, reason='Third', status='approved'
+        )
+
+        self._run()
+
+        assert Refund.objects.filter(order=order).count() == 3
+        assert Refund.objects.filter(
+            order=order, status__in=('pending', 'approved')
+        ).count() == 1
+        keeper = Refund.objects.get(
+            order=order, status__in=('pending', 'approved')
+        )
+        assert keeper.pk == approved.pk
+        for rejected in Refund.objects.filter(order=order, status='rejected'):
+            assert '[deduplicated' in rejected.reason
+        untouched.refresh_from_db()
+        assert untouched.status == 'approved'
+
