@@ -542,6 +542,101 @@ class TestPasswordReset:
         )
         assert replay.status_code == 400
 
+    def _change_password(self, client, user, new_password='VeryStrongPass2!'):
+        return client.post(
+            '/api/users/auth/change-password/',
+            {
+                'current_password': PASSWORD,
+                'new_password': new_password,
+                'confirm_password': new_password,
+            },
+            content_type='application/json',
+            **auth_headers(user),
+        )
+
+    def _redeem(self, client, token, new_password='AnotherPass3!'):
+        return client.post(
+            '/api/users/auth/reset-password/',
+            {
+                'token': token,
+                'new_password': new_password,
+                'confirm_password': new_password,
+            },
+            content_type='application/json',
+        )
+
+    def test_change_password_invalidates_outstanding_token(self, client):
+        student = make_student()
+        user = student.user
+        token = self._set_reset_token(user)
+
+        changed = self._change_password(client, user)
+        assert changed.status_code == 200
+
+        user.refresh_from_db()
+        assert user.reset_token == ''
+        assert user.reset_token_expiry is None
+
+        stale = self._redeem(client, token)
+        unknown = self._redeem(client, 'never-issued-token')
+        assert stale.status_code == unknown.status_code == 400
+        assert stale.json() == unknown.json()
+
+        user.reset_token = 'expired-token'
+        user.reset_token_expiry = timezone.now() - timedelta(minutes=1)
+        user.save(update_fields=['reset_token', 'reset_token_expiry'])
+        expired = self._redeem(client, 'expired-token')
+        assert expired.status_code == unknown.status_code
+        assert expired.json() == unknown.json()
+
+        user.refresh_from_db()
+        assert user.check_password('VeryStrongPass2!')
+
+    def test_token_issued_after_password_change_still_works(self, client):
+        student = make_student()
+        user = student.user
+        self._set_reset_token(user, 'pre-change-token')
+        assert self._change_password(client, user).status_code == 200
+
+        issued = client.post(
+            '/api/users/auth/forgot-password/',
+            {'email': user.email},
+            content_type='application/json',
+        )
+        assert issued.status_code == 200
+        user.refresh_from_db()
+        assert user.reset_token
+
+        resp = self._redeem(client, user.reset_token)
+        assert resp.status_code == 200
+        user.refresh_from_db()
+        assert user.check_password('AnotherPass3!')
+
+    def test_2fa_disable_invalidates_outstanding_token(self, client):
+        secret = pyotp.random_base32()
+        student = make_student(enable_2fa=True, secret=secret)
+        user = student.user
+        token = self._set_reset_token(user)
+
+        disabled = client.post(
+            '/api/users/auth/2fa/disable/',
+            {'token': pyotp.TOTP(secret).now()},
+            content_type='application/json',
+            **auth_headers(user, two_factor=True),
+        )
+        assert disabled.status_code == 200
+
+        user.refresh_from_db()
+        assert user.reset_token == ''
+        assert user.reset_token_expiry is None
+
+        stale = self._redeem(client, token)
+        unknown = self._redeem(client, 'never-issued-token')
+        assert stale.status_code == unknown.status_code == 400
+        assert stale.json() == unknown.json()
+        user.refresh_from_db()
+        assert user.check_password(PASSWORD)
+
 
 # --- 5. Change password ----------------------------------------------------
 
