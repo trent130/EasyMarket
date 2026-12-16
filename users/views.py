@@ -296,10 +296,18 @@ def get_current_user(request):
         )
         if not update.is_valid():
             return Response(update.errors, status=status.HTTP_400_BAD_REQUEST)
-        for field, value in update.validated_data.items():
-            setattr(request.user, field, value)
         if update.validated_data:
-            request.user.save()
+            editable_fields = list(update.validated_data)
+            with transaction.atomic():
+                # Re-read the row under a lock: request.user was loaded when
+                # the JWT was authenticated and may already be stale. Writing
+                # only the validated columns keeps concurrent credential
+                # changes (password, token_version, 2FA state, flags) intact.
+                user = CustomUser.objects.select_for_update().get(pk=request.user.pk)
+                for field in editable_fields:
+                    setattr(user, field, update.validated_data[field])
+                user.save(update_fields=editable_fields)
+            request.user.refresh_from_db()
         if 'avatar' in request.FILES:
             avatar_serializer = AvatarUploadSerializer(data={'avatar': request.FILES['avatar']})
             avatar_serializer.is_valid(raise_exception=True)
@@ -564,7 +572,7 @@ def forgot_password(request):
         user = CustomUser.objects.get(email=email)
         user.reset_token = reset_token
         user.reset_token_expiry = reset_token_expiry
-        user.save()
+        user.save(update_fields=['reset_token', 'reset_token_expiry'])
         send_password_reset_email(email, reset_token)
     except CustomUser.DoesNotExist:
         pass
@@ -631,7 +639,7 @@ def verify_email(request):
 
     user.email_verified = True
     user.email_verification_token = ''
-    user.save()
+    user.save(update_fields=['email_verified', 'email_verification_token'])
     return Response({'message': 'Email verified successfully'})
 
 
@@ -645,7 +653,7 @@ def resend_verification(request):
 
     token = secrets.token_urlsafe(32)
     user.email_verification_token = token
-    user.save()
+    user.save(update_fields=['email_verification_token'])
 
     try:
         send_mail(
@@ -921,10 +929,9 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
                 'challenge_token': create_challenge_token(self.user),
             }
         refresh = self.get_token(self.user)
-        # Surfaced so the view can record the session for this token pair.
+        # Surfaced so the view can record the session for this token pair
+        # before it is serialized: both tokens must carry the session's sid.
         self.refresh = refresh
-        data['refresh'] = str(refresh)
-        data['access'] = str(refresh.access_token)
         if jwt_settings.UPDATE_LAST_LOGIN:
             update_last_login(None, self.user)
         data['user_id'] = str(self.user.id)
@@ -971,6 +978,10 @@ class CustomTokenObtainPairView(TokenObtainPairView):
             # The primary SPA login path must track its session like signin
             # does, or "terminate all other sessions" cannot revoke it.
             _record_session(request, serializer.user, serializer.refresh)
+            # Serialize only now, after the session exists, so both tokens
+            # carry its sid and are rejected once it is terminated.
+            serializer.validated_data['refresh'] = str(serializer.refresh)
+            serializer.validated_data['access'] = str(serializer.refresh.access_token)
         return Response(serializer.validated_data)
 
 
