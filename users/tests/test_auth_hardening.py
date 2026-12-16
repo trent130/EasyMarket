@@ -1209,6 +1209,20 @@ class TestSessionRevocation:
         session.refresh_from_db()
         assert session.is_active is True
 
+    def test_cannot_terminate_the_current_session_by_its_access_token(self, client):
+        student = make_student()
+        current = self._signin(client, student)
+        session = UserSession.objects.get(jti=RefreshToken(current['refresh'])['jti'])
+
+        resp = client.delete(
+            f'/api/users/auth/sessions/{session.id}/',
+            HTTP_AUTHORIZATION=f"Bearer {current['access']}",
+        )
+
+        assert resp.status_code == 400
+        session.refresh_from_db()
+        assert session.is_active is True
+
     def test_cannot_terminate_another_users_session(self, client):
         student = make_student()
         other_student = make_student(email='other@example.com', username='other')
@@ -1225,6 +1239,122 @@ class TestSessionRevocation:
         assert resp.status_code == 404
         session.refresh_from_db()
         assert session.is_active is True
+
+    def test_terminating_a_session_revokes_its_access_token(self, client):
+        student = make_student()
+        victim = self._signin(client, student)
+        caller = self._signin(client, student)
+        session = UserSession.objects.get(jti=RefreshToken(victim['refresh'])['jti'])
+        # Access tokens are tagged with the tracked session they belong to.
+        assert AccessToken(victim['access'])['sid'] == str(session.id)
+
+        resp = client.delete(
+            f'/api/users/auth/sessions/{session.id}/',
+            HTTP_AUTHORIZATION=f"Bearer {caller['access']}",
+        )
+
+        assert resp.status_code == 200
+        # The access token is stateless and unexpired, but its session is dead.
+        assert client.get(
+            '/api/users/auth/me/',
+            HTTP_AUTHORIZATION=f"Bearer {victim['access']}",
+        ).status_code == 401
+        # Positive control: the caller's session is untouched.
+        assert client.get(
+            '/api/users/auth/me/',
+            HTTP_AUTHORIZATION=f"Bearer {caller['access']}",
+        ).status_code == 200
+        assert client.post(
+            '/api/users/auth/token/refresh/',
+            {'refresh': caller['refresh']},
+            content_type='application/json',
+        ).status_code == 200
+
+    def test_terminating_all_other_sessions_revokes_their_access_tokens(self, client):
+        student = make_student()
+        first = self._signin(client, student)
+        second = self._signin(client, student)
+        current = self._signin(client, student)
+
+        resp = client.delete(
+            '/api/users/auth/sessions/',
+            HTTP_X_REFRESH_TOKEN=current['refresh'],
+            HTTP_AUTHORIZATION=f"Bearer {current['access']}",
+        )
+
+        assert resp.status_code == 200
+        for tokens in (first, second):
+            assert client.get(
+                '/api/users/auth/me/',
+                HTTP_AUTHORIZATION=f"Bearer {tokens['access']}",
+            ).status_code == 401
+        # Positive control: the session that requested the bulk termination lives.
+        assert client.get(
+            '/api/users/auth/me/',
+            HTTP_AUTHORIZATION=f"Bearer {current['access']}",
+        ).status_code == 200
+
+    def test_terminated_session_cannot_refresh(self, client):
+        student = make_student()
+        victim = self._signin(client, student)
+        caller = self._signin(client, student)
+        session = UserSession.objects.get(jti=RefreshToken(victim['refresh'])['jti'])
+
+        client.delete(
+            f'/api/users/auth/sessions/{session.id}/',
+            HTTP_AUTHORIZATION=f"Bearer {caller['access']}",
+        )
+
+        resp = client.post(
+            '/api/users/auth/token/refresh/',
+            {'refresh': victim['refresh']},
+            content_type='application/json',
+        )
+
+        assert resp.status_code == 401
+
+    def test_termination_after_rotation_revokes_the_refreshed_access_token(self, client):
+        student = make_student()
+        victim = self._signin(client, student)
+        caller = self._signin(client, student)
+        rotated = client.post(
+            '/api/users/auth/token/refresh/',
+            {'refresh': victim['refresh']},
+            content_type='application/json',
+        ).json()
+        session = UserSession.objects.get(jti=RefreshToken(rotated['refresh'])['jti'])
+
+        client.delete(
+            f'/api/users/auth/sessions/{session.id}/',
+            HTTP_AUTHORIZATION=f"Bearer {caller['access']}",
+        )
+
+        # Both access tokens of the session (pre- and post-rotation) are dead.
+        for access in (victim['access'], rotated['access']):
+            assert client.get(
+                '/api/users/auth/me/',
+                HTTP_AUTHORIZATION=f'Bearer {access}',
+            ).status_code == 401
+        assert client.post(
+            '/api/users/auth/token/refresh/',
+            {'refresh': rotated['refresh']},
+            content_type='application/json',
+        ).status_code == 401
+
+    def test_refresh_rejects_an_inactive_session(self, client):
+        student = make_student()
+        tokens = self._signin(client, student)
+        session = UserSession.objects.get(jti=RefreshToken(tokens['refresh'])['jti'])
+        # Inactive without being blacklisted: the session check alone must refuse.
+        UserSession.objects.filter(pk=session.pk).update(is_active=False)
+
+        resp = client.post(
+            '/api/users/auth/token/refresh/',
+            {'refresh': tokens['refresh']},
+            content_type='application/json',
+        )
+
+        assert resp.status_code == 401
 
 
 # --- 7b. WebSocket auth shares the access-token revocation ------------------

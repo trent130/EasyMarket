@@ -6,7 +6,7 @@ from rest_framework_simplejwt.authentication import JWTAuthentication
 from rest_framework_simplejwt.exceptions import AuthenticationFailed
 
 from .permissions import TWO_FACTOR_EXEMPT_PREFIXES, TWO_FACTOR_REQUIRED
-from .utils.sessions import is_access_token_revoked
+from .utils.sessions import is_access_token_revoked, is_session_revoked
 
 CustomUser = get_user_model()
 
@@ -109,5 +109,9 @@ class TokenVersionJWTAuthentication(JWTAuthentication):
         # security cache until exp); other sessions of the user are untouched.
         # A cache outage fails closed instead of accepting a maybe-revoked token.
         if is_access_token_revoked(validated_token.get('jti')):
+            raise AuthenticationFailed('Token has been revoked', code='token_revoked')
+        # Terminating a session revokes every access token that carries its
+        # sid, not just the refresh token the session is tracked by.
+        if is_session_revoked(validated_token.get('sid')):
             raise AuthenticationFailed('Token has been revoked', code='token_revoked')
         return user
