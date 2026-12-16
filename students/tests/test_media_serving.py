@@ -51,6 +51,44 @@ def test_media_not_served_when_debug_disabled(client, tmp_path, settings):
     assert response.status_code == 404
 
 
+@pytest.fixture
+def media_root(tmp_path, settings):
+    """A MEDIA_ROOT named `media`, like the deployed URL prefix, with a
+    public file, a private file and a file just outside the root."""
+    root = tmp_path / "media"
+    settings.DEBUG = True
+    settings.MEDIA_ROOT = root
+    _write(root, "product_images/pic.txt", b"public")
+    _write(root, "private/secret.txt", b"TOP-SECRET-CONTENT")
+    _write(tmp_path, "outside.txt", b"OUTSIDE-CONTENT")
+    return root
+
+
+def test_public_product_image_served(client, media_root):
+    response = client.get("/media/product_images/pic.txt", secure=True)
+
+    assert response.status_code == 200
+    assert response["X-Content-Type-Options"] == "nosniff"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "/media/../media/private/secret.txt",
+        "/media/./private/secret.txt",
+        "/media/product_images/../private/secret.txt",
+        "/media/%2e%2e/media/private/secret.txt",
+        "/media/../outside.txt",
+    ],
+)
+def test_traversal_cannot_escape_public_media(client, media_root, url):
+    response = client.get(url, secure=True)
+
+    assert response.status_code == 404
+    assert b"TOP-SECRET-CONTENT" not in response.content
+    assert b"OUTSIDE-CONTENT" not in response.content
+
+
 def test_static_served_by_whitenoise_in_debug(client, settings):
     settings.DEBUG = True
 

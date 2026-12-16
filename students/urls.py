@@ -1,5 +1,5 @@
-import posixpath
 import re
+from pathlib import Path
 
 from django.conf import settings
 from django.contrib import admin
@@ -21,14 +21,26 @@ def serve_media(request, path):
     """Serve public media in DEBUG only, never the private prefix."""
     if not settings.DEBUG:
         raise Http404
-    # Normalize before checking: serve() normalizes too, so a raw regex
-    # check alone could be bypassed with e.g. /media/./private/secret.pdf.
-    normalized = posixpath.normpath(path).lstrip('/')
-    if normalized == _private_media_prefix or normalized.startswith(
-        f'{_private_media_prefix}/'
+    # Decide on the canonical absolute path: a leading `..` can point back
+    # inside MEDIA_ROOT (e.g. /media/../media/private/secret.pdf), so checking
+    # the raw relative path is not enough.
+    media_root = Path(settings.MEDIA_ROOT).resolve()
+    private_root = (media_root / _private_media_prefix).resolve()
+    try:
+        resolved = (media_root / path).resolve()
+    except (OSError, ValueError):
+        raise Http404
+    if not resolved.is_relative_to(media_root) or resolved.is_relative_to(
+        private_root
     ):
         raise Http404
-    response = serve(request, normalized, document_root=settings.MEDIA_ROOT)
+    # Hand serve() the path derived from the resolved location, never the raw
+    # request path, so it cannot re-interpret `..` segments.
+    response = serve(
+        request,
+        resolved.relative_to(media_root).as_posix(),
+        document_root=settings.MEDIA_ROOT,
+    )
     response['X-Content-Type-Options'] = 'nosniff'
     return response
 
