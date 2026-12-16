@@ -1,9 +1,11 @@
 from django.contrib.auth import get_user_model
 from django.contrib.auth.backends import ModelBackend
 from django.db.models import Q
+from rest_framework.exceptions import PermissionDenied
 from rest_framework_simplejwt.authentication import JWTAuthentication
 from rest_framework_simplejwt.exceptions import AuthenticationFailed
 
+from .permissions import TWO_FACTOR_EXEMPT_PREFIXES, TWO_FACTOR_REQUIRED
 from .utils.sessions import is_access_token_revoked
 
 CustomUser = get_user_model()
@@ -77,6 +79,27 @@ class EmailOrUsernameModelBackend(ModelBackend):
 
 class TokenVersionJWTAuthentication(JWTAuthentication):
     """JWT authentication that rejects tokens issued before a revocation."""
+
+    def authenticate(self, request):
+        result = super().authenticate(request)
+        if result is None:
+            return None
+        user, validated_token = result
+        # Enforce the per-login 2FA claim here as well as in TwoFactorVerified:
+        # a view that overrides permission_classes must not reopen the account
+        # to a token issued before enrolment. The 2FA management endpoints stay
+        # reachable so setup, verification, disable and the login challenge can
+        # still be completed with a pre-verification token.
+        path = getattr(request, 'path_info', '') or ''
+        if (
+            user.two_factor_enabled
+            and validated_token.get('2fa') is not True
+            and not path.startswith(TWO_FACTOR_EXEMPT_PREFIXES)
+        ):
+            # 403 + 2FA_REQUIRED matches TwoFactorVerified's response so
+            # clients handle both enforcement layers the same way.
+            raise PermissionDenied(TWO_FACTOR_REQUIRED)
+        return user, validated_token
 
     def get_user(self, validated_token):
         user = super().get_user(validated_token)

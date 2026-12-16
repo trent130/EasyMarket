@@ -16,6 +16,7 @@ from rest_framework.views import APIView
 from products.models import Category, Product
 from products.serializers import ProductSerializer
 from users.pagination import CamelCasePagination
+from users.permissions import TwoFactorVerified
 
 from .models import Cart, CartItem, Review, WishList
 from .serializers_marketplace import (
@@ -69,7 +70,7 @@ def _insufficient_stock_response(product, current_quantity, requested_quantity):
 
 class CartViewSet(viewsets.ModelViewSet):
     serializer_class = CartSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, TwoFactorVerified]
 
     def get_queryset(self):
         return (
@@ -454,7 +455,7 @@ class CartViewSet(viewsets.ModelViewSet):
 
 class WishListViewSet(viewsets.ModelViewSet):
     serializer_class = WishListSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, TwoFactorVerified]
 
     def get_queryset(self):
         logger.info(f"Fetching wishlist for user: {self.request.user}")
@@ -759,7 +760,7 @@ class IsReviewAuthorOrReadOnly(permissions.BasePermission):
 
 class ReviewViewSet(viewsets.ModelViewSet):
     serializer_class = ReviewSerializer
-    permission_classes = [IsAuthenticated, IsReviewAuthorOrReadOnly]
+    permission_classes = [IsAuthenticated, TwoFactorVerified, IsReviewAuthorOrReadOnly]
     pagination_class = CamelCasePagination
 
     @staticmethod

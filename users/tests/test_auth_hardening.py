@@ -300,6 +300,12 @@ class TestTwoFactorAvailableToEveryRole:
         assert user.two_factor_created_at is not None
         assert user.two_factor_last_used_at is not None
 
+        # Enabling 2FA revokes the session used to enrol, so the disable proof
+        # has to use the token pair returned by verify.
+        verified_headers = {
+            'HTTP_AUTHORIZATION': f"Bearer {verify.json()['access']}",
+        }
+
         # The verify call consumed the current TOTP (replay guard); clear it
         # so the disable proof can use a code from the same time step.
         caches['security'].clear()
@@ -307,7 +313,7 @@ class TestTwoFactorAvailableToEveryRole:
             '/api/users/auth/2fa/disable/',
             {'token': pyotp.TOTP(secret).now()},
             content_type='application/json',
-            **headers,
+            **verified_headers,
         )
         assert disable.status_code == 200
         user.refresh_from_db()
