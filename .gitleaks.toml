@@ -1,0 +1,70 @@
+# Secret-scanning rules for gitleaks (https://github.com/gitleaks/gitleaks).
+#
+# Used by:
+#   - CI:      .github/workflows/secret-scan.yml
+#   - locally: .pre-commit-config.yaml (staged changes)
+#   - full history by hand: gitleaks git --redact --verbose .
+#
+# Keep this file free of real credentials: it is itself scanned.
+
+title = "EasyMarket secret scanning"
+
+[extend]
+# Keep the upstream rule set (provider tokens, generic-api-key, ...) and add
+# explicit rules for the families EasyMarket cares about most, so a future
+# upgrade of the defaults cannot silently drop them.
+useDefault = true
+
+[[rules]]
+id = "easymarket-github-pat-classic"
+description = "GitHub classic personal access token"
+regex = '''\bghp_[0-9A-Za-z]{36}'''
+keywords = ["ghp_"]
+
+[[rules]]
+id = "easymarket-github-pat-fine-grained"
+description = "GitHub fine-grained personal access token"
+regex = '''\bgithub_pat_[0-9A-Za-z_]{22,}\b'''
+keywords = ["github_pat_"]
+
+[[rules]]
+id = "easymarket-aws-access-key"
+description = "AWS access key ID"
+regex = '''\b(?:AKIA|ASIA|A3T[A-Z0-9]|AGPA|AIDA|AIPA|ANPA|ANVA|AROA)[A-Z0-9]{16}\b'''
+keywords = ["AKIA", "ASIA", "AGPA", "AIDA", "AIPA", "ANPA", "ANVA", "AROA", "A3T"]
+
+[[rules]]
+id = "easymarket-private-key"
+description = "Private key material (PEM, PKCS#8, OpenSSH, PGP)"
+regex = '''-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----'''
+keywords = ["PRIVATE KEY"]
+
+[[rules]]
+id = "easymarket-generic-api-key"
+description = "Generic high-entropy API key, token or password"
+regex = '''(?i)\b(?:api[_-]?key|api[_-]?secret|access[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd)\b\s*[:=]\s*["']?([0-9A-Za-z+/_=-]{16,})'''
+entropy = 3.5
+secretGroup = 1
+keywords = ["api", "token", "secret", "password", "passwd"]
+
+[[allowlists]]
+description = "Dependencies, generated output and other untracked directories."
+paths = [
+  '''(^|/)\.venv/''',
+  '''(^|/)venv/''',
+  '''(^|/)worktrees/''',
+  '''(^|/)staticfiles/''',
+  '''(^|/)media/''',
+  '''(^|/)node_modules/''',
+  '''(^|/)__pycache__/''',
+]
+
+[[allowlists]]
+description = "Documented placeholders and test doubles, not credentials."
+regexes = [
+  '''(?i)(your|my|example|sample|dummy|fake|placeholder)[-_ ]?(api[-_]?key|token|secret|password)''',
+  '''(?i)changeme|change-me|replace[-_]?me|insert[-_]?your''',
+  '''(?i)ci-only-not-for-deployment''',
+  '''(?i)build-only-collectstatic''',
+  '''(?i)testpass\d*''',
+]
