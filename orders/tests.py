@@ -5,7 +5,7 @@ from decimal import Decimal
 
 import pytest
 from django.apps import apps as django_apps
-from django.db import IntegrityError, connection
+from django.db import IntegrityError, connection, migrations, models
 from django.db import transaction as db_transaction
 
 from marketplace.models import CartItem
@@ -1136,4 +1136,26 @@ class TestRefundDedupeMigration:
             assert '[deduplicated' in rejected.reason
         untouched.refresh_from_db()
         assert untouched.status == 'approved'
+
+    def test_migration_declares_the_partial_unique_constraint(self):
+        """The data fix alone is not enough: 0009 must add the constraint.
+
+        The suite runs with --nomigrations, so the test schema gets the index
+        from the model; without this check a no-op 0009 would still pass.
+        """
+        module = importlib.import_module(self.MIGRATION)
+
+        constraints = [
+            operation.constraint
+            for operation in module.Migration.operations
+            if isinstance(operation, migrations.AddConstraint)
+        ]
+
+        assert len(constraints) == 1
+        constraint = constraints[0]
+        assert constraint.name == 'unique_open_refund_per_order'
+        assert tuple(constraint.fields) == ('order',)
+        assert constraint.condition == models.Q(
+            status__in=module.OPEN_REFUND_STATUSES
+        )
 
