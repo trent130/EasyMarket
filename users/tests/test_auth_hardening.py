@@ -1,4 +1,6 @@
 """Regression tests for the hardened authentication / 2FA flows."""
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -7,7 +9,9 @@ import pytest
 from django.contrib.auth.hashers import identify_hasher, make_password
 from django.core import signing
 from django.core.cache import cache, caches
+from django.db import connection
 from django.utils import timezone
+from rest_framework.test import APIClient
 from rest_framework_simplejwt.token_blacklist.models import (
     BlacklistedToken,
     OutstandingToken,
@@ -1092,6 +1096,101 @@ class TestThrottlingAndLockout:
         )
         assert resp.status_code == 429
 
+    def test_signin_throttle_applies_with_valid_jwt(self, client):
+        student = make_student()
+        headers = auth_headers(student.user)
+        for i in range(10):
+            resp = client.post(
+                '/api/users/auth/signin/',
+                {'username_or_email': f'ghost{i}@example.com', 'password': 'x'},
+                content_type='application/json',
+                **headers,
+            )
+            assert resp.status_code == 400
+        resp = client.post(
+            '/api/users/auth/signin/',
+            {'username_or_email': 'ghost10@example.com', 'password': 'x'},
+            content_type='application/json',
+            **headers,
+        )
+        assert resp.status_code == 429
+
+    def test_signup_throttle_applies_with_valid_jwt(self, client):
+        student = make_student()
+        headers = auth_headers(student.user)
+        for _ in range(10):
+            resp = client.post(
+                '/api/users/auth/signup/',
+                {},
+                content_type='application/json',
+                **headers,
+            )
+            assert resp.status_code == 400
+        resp = client.post(
+            '/api/users/auth/signup/',
+            {},
+            content_type='application/json',
+            **headers,
+        )
+        assert resp.status_code == 429
+
+    def test_forgot_password_throttle_applies_with_valid_jwt(self, client):
+        student = make_student()
+        headers = auth_headers(student.user)
+        for i in range(5):
+            resp = client.post(
+                '/api/users/auth/forgot-password/',
+                {'email': f'ghost{i}@example.com'},
+                content_type='application/json',
+                **headers,
+            )
+            assert resp.status_code == 200
+        resp = client.post(
+            '/api/users/auth/forgot-password/',
+            {'email': 'ghost5@example.com'},
+            content_type='application/json',
+            **headers,
+        )
+        assert resp.status_code == 429
+
+    def test_two_factor_challenge_throttle_applies_with_valid_jwt(self, client):
+        student = make_student()
+        headers = auth_headers(student.user)
+        for i in range(10):
+            resp = client.post(
+                '/api/users/auth/2fa/challenge/',
+                {'challenge_token': f'not-a-challenge-{i}', 'token': '123456'},
+                content_type='application/json',
+                **headers,
+            )
+            assert resp.status_code == 401
+        resp = client.post(
+            '/api/users/auth/2fa/challenge/',
+            {'challenge_token': 'not-a-challenge-10', 'token': '123456'},
+            content_type='application/json',
+            **headers,
+        )
+        assert resp.status_code == 429
+
+    def test_token_endpoint_still_throttles_with_valid_jwt(self, client):
+        student = make_student()
+        headers = auth_headers(student.user)
+        for i in range(10):
+            resp = client.post(
+                '/api/users/auth/token/',
+                {'email': f'ghost{i}@example.com', 'password': 'x'},
+                content_type='application/json',
+                **headers,
+            )
+            assert resp.status_code == 401
+        resp = client.post(
+            '/api/users/auth/token/',
+            {'email': 'ghost10@example.com', 'password': 'x'},
+            content_type='application/json',
+            **headers,
+        )
+        assert resp.status_code == 429
+
 
 # --- 7. Logout / session termination ---------------------------------------
 
@@ -1192,6 +1291,107 @@ class TestSessionRevocation:
             HTTP_AUTHORIZATION=f"Bearer {second['access']}",
         )
         assert resp.status_code == 200
+
+    def test_signout_revokes_sibling_access_tokens_of_the_same_session(self, client):
+        student = make_student()
+        tokens = self._signin(client, student)
+        rotated = client.post(
+            '/api/users/auth/token/refresh/',
+            {'refresh': tokens['refresh']},
+            content_type='application/json',
+        ).json()
+        sibling_headers = {'HTTP_AUTHORIZATION': f"Bearer {rotated['access']}"}
+        assert client.patch(
+            '/api/users/auth/me/',
+            {'first_name': 'Zed'},
+            content_type='application/json',
+            **sibling_headers,
+        ).status_code == 200
+
+        resp = client.post(
+            '/api/users/auth/logout/',
+            {'refresh': rotated['refresh']},
+            content_type='application/json',
+            HTTP_AUTHORIZATION=f"Bearer {tokens['access']}",
+        )
+
+        assert resp.status_code == 200
+        # The rotated access token shares the logged-out session's sid.
+        assert client.get('/api/users/auth/me/', **sibling_headers).status_code == 401
+        assert client.patch(
+            '/api/users/auth/me/',
+            {'first_name': 'Post'},
+            content_type='application/json',
+            **sibling_headers,
+        ).status_code == 401
+
+    def test_signout_without_refresh_revokes_the_whole_session(self, client):
+        student = make_student()
+        first = self._signin(client, student)
+        second = self._signin(client, student)
+        rotated = client.post(
+            '/api/users/auth/token/refresh/',
+            {'refresh': first['refresh']},
+            content_type='application/json',
+        ).json()
+
+        resp = client.post(
+            '/api/users/auth/logout/',
+            content_type='application/json',
+            HTTP_AUTHORIZATION=f"Bearer {first['access']}",
+        )
+
+        assert resp.status_code == 200
+        assert client.get(
+            '/api/users/auth/me/',
+            HTTP_AUTHORIZATION=f"Bearer {rotated['access']}",
+        ).status_code == 401
+        assert client.post(
+            '/api/users/auth/token/refresh/',
+            {'refresh': rotated['refresh']},
+            content_type='application/json',
+        ).status_code == 401
+        # Other sessions of the same user are still valid.
+        assert client.get(
+            '/api/users/auth/me/',
+            HTTP_AUTHORIZATION=f"Bearer {second['access']}",
+        ).status_code == 200
+
+    def test_signout_ignores_another_accounts_refresh_token(self, client):
+        student = make_student()
+        other = make_student(email='other@example.com', username='otherstudent')
+        tokens = self._signin(client, student)
+        other_tokens = self._signin(client, other)
+
+        resp = client.post(
+            '/api/users/auth/logout/',
+            {'refresh': other_tokens['refresh']},
+            content_type='application/json',
+            HTTP_AUTHORIZATION=f"Bearer {tokens['access']}",
+        )
+
+        assert resp.status_code == 200
+        assert not BlacklistedToken.objects.filter(
+            token__jti=RefreshToken(other_tokens['refresh'])['jti']
+        ).exists()
+        assert client.get(
+            '/api/users/auth/me/',
+            HTTP_AUTHORIZATION=f"Bearer {other_tokens['access']}",
+        ).status_code == 200
+
+    def test_signout_with_a_legacy_token_without_sid(self, client):
+        student = make_student()
+        # Tokens minted before ``sid`` existed carry no session claim.
+        legacy = AccessToken.for_user(student.user)
+        legacy['token_version'] = student.user.token_version
+        headers = {'HTTP_AUTHORIZATION': f'Bearer {legacy}'}
+
+        resp = client.post(
+            '/api/users/auth/logout/', content_type='application/json', **headers
+        )
+
+        assert resp.status_code == 200
+        assert client.get('/api/users/auth/me/', **headers).status_code == 401
 
     def test_expired_access_token_is_not_recorded(self):
         token = AccessToken()
@@ -1452,6 +1652,112 @@ class TestSessionRevocation:
         assert resp.status_code == 401
 
 
+# --- 7a. Refresh-token redemption is single use under concurrency -----------
+
+class TestConcurrentRefreshRedemption:
+    """A refresh token is exchanged at most once, even when raced."""
+
+    def _signin(self, client, student):
+        resp = client.post(
+            '/api/users/auth/signin/',
+            {'username_or_email': student.user.username, 'password': PASSWORD},
+            content_type='application/json',
+        )
+        assert resp.status_code == 200
+        return resp.json()
+
+    def test_claimed_jti_is_refused_before_the_blacklist_row_exists(self, client):
+        """Closes the window between the blacklist check and its write.
+
+        Simulates a concurrent winner that has claimed the jti but whose
+        ``BlacklistedToken`` row is not committed yet: the second request
+        must still be refused exactly like an already blacklisted token.
+        """
+        student = make_student()
+        tokens = self._signin(client, student)
+        old = RefreshToken(tokens['refresh'])
+        assert session_utils.claim_refresh_jti(old['jti'], old['exp']) is True
+        assert not BlacklistedToken.objects.filter(token__jti=old['jti']).exists()
+
+        resp = client.post(
+            '/api/users/auth/token/refresh/',
+            {'refresh': tokens['refresh']},
+            content_type='application/json',
+        )
+
+        assert resp.status_code == 401
+        assert resp.json()['detail'] == 'Token is blacklisted'
+        # The loser minted nothing and left the tracked session untouched.
+        assert not BlacklistedToken.objects.filter(token__jti=old['jti']).exists()
+        assert UserSession.objects.filter(jti=old['jti'], is_active=True).exists()
+
+    def test_claim_helper_admits_a_single_thread(self):
+        workers = 8
+        barrier = threading.Barrier(workers)
+        exp = int(timezone.now().timestamp()) + 300
+        results = []
+        lock = threading.Lock()
+
+        def claim():
+            barrier.wait()
+            claimed = session_utils.claim_refresh_jti('raced-jti', exp)
+            with lock:
+                results.append(claimed)
+
+        threads = [threading.Thread(target=claim) for _ in range(workers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert results.count(True) == 1
+
+    @pytest.mark.django_db(transaction=True)
+    def test_concurrent_redemptions_yield_exactly_one_token_pair(
+        self, client, monkeypatch
+    ):
+        student = make_student()
+        tokens = self._signin(client, student)
+        old = RefreshToken(tokens['refresh'])
+        workers = 6
+        barrier = threading.Barrier(workers)
+        claim = session_utils.claim_refresh_jti
+
+        def claim_together(jti, exp):
+            # Every worker reaches the single-use claim before any of them can
+            # rotate; only the cache's atomic add picks a winner. (The barrier
+            # also keeps the test's SQLite connections from overlapping.)
+            barrier.wait(timeout=10)
+            return claim(jti, exp)
+
+        monkeypatch.setattr(user_views, 'claim_refresh_jti', claim_together)
+
+        def redeem(_):
+            try:
+                return APIClient().post(
+                    '/api/users/auth/token/refresh/',
+                    {'refresh': tokens['refresh']},
+                    content_type='application/json',
+                )
+            finally:
+                connection.close()
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            responses = list(pool.map(redeem, range(workers)))
+
+        statuses = [resp.status_code for resp in responses]
+        assert statuses.count(200) == 1
+        assert statuses.count(401) == workers - 1
+        for resp in responses:
+            if resp.status_code == 401:
+                assert resp.json()['detail'] == 'Token is blacklisted'
+        winner = next(resp.json() for resp in responses if resp.status_code == 200)
+        winner_jti = RefreshToken(winner['refresh'])['jti']
+        assert BlacklistedToken.objects.filter(token__jti=old['jti']).exists()
+        assert UserSession.objects.filter(jti=winner_jti, is_active=True).exists()
+        assert not UserSession.objects.filter(jti=old['jti']).exists()
+
+
 class TestTokenEndpointSessions:
     """Pairs from the primary SPA login path are tracked and revocable."""
 
@@ -1596,6 +1902,38 @@ class TestWebsocketTokenRevocation:
         resolved = self._resolve_user(str(token))
 
         assert resolved.pk == student.user.pk
+
+    def test_terminated_session_token_is_anonymous(self):
+        student = make_student()
+        refresh = RefreshToken.for_user(student.user)
+        session = UserSession.objects.create(user=student.user, jti=refresh['jti'])
+        refresh['sid'] = str(session.pk)
+        token = refresh.access_token
+        session_utils.revoke_session_access(session.pk)
+
+        resolved = self._resolve_user(str(token))
+
+        assert resolved.is_authenticated is False
+
+    def test_live_session_token_resolves_the_user(self):
+        student = make_student()
+        refresh = RefreshToken.for_user(student.user)
+        session = UserSession.objects.create(user=student.user, jti=refresh['jti'])
+        refresh['sid'] = str(session.pk)
+
+        resolved = self._resolve_user(str(refresh.access_token))
+
+        assert resolved.pk == student.user.pk
+
+    def test_sibling_access_token_of_a_revoked_session_is_anonymous(self):
+        student = make_student()
+        token = AccessToken.for_user(student.user)
+        token['sid'] = '424242'
+        session_utils.revoke_session_access(token['sid'])
+
+        resolved = self._resolve_user(str(token))
+
+        assert resolved.is_authenticated is False
 
 
 # --- 8. Enumeration timing -------------------------------------------------

@@ -385,6 +385,12 @@ REST_FRAMEWORK = {
         'public_contact': '5/min',
         'public_newsletter': '5/min',
         'mpesa_status_result': '120/min',
+        # M-Pesa callback webhooks are unauthenticated as well: the same
+        # per-IP ceiling keeps a forged callback from flooding the audit
+        # trail or driving outbound provider queries without limit.
+        'mpesa_callback': '120/min',
+        'mpesa_validation': '120/min',
+        'mpesa_reversal_callback': '120/min',
     }
 }
 

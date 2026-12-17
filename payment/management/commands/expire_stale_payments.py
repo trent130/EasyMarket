@@ -22,6 +22,7 @@ from payment.views import (
     _fail_pending_transaction,
     _mark_payment_completed,
     _order_for_transaction,
+    _query_provider_payment,
     _query_provider_status,
     _record_refund_required,
 )
@@ -103,10 +104,10 @@ class Command(BaseCommand):
     def _retry_unverified_successes(self):
         """Re-query failed attempts that kept an unconfirmed success callback.
 
-        A success callback received while Daraja was unreachable is stored as
-        evidence (receipt + audit row) instead of being dropped. The provider
-        query is retried with a minimum interval, gives up after a week and
-        only acts on a definitive answer.
+        A success callback received while Daraja was unreachable is kept as
+        bounded audit evidence instead of being dropped. The provider query is
+        retried with a minimum interval, gives up after a week and only acts
+        on a definitive answer, storing only the receipt Daraja itself returns.
         """
         reconciled = 0
         now = timezone.now()
@@ -157,21 +158,24 @@ class Command(BaseCommand):
                 now - last_retry.created_at
             ).total_seconds() < retry_interval:
                 continue
-            provider_status = _query_provider_status(attempt)
+            provider = _query_provider_payment(attempt)
+            provider_status = provider['status'] if provider else None
             if provider_status == 'completed':
+                provider_receipt = provider.get('receipt')
                 order = _order_for_transaction(attempt)
                 if order is not None:
-                    # Do not hand the unverified receipt back in: the
-                    # stored field is fill-only and already holds it.
+                    # Pass only the provider's own receipt: the callback body
+                    # is unauthenticated and was never confirmed.
                     done = _mark_payment_completed(
                         attempt,
                         order,
                         attempt.user,
+                        mpesa_receipt=provider_receipt,
                         reconcile=True,
                     )
                 else:
                     done = _record_refund_required(
-                        attempt, None, '', 'order_missing'
+                        attempt, None, provider_receipt, 'order_missing'
                     )
                 if done:
                     reconciled += 1

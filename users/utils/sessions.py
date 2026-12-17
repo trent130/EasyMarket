@@ -25,6 +25,11 @@ SESSION_REVOKED_PREFIX = 'auth-session-revoked:'
 # sid: one may have been minted just before the session was terminated.
 SESSION_REVOCATION_MARGIN = 60
 
+# A refresh token is single use: the jti is claimed atomically before the
+# rotation so concurrent exchanges of the same token cannot all pass the
+# blacklist check.
+REFRESH_CLAIM_PREFIX = 'auth-refresh-claimed:'
+
 
 def _session_revocation_ttl():
     return int(jwt_settings.ACCESS_TOKEN_LIFETIME.total_seconds()) + SESSION_REVOCATION_MARGIN
@@ -98,6 +103,29 @@ def blacklist_jti(jti):
         return
     for token in OutstandingToken.objects.filter(jti=jti):
         BlacklistedToken.objects.get_or_create(token=token)
+
+
+def claim_refresh_jti(jti, exp):
+    """Atomically claim a refresh token's ``jti`` for its single redemption.
+
+    Returns ``True`` for the one request allowed to exchange ``jti`` and
+    ``False`` when it was already redeemed. ``exp`` is the old token's expiry
+    epoch claim: the entry must outlive the token it guards.
+
+    ``cache.add`` is a single atomic operation (locmem lock / Redis SETNX).
+    The durable record of the redemption is the winner's ``BlacklistedToken``
+    row; the claim only closes the window between the blacklist check and
+    that write, so an evicted entry is harmless once the winner has
+    committed. Raises ``AuthBackendUnavailable`` (503) when the cache is down,
+    like the other single-use guards.
+    """
+    ttl = _seconds_until(exp)
+    if not jti or ttl <= 0:
+        return False
+    with security_cache_operation():
+        return bool(
+            security_cache().add(f'{REFRESH_CLAIM_PREFIX}{jti}', True, ttl)
+        )
 
 
 def blacklist_user_tokens(user, exclude_jti=None):

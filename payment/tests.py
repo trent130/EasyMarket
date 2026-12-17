@@ -490,6 +490,56 @@ class TestPaymentAPI:
         transaction.refresh_from_db()
         assert transaction.status == 'completed'
 
+    def test_refund_dotted_transaction_id_does_not_bypass_admin_gate(
+        self, client, jwt_client_factory
+    ):
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_status=True)
+        RefundFactory(order=order, status='approved')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            status='completed',
+            transaction_id='qa.txn.dotted-0001',
+            mpesa_receipt='R-DOTTED',
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.process_refund.return_value = {
+                'success': True,
+                'conversation_id': 'CONV-DOTTED',
+                'refund_id': 'REF-DOTTED',
+            }
+            response = jwt_client_factory(user).post(
+                '/api/payment/transactions/qa.txn.dotted-0001/refund/',
+                {'reason': 'Defective item'},
+                content_type='application/json',
+            )
+
+        assert response.status_code == 404
+        mpesa_client.assert_not_called()
+        transaction.refresh_from_db()
+        assert transaction.status == 'completed'
+
+    def test_refund_handler_rechecks_admin_role(self):
+        from django.test import RequestFactory
+        from rest_framework.exceptions import PermissionDenied
+
+        from payment.views import PaymentViewSet
+
+        user = CustomUserFactory()
+        request = RequestFactory().post(
+            '/api/payment/transactions/qa.txn.dotted-0001/refund/',
+            {'reason': 'Defective item'},
+            content_type='application/json',
+        )
+        request.user = user
+
+        with pytest.raises(PermissionDenied):
+            PaymentViewSet().refund(
+                request, transaction_id='qa.txn.dotted-0001'
+            )
+
     def test_refund_allows_role_admin_without_staff(self, client, jwt_client_factory):
         # user_type='admin' is the app-level admin role; is_staff is legacy.
         admin = CustomUserFactory(user_type='admin', is_staff=False)
@@ -2292,7 +2342,7 @@ class TestStrandedPayments:
         assert order.status == 'pending'
 
 
-    def test_unverifiable_late_success_keeps_the_receipt_for_retry(self, client):
+    def test_unverifiable_late_success_keeps_only_audit_evidence(self, client):
         user = CustomUserFactory()
         order = OrderFactory(user=user, payment_method='MPESA')
         transaction = TransactionFactory(
@@ -2316,9 +2366,10 @@ class TestStrandedPayments:
         assert response.status_code == 200
         transaction.refresh_from_db()
         order.refresh_from_db()
-        # Not applied without provider confirmation, but not dropped either.
+        # Not applied without provider confirmation, and the unauthenticated
+        # receipt is never persisted on the transaction.
         assert transaction.status == 'failed'
-        assert transaction.mpesa_receipt == 'R-UNVERIFIED'
+        assert transaction.mpesa_receipt == ''
         assert order.payment_status is False
         audit = PaymentAuditLog.objects.get(
             transaction=transaction, action='unverified_success'
@@ -2347,12 +2398,45 @@ class TestStrandedPayments:
         )
 
         with patch('payment.views.MpesaClient') as mpesa_client:
-            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            mpesa_client.return_value.query_payment_status.return_value = {
+                'status': 'completed', 'receipt': None,
+            }
             call_command('expire_stale_payments')
 
         transaction.refresh_from_db()
         order.refresh_from_db()
         assert transaction.status == 'completed'
+        assert order.payment_status is True
+
+    def test_unconfirmed_success_retry_stores_the_provider_receipt(self):
+        from django.core.management import call_command
+
+        user = CustomUserFactory()
+        order = OrderFactory(user=user, payment_method='MPESA')
+        transaction = TransactionFactory(
+            user=user,
+            order=order,
+            amount=order.total_amount,
+            checkout_request_id='CR-RETRY-PROVIDER',
+            status='failed',
+        )
+        PaymentAuditLog.objects.create(
+            transaction=transaction,
+            order=order,
+            action='unverified_success',
+            details={'mpesa_receipt': 'ATTACKER-RECEIPT'},
+        )
+
+        with patch('payment.views.MpesaClient') as mpesa_client:
+            mpesa_client.return_value.query_payment_status.return_value = {
+                'status': 'completed', 'receipt': 'R-PROVIDER',
+            }
+            call_command('expire_stale_payments')
+
+        transaction.refresh_from_db()
+        order.refresh_from_db()
+        assert transaction.status == 'completed'
+        assert transaction.mpesa_receipt == 'R-PROVIDER'
         assert order.payment_status is True
 
     def test_confirmed_failure_closes_the_unverified_success_retry(self):
@@ -2375,7 +2459,9 @@ class TestStrandedPayments:
         )
 
         with patch('payment.views.MpesaClient') as mpesa_client:
-            mpesa_client.return_value.check_payment_status.return_value = 'failed'
+            mpesa_client.return_value.query_payment_status.return_value = {
+                'status': 'failed', 'receipt': None,
+            }
             call_command('expire_stale_payments')
         with patch('payment.views.MpesaClient') as mpesa_client:
             call_command('expire_stale_payments')
@@ -3044,9 +3130,11 @@ class TestExpireStalePayments:
         )
 
         with patch('payment.views.MpesaClient') as mpesa_client:
-            mpesa_client.return_value.check_payment_status.return_value = 'unknown'
+            mpesa_client.return_value.query_payment_status.return_value = {
+                'status': 'unknown', 'receipt': None,
+            }
             call_command('expire_stale_payments')
-        assert mpesa_client.return_value.check_payment_status.call_count == 1
+        assert mpesa_client.return_value.query_payment_status.call_count == 1
         assert PaymentAuditLog.objects.filter(
             transaction=transaction, action='unverified_success_retry'
         ).exists()
@@ -3072,10 +3160,12 @@ class TestExpireStalePayments:
         )
 
         with patch('payment.views.MpesaClient') as mpesa_client:
-            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            mpesa_client.return_value.query_payment_status.return_value = {
+                'status': 'completed', 'receipt': None,
+            }
             call_command('expire_stale_payments')
 
-        assert mpesa_client.return_value.check_payment_status.call_count == 1
+        assert mpesa_client.return_value.query_payment_status.call_count == 1
         transaction.refresh_from_db()
         assert transaction.status == 'completed'
 
@@ -3098,7 +3188,9 @@ class TestExpireStalePayments:
         )
 
         with patch('payment.views.MpesaClient') as mpesa_client:
-            mpesa_client.return_value.check_payment_status.return_value = 'completed'
+            mpesa_client.return_value.query_payment_status.return_value = {
+                'status': 'completed', 'receipt': None,
+            }
             call_command('expire_stale_payments')
 
         assert PaymentAuditLog.objects.filter(
@@ -3631,3 +3723,93 @@ class TestMpesaStatusResultThrottle:
 
         assert first.status_code == 200
         assert second.status_code == 429
+
+
+class TestMpesaCallbackThrottles:
+    @pytest.mark.parametrize(
+        'scope, url, payload',
+        [
+            (
+                'mpesa_callback',
+                '/api/payment/mpesa-callback/',
+                {'Body': {'stkCallback': {
+                    'CheckoutRequestID': 'THROTTLE-UNKNOWN',
+                    'ResultCode': 0,
+                    'CallbackMetadata': {'Item': []},
+                }}},
+            ),
+            (
+                'mpesa_callback',
+                '/api/payment/webhooks/mpesa/confirmation/',
+                {'TransID': 'C2B-THROTTLE'},
+            ),
+            (
+                'mpesa_validation',
+                '/api/payment/webhooks/mpesa/validation/',
+                {'TransID': 'TXN-THROTTLE', 'TransAmount': '100.00'},
+            ),
+            (
+                'mpesa_reversal_callback',
+                '/api/payment/webhooks/mpesa/reversal/',
+                {'Result': {'ResultCode': 0, 'TransactionID': 'R-THROTTLE'}},
+            ),
+        ],
+    )
+    def test_anonymous_webhook_is_throttled(
+        self, client, monkeypatch, scope, url, payload
+    ):
+        _set_throttle_rate(monkeypatch, scope, '1/min')
+
+        first = client.post(url, payload, content_type='application/json')
+        second = client.post(url, payload, content_type='application/json')
+
+        assert first.status_code == 200
+        assert second.status_code == 429
+
+    def test_callback_alias_shares_the_callback_throttle_scope(
+        self, client, monkeypatch
+    ):
+        _set_throttle_rate(monkeypatch, 'mpesa_callback', '1/min')
+
+        first = client.post(
+            '/api/payment/mpesa-callback/',
+            {'Body': {'stkCallback': {
+                'CheckoutRequestID': 'THROTTLE-ALIAS',
+                'ResultCode': 0,
+                'CallbackMetadata': {'Item': []},
+            }}},
+            content_type='application/json',
+        )
+        second = client.post(
+            '/api/payment/webhooks/mpesa/confirmation/',
+            {'TransID': 'C2B-THROTTLE-ALIAS'},
+            content_type='application/json',
+        )
+
+        assert first.status_code == 200
+        assert second.status_code == 429
+
+    def test_callback_throttle_bucket_is_per_source_ip(self, client, monkeypatch):
+        _set_throttle_rate(monkeypatch, 'mpesa_validation', '1/min')
+        payload = {'TransID': 'TXN-THROTTLE-IP', 'TransAmount': '100.00'}
+
+        first = client.post(
+            '/api/payment/webhooks/mpesa/validation/',
+            payload,
+            content_type='application/json',
+        )
+        same_ip = client.post(
+            '/api/payment/webhooks/mpesa/validation/',
+            payload,
+            content_type='application/json',
+        )
+        other_ip = client.post(
+            '/api/payment/webhooks/mpesa/validation/',
+            payload,
+            content_type='application/json',
+            REMOTE_ADDR='10.0.0.9',
+        )
+
+        assert first.status_code == 200
+        assert same_ip.status_code == 429
+        assert other_ip.status_code == 200

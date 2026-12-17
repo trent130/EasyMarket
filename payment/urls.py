@@ -21,14 +21,6 @@ urlpatterns = [
          views.mpesa_callback,
          name='mpesa-callback'),
 
-    # Transaction Management
-    path('transactions/<str:transaction_id>/refund/',
-         views.PaymentViewSet.as_view({'post': 'refund'}),
-         name='refund-payment'),
-    path('transactions/<str:transaction_id>/receipt/',
-         views.PaymentViewSet.as_view({'get': 'receipt'}),
-         name='payment-receipt'),
-
     # Payment History
     path('history/',
          views.PaymentViewSet.as_view({'get': 'history'}),
