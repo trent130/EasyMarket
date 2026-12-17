@@ -1247,6 +1247,17 @@ class TestProductCaching:
         assert second.status_code == 200
         assert len(second.json()['results']) == len(first.json()['results']) == 1
 
+    def test_distinct_query_strings_do_not_share_cache_entries(self, client):
+        category = CategoryFactory()
+        ProductFactory(category=category, title='Headphones')
+        ProductFactory(category=category, title='Charger')
+
+        priming = client.get(self.SEARCH, {'q': ['headphones', '']})
+        genuine = client.get(self.SEARCH, {'q': 'headphones'})
+
+        assert priming.json()['count'] == 2
+        assert genuine.json()['count'] == 1
+
     def test_authenticated_search_bypasses_the_cache(self, client, jwt_client_factory):
         category = CategoryFactory()
         ProductFactory(category=category)
@@ -1286,6 +1297,35 @@ class TestProductCaching:
         assert update.status_code == 200
 
         assert client.get(detail_url).json()['title'] == 'New title'
+
+    def test_numeric_slug_does_not_share_cache_with_numeric_id(self, client):
+        target = ProductFactory(title='Legitimate target')
+        impostor = ProductFactory(title='Attacker listing', slug=str(target.id))
+        cache.clear()
+
+        # Prime the slug cache for the product whose slug equals target.id.
+        slug_response = client.get(f'/api/products/products/slug/{impostor.slug}/')
+        assert slug_response.status_code == 200
+        assert slug_response.json()['id'] == impostor.id
+
+        # The numeric detail route must still resolve the target product by id.
+        id_response = client.get(f'/api/products/products/{target.id}/')
+        assert id_response.status_code == 200
+        assert id_response.json()['id'] == target.id
+
+    def test_deactivated_product_is_not_served_from_a_stale_detail_cache(self, client):
+        product = ProductFactory()
+        id_url = f'/api/products/products/{product.id}/'
+        slug_url = f'/api/products/products/slug/{product.slug}/'
+        assert client.get(id_url).status_code == 200
+        assert client.get(slug_url).status_code == 200
+
+        # Deactivate behind the view's back so no invalidation runs: only the
+        # visibility re-check can refuse the stale cached payloads.
+        Product.objects.filter(pk=product.pk).update(is_active=False)
+
+        assert client.get(id_url).status_code == 404
+        assert client.get(slug_url).status_code == 404
 
 
 class TestProductSearchCategoryValidation:

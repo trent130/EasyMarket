@@ -28,6 +28,7 @@ from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
+from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.serializers import (
     TokenObtainPairSerializer,
     TokenObtainSerializer,
@@ -78,6 +79,7 @@ from .utils.lockout import (
 from .utils.sessions import (
     blacklist_jti,
     blacklist_user_tokens,
+    claim_refresh_jti,
     revoke_access_token,
     revoke_session_access,
     revoke_user_tokens,
@@ -795,11 +797,14 @@ def validate_backup_code(request):
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def signout(request):
-    """Logout a user, revoking the presented access and refresh tokens."""
-    # Targeted access-token revocation: only this token's jti is recorded
-    # (TTL = remaining lifetime), so the user's other sessions stay valid.
-    # Fails closed (503) when the security cache is unavailable.
+    """Logout a user, terminating the login session the request belongs to."""
+    # Targeted session revocation: this access token's jti and every sibling
+    # access token of the same login session (``sid``) are rejected until they
+    # expire, so the user's other sessions stay valid. Fails closed (503) when
+    # the security cache is unavailable.
+    sid = request.auth.get('sid') if request.auth else None
     revoke_access_token(request.auth)
+    revoke_session_access(sid)
     refresh_token = (
         request.data.get('refresh')
         or request.META.get('HTTP_X_REFRESH_TOKEN')
@@ -808,10 +813,22 @@ def signout(request):
         try:
             token = RefreshToken(refresh_token)
             jti = token['jti']
-            token.blacklist()
-            UserSession.objects.filter(jti=jti).update(is_active=False)
+            # Only the caller's own refresh token, and only one of the session
+            # being logged out, may be blacklisted by this request.
+            token_sid = token.get('sid')
+            if str(token.get('user_id')) == str(request.user.pk) and not (
+                sid and token_sid and str(token_sid) != str(sid)
+            ):
+                token.blacklist()
+                UserSession.objects.filter(jti=jti).update(is_active=False)
         except Exception:
             pass
+    if sid:
+        session = UserSession.objects.filter(pk=sid, user=request.user).first()
+        if session is not None:
+            blacklist_jti(session.jti)
+            session.is_active = False
+            session.save(update_fields=['is_active'])
     logout(request)
     return Response({'message': 'Logout successful'}, status=status.HTTP_200_OK)
 
@@ -1008,6 +1025,15 @@ class CustomTokenRefreshSerializer(TokenRefreshSerializer):
                 raise AuthenticationFailed(
                     'Session has been terminated', code='session_terminated'
                 )
+            # Single-use redemption: only the request that wins this atomic
+            # claim may rotate the token. Without it the blacklist check
+            # inside super().validate() and the blacklist write happen as two
+            # separate statements, so concurrent exchanges of one refresh
+            # token all pass the check and each returns a new token pair. A
+            # request that loses the race is refused exactly like a token
+            # that is already blacklisted.
+            if not claim_refresh_jti(old_jti, old_token['exp']):
+                raise TokenError('Token is blacklisted')
         data = super().validate(attrs)
         new_refresh = data.get('refresh')
         if old_jti and new_refresh:

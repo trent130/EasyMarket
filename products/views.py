@@ -1,4 +1,6 @@
+import hashlib
 import logging
+from urllib.parse import urlencode
 
 from django.conf import settings
 from django.core.cache import cache
@@ -7,7 +9,6 @@ from django.db.models import Count, F, Prefetch, Q
 from django.http import Http404
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
-from django.utils.text import slugify
 from rest_framework import filters, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.permissions import AllowAny, IsAuthenticated
@@ -47,12 +48,19 @@ def get_cache_key(prefix, identifier):
     return f'{CACHE_PREFIX}{prefix}:{identifier}'
 
 
-def invalidate_product_cache(slug=None):
+def invalidate_product_cache(slug=None, product_id=None):
     """Invalidate product caches, compatible with any cache backend"""
     if hasattr(cache, 'delete_pattern'):
         cache.delete_pattern(f'{CACHE_PREFIX}list:*')
     if slug:
-        cache.delete(get_cache_key('detail', slug))
+        cache.delete(get_cache_key('detail:slug', slug))
+    if product_id is not None:
+        cache.delete(get_cache_key('detail:id', product_id))
+
+
+def is_publicly_visible(product_id):
+    """Whether a cached product id still resolves for anonymous visitors."""
+    return Product.objects.visible().filter(pk=product_id).exists()
 
 
 class ProductViewSet(viewsets.ModelViewSet):
@@ -209,16 +217,23 @@ class ProductViewSet(viewsets.ModelViewSet):
                     'detail': 'Product identifier not provided'
                 }, status=status.HTTP_400_BAD_REQUEST)
 
-            cache_key = get_cache_key('detail', lookup_value)
+            # Keep id and slug lookups in separate cache namespaces so a
+            # numeric slug can never satisfy a numeric primary-key lookup.
+            lookup_kind = 'detail:id' if lookup_value.isdigit() else 'detail:slug'
+            cache_key = get_cache_key(lookup_kind, lookup_value)
             cached_results = None if request.user.is_authenticated else cache.get(cache_key)
 
             if cached_results is not None:
                 logger.debug(f"Returning cached product data for: {lookup_value}")
-                if cached_results.get('id'):
+                # A cached payload is only served while the product is still
+                # publicly visible; deactivation may not have reached every
+                # key spelling, so re-check before trusting the entry.
+                if cached_results.get('id') and is_publicly_visible(cached_results['id']):
                     # The counter is not cached, so keep counting even when
                     # the rest of the payload is served from cache.
                     self.increment_views(cached_results['id'], request)
-                return Response(self._with_fresh_views_count(cached_results))
+                    return Response(self._with_fresh_views_count(cached_results))
+                cache.delete(cache_key)
 
             # Get product
             product = self.get_object()
@@ -259,14 +274,15 @@ class ProductViewSet(viewsets.ModelViewSet):
         This method is called directly from URL patterns, not as a DRF action
         """
         try:
-            cache_key = get_cache_key('detail', slug)
+            cache_key = get_cache_key('detail:slug', slug)
             cached_results = None if request.user.is_authenticated else cache.get(cache_key)
 
             if cached_results is not None:
                 logger.debug(f"Returning cached product data for slug: {slug}")
-                if cached_results.get('id'):
+                if cached_results.get('id') and is_publicly_visible(cached_results['id']):
                     self.increment_views(cached_results['id'], request)
-                return Response(self._with_fresh_views_count(cached_results))
+                    return Response(self._with_fresh_views_count(cached_results))
+                cache.delete(cache_key)
 
             # Get product by slug
             product = get_object_or_404(
@@ -334,14 +350,14 @@ class ProductViewSet(viewsets.ModelViewSet):
     def perform_update(self, serializer):
         """Update product with cache management"""
         product = serializer.save()
-        invalidate_product_cache(slug=product.slug)
+        invalidate_product_cache(slug=product.slug, product_id=product.pk)
         logger.info(f'Product updated: {product.id}')
 
     def perform_destroy(self, instance):
         """Soft delete with cache management"""
         instance.is_active = False
         instance.save()
-        invalidate_product_cache(slug=instance.slug)
+        invalidate_product_cache(slug=instance.slug, product_id=instance.pk)
         logger.info(f'Product deactivated: {instance.id}')
 
     @action(detail=False, methods=['get'])
@@ -351,7 +367,11 @@ class ProductViewSet(viewsets.ModelViewSet):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
-        cache_key = get_cache_key('search', slugify(str(request.query_params)))
+        canonical_params = urlencode(sorted(request.query_params.lists()), doseq=True)
+        cache_key = get_cache_key(
+            'search',
+            hashlib.sha256(canonical_params.encode('utf-8')).hexdigest(),
+        )
         cached_results = None if request.user.is_authenticated else cache.get(cache_key)
         
         if cached_results:
@@ -504,7 +524,7 @@ class ProductViewSet(viewsets.ModelViewSet):
             else:
                 product.update_stock(new_stock)
             
-            invalidate_product_cache(slug=product.slug)
+            invalidate_product_cache(slug=product.slug, product_id=product.pk)
             serializer = self.get_serializer(product)
             return Response(serializer.data)
         except (TypeError, ValueError, ValidationError) as e:
@@ -535,7 +555,8 @@ class ProductViewSet(viewsets.ModelViewSet):
 
         invalidate_product_cache()
         for product in products:
-            cache.delete(get_cache_key('detail', product.slug))
+            cache.delete(get_cache_key('detail:slug', product.slug))
+            cache.delete(get_cache_key('detail:id', product.pk))
 
         return Response(status=status.HTTP_204_NO_CONTENT)
 
@@ -701,7 +722,7 @@ class ProductViewSet(viewsets.ModelViewSet):
                 product.save()
 
                 # Clear caches
-                invalidate_product_cache()
+                invalidate_product_cache(slug=product.slug, product_id=product.pk)
 
                 return Response(
                     ProductDetailSerializer(product, context={'request': request}).data,

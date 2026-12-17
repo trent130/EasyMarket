@@ -18,7 +18,7 @@ def get_user_from_token(raw_token):
     from rest_framework_simplejwt.tokens import AccessToken
 
     from users.utils.security_cache import AuthBackendUnavailable
-    from users.utils.sessions import is_access_token_revoked
+    from users.utils.sessions import is_access_token_revoked, is_session_revoked
     from users.utils.two_factor import requires_2fa
 
     user_model = get_user_model()
@@ -33,13 +33,16 @@ def get_user_from_token(raw_token):
     # or 2FA change carries a stale token_version and must stop working.
     if token.get('token_version', 0) != getattr(user, 'token_version', 0):
         return AnonymousUser()
-    # Logout records the exact access token's jti in the security cache until
-    # it expires; the WebSocket path must honour that revocation too. On a
-    # cache outage the revocation state is unknowable, so reject the handshake
-    # cleanly (the HTTP path answers 503) instead of raising out of the
-    # middleware.
+    # Logout records the exact access token's jti, and the login session's sid,
+    # in the security cache; the WebSocket path must honour both revocations
+    # like the HTTP backend does, so a sibling access token of a logged-out
+    # session cannot open a socket either. On a cache outage the revocation
+    # state is unknowable, so reject the handshake cleanly (the HTTP path
+    # answers 503) instead of raising out of the middleware.
     try:
-        revoked = is_access_token_revoked(token.get('jti'))
+        revoked = is_access_token_revoked(token.get('jti')) or is_session_revoked(
+            token.get('sid')
+        )
     except AuthBackendUnavailable:
         return AnonymousUser()
     if revoked:

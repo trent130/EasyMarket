@@ -15,6 +15,7 @@ from rest_framework.decorators import (
     permission_classes,
     throttle_classes,
 )
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.throttling import SimpleRateThrottle
@@ -40,20 +41,34 @@ PAYMENT_TIMEOUT_SECONDS = 120
 CLOSED_ORDER_STATUSES = ('canceled', 'refunded', 'returned')
 
 
-class MpesaStatusResultThrottle(SimpleRateThrottle):
-    """IP-keyed throttle for the anonymous M-Pesa status-result webhook.
+class MpesaWebhookThrottle(SimpleRateThrottle):
+    """IP-keyed throttle base for the anonymous M-Pesa webhooks.
 
     SimpleRateThrottle (not AnonRateThrottle) so a caller presenting a valid
     token cannot bypass the limit on this unauthenticated callback.
     """
-
-    scope = 'mpesa_status_result'
 
     def get_cache_key(self, request, view):
         return self.cache_format % {
             'scope': self.scope,
             'ident': self.get_ident(request),
         }
+
+
+class MpesaStatusResultThrottle(MpesaWebhookThrottle):
+    scope = 'mpesa_status_result'
+
+
+class MpesaCallbackThrottle(MpesaWebhookThrottle):
+    scope = 'mpesa_callback'
+
+
+class MpesaValidationThrottle(MpesaWebhookThrottle):
+    scope = 'mpesa_validation'
+
+
+class MpesaReversalCallbackThrottle(MpesaWebhookThrottle):
+    scope = 'mpesa_reversal_callback'
 
 
 def _normalise_payment_status(value):
@@ -320,21 +335,15 @@ def _record_refund_required(transaction, order, mpesa_receipt, reason):
 def _record_unverified_success(transaction, callback_data):
     """Keep a success callback Daraja could not confirm yet.
 
-    The receipt is stored as unverified evidence (never overwriting one) and
-    an audit row marks the attempt so a later provider query - verify_payment
-    or expire_stale_payments - can complete or close it. It never completes
-    the order on its own.
+    The callback body is unauthenticated, so its receipt is kept only as
+    bounded audit evidence: it is never written to
+    ``Transaction.mpesa_receipt``, which the refund path treats as the
+    provider-issued receipt. An audit row marks the attempt so a later
+    provider query - verify_payment or expire_stale_payments - can complete
+    or close it and store Daraja's own receipt. It never completes the order
+    on its own.
     """
     receipt = _callback_receipt(callback_data)
-    stored = False
-    if receipt:
-        stored = bool(
-            Transaction.objects.filter(
-                pk=transaction.pk, mpesa_receipt=''
-            ).update(mpesa_receipt=receipt)
-        )
-        if stored:
-            transaction.mpesa_receipt = receipt
     PaymentAuditLog.objects.create(
         transaction=transaction,
         order=transaction.order,
@@ -345,7 +354,6 @@ def _record_unverified_success(transaction, callback_data):
             'raw_body': _bounded_body(callback_data),
         },
     )
-    return stored
 
 
 def _query_provider_status(transaction):
@@ -912,6 +920,8 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
         permission_classes=[IsAppAdmin, TwoFactorVerified],
     )
     def refund(self, request, transaction_id=None):
+        if not IsAppAdmin().has_permission(request, self):
+            raise PermissionDenied
         # Staff can refund any transaction, so do not scope this to the
         # requesting user's queryset.
         transaction = get_object_or_404(
@@ -1092,6 +1102,7 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
 
 @api_view(['POST'])
 @permission_classes([AllowAny])
+@throttle_classes([MpesaCallbackThrottle])
 def mpesa_callback(request):
     """Handle an STK result callback.
 
@@ -1281,6 +1292,7 @@ def mpesa_callback(request):
 
 @api_view(['POST'])
 @permission_classes([AllowAny])
+@throttle_classes([MpesaValidationThrottle])
 def mpesa_validation(request):
     """Handle an M-Pesa validation callback.
 
@@ -1304,6 +1316,7 @@ def mpesa_validation(request):
 
 @api_view(['POST'])
 @permission_classes([AllowAny])
+@throttle_classes([MpesaReversalCallbackThrottle])
 def mpesa_reversal_callback(request):
     """Handle an M-Pesa reversal (refund) result callback.
 

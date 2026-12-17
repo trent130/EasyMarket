@@ -73,6 +73,16 @@ class TestEndpointsReturn503:
         )
         assert resp.status_code == 503
 
+    def test_refresh_redemption_fails_closed(self, client, cache_down):
+        user = make_user()
+        refresh = RefreshToken.for_user(user)
+        resp = client.post(
+            '/api/users/auth/token/refresh/',
+            {'refresh': str(refresh)},
+            content_type='application/json',
+        )
+        assert resp.status_code == 503
+
     def test_challenge_lookup_fails_closed(self, client, monkeypatch):
         user = make_user(enable_2fa=True)
         challenge = tf_utils.create_challenge_token(user)
