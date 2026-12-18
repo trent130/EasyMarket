@@ -64,7 +64,7 @@ class TestSystemAPI:
             def set(self, *args, **kwargs):
                 raise RuntimeError('cache down')
 
-        monkeypatch.setattr('adminapp.views.cache', _BrokenCache())
+        monkeypatch.setattr('adminapp.views.system.cache', _BrokenCache())
 
         resp = admin_client.get(f'{ADMIN}/system/health/')
 
