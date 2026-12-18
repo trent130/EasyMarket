@@ -11,7 +11,6 @@ from rest_framework_simplejwt.token_blacklist.models import (
 )
 from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 
-from users import views as user_views
 from users.models import UserSession
 from users.utils import sessions as session_utils
 
@@ -100,7 +99,7 @@ class TestConcurrentRefreshRedemption:
             barrier.wait(timeout=10)
             return claim(jti, exp)
 
-        monkeypatch.setattr(user_views, 'claim_refresh_jti', claim_together)
+        monkeypatch.setattr('users.views.tokens.claim_refresh_jti', claim_together)
 
         def redeem(_):
             try:

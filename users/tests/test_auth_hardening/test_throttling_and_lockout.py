@@ -278,7 +278,7 @@ class TestThrottlingAndLockout:
         # Simulate losing the single-use race: the code verifies but the
         # challenge cannot be claimed.
         with monkeypatch.context() as m:
-            m.setattr(user_views, 'consume_challenge_token', lambda jti: False)
+            m.setattr('users.views.two_factor.consume_challenge_token', lambda jti: False)
             resp = client.post(
                 '/api/users/auth/2fa/challenge/',
                 {'challenge_token': challenge, 'token': pyotp.TOTP(secret).now()},
