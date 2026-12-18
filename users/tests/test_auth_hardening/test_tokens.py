@@ -236,6 +236,7 @@ class TestTokenEndpointSessions:
         ).exists()
 
 
+@pytest.mark.django_db(transaction=True)
 class TestWebsocketTokenRevocation:
     """The WS middleware honours the jti revocation recorded by logout.
 
