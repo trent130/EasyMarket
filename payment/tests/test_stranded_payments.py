@@ -1,5 +1,4 @@
 from decimal import Decimal
-from unittest.mock import patch
 
 import pytest
 
@@ -12,6 +11,7 @@ from tests.factories import (
 )
 
 from .helpers import (
+    _patch_mpesa_client,
     _post_reversal,
     _reversal_payload,
 )
@@ -50,7 +50,7 @@ class TestStrandedPayments:
         )
         assert canceled.status_code == 200
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.check_payment_status.return_value = 'completed'
             response = client.post(
                 '/api/payment/mpesa-callback/',
@@ -69,7 +69,7 @@ class TestStrandedPayments:
         assert order.payment_status is False
 
         admin = CustomUserFactory(is_staff=True)
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.process_refund.return_value = {
                 'success': True,
                 'conversation_id': 'CONV-R1',
@@ -110,7 +110,7 @@ class TestStrandedPayments:
         transaction.refresh_from_db()
         assert transaction.order_id is None
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.check_payment_status.return_value = 'completed'
             response = client.post(
                 '/api/payment/mpesa-callback/',
@@ -123,7 +123,7 @@ class TestStrandedPayments:
         assert transaction.refund_required is True
 
         admin = CustomUserFactory(is_staff=True)
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.process_refund.return_value = {
                 'success': True,
                 'conversation_id': 'CONV-DEL',
@@ -148,7 +148,7 @@ class TestStrandedPayments:
         )
         url = f'/api/payment/transactions/{transaction.transaction_id}/refund/'
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.process_refund.return_value = {
                 'success': True,
                 'conversation_id': 'CONV-P1',
@@ -169,7 +169,7 @@ class TestStrandedPayments:
         assert audit.details['refunded_total'] == '10.00'
 
         # 95.00 is more than the 90.00 that is still refundable.
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             over = jwt_client_factory(admin).post(
                 url,
                 {'amount': '95.00', 'reason': 'Partial damage'},
@@ -179,7 +179,7 @@ class TestStrandedPayments:
         mpesa_client.assert_not_called()
 
         # Omitting the amount defaults to what is still refundable.
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.process_refund.return_value = {
                 'success': True,
                 'conversation_id': 'CONV-P2',
@@ -220,7 +220,7 @@ class TestStrandedPayments:
             checkout_request_id='R5-DUP',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.query_payment_status.return_value = {'status': 'completed', 'receipt': None}
             response = client.post(
                 '/api/payment/mpesa-callback/',
@@ -235,7 +235,7 @@ class TestStrandedPayments:
         assert duplicate.mpesa_receipt == 'R-DUP'
 
         admin = CustomUserFactory(is_staff=True)
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.process_refund.return_value = {
                 'success': True,
                 'conversation_id': 'CONV-DUP',
@@ -266,7 +266,7 @@ class TestStrandedPayments:
             status='failed',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.check_payment_status.side_effect = Exception('down')
             response = client.post(
                 '/api/payment/mpesa-callback/',
@@ -310,7 +310,7 @@ class TestStrandedPayments:
             details={},
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.query_payment_status.return_value = {
                 'status': 'completed', 'receipt': None,
             }
@@ -340,7 +340,7 @@ class TestStrandedPayments:
             details={'mpesa_receipt': 'ATTACKER-RECEIPT'},
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.query_payment_status.return_value = {
                 'status': 'completed', 'receipt': 'R-PROVIDER',
             }
@@ -371,12 +371,12 @@ class TestStrandedPayments:
             details={},
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.query_payment_status.return_value = {
                 'status': 'failed', 'receipt': None,
             }
             call_command('expire_stale_payments')
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             call_command('expire_stale_payments')
 
         transaction.refresh_from_db()
@@ -400,7 +400,7 @@ class TestStrandedPayments:
         transaction.refresh_from_db()
         assert transaction.order_id is None
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.query_payment_status.return_value = {'status': 'completed', 'receipt': None}
             response = client.post(
                 '/api/payment/mpesa-callback/',
@@ -428,7 +428,7 @@ class TestStrandedPayments:
             checkout_request_id='R-CLOSED',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.query_payment_status.return_value = {'status': 'completed', 'receipt': None}
             response = client.post(
                 '/api/payment/mpesa-callback/',

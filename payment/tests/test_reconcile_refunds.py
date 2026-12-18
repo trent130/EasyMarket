@@ -1,6 +1,5 @@
 from datetime import timedelta
 from decimal import Decimal
-from unittest.mock import patch
 
 import pytest
 from django.utils import timezone
@@ -14,6 +13,7 @@ from tests.factories import (
 )
 
 from .helpers import (
+    _patch_mpesa_client,
     _post_reversal,
 )
 
@@ -47,7 +47,7 @@ class TestReconcileRefunds:
 
         order, transaction = self._stuck_claim()
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.query_transaction_status.return_value = {
                 'success': True,
                 'status': 'reversed',
@@ -73,7 +73,7 @@ class TestReconcileRefunds:
 
         order, transaction = self._stuck_claim()
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.query_transaction_status.return_value = {
                 'success': True,
                 'status': 'rejected',
@@ -96,7 +96,7 @@ class TestReconcileRefunds:
 
         _, transaction = self._stuck_claim()
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.query_transaction_status.return_value = {
                 'success': True,
                 'status': None,
@@ -116,7 +116,7 @@ class TestReconcileRefunds:
 
         _, transaction = self._stuck_claim()
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.query_transaction_status.side_effect = Exception('down')
             call_command('reconcile_refunds')
 
@@ -313,7 +313,7 @@ class TestReconcileRefunds:
         assert audit.details['source'] == 'manual'
         assert audit.details['reason'] == 'Daraja shows no reversal'
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.process_refund.return_value = {
                 'success': True,
                 'conversation_id': 'CONV-RETRY',

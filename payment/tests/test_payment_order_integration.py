@@ -1,4 +1,3 @@
-from unittest.mock import patch
 
 import pytest
 
@@ -10,7 +9,7 @@ from tests.factories import (
     TransactionFactory,
 )
 
-from .helpers import _callback_payload
+from .helpers import _callback_payload, _patch_mpesa_client
 
 pytestmark = pytest.mark.django_db
 
@@ -38,7 +37,7 @@ class TestPaymentOrderIntegration:
             checkout_request_id='CALLBACK-CONSUME',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.query_payment_status.return_value = {
                 'status': 'completed',
                 'receipt': 'MPESA-RECEIPT',
@@ -87,7 +86,7 @@ class TestPaymentOrderIntegration:
         assert created.status_code == 201
         order_id = created.json()['id']
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.stk_push.return_value = {
                 'ResponseCode': '0',
                 'MerchantRequestID': 'MR-F2',
@@ -100,7 +99,7 @@ class TestPaymentOrderIntegration:
             )
         assert payment.status_code == 200
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.check_payment_status.return_value = 'failed'
             failed = client.post(
                 '/api/payment/mpesa-callback/',

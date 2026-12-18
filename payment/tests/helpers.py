@@ -1,4 +1,5 @@
-from unittest.mock import patch
+from contextlib import ExitStack, contextmanager
+from unittest.mock import MagicMock, patch
 
 from rest_framework.settings import api_settings
 
@@ -19,7 +20,7 @@ def _post_reversal(client, payload, provider_status='reversed'):
     The callback never settles a success from the body alone, so a test that
     expects a settlement must answer the provider query too.
     """
-    with patch('payment.views.MpesaClient') as mpesa_client:
+    with _patch_mpesa_client() as mpesa_client:
         mpesa_client.return_value.query_transaction_status.return_value = {
             'success': True,
             'status': provider_status,
@@ -51,3 +52,23 @@ def _reversal_payload(conversation_id, receipt):
         'TransactionID': receipt,
         'ResultCode': 0,
     }}
+
+
+@contextmanager
+def _patch_mpesa_client():
+    """Patch MpesaClient everywhere the payment views package uses it.
+
+    The views used to live in one module with a single patch target. After
+    the split the same client is resolved from several sub-modules, so one
+    shared mock is installed in each of them to keep the old semantics.
+    """
+    mock = MagicMock()
+    targets = (
+        'payment.views.payment_state.MpesaClient',
+        'payment.views.refunds.MpesaClient',
+        'payment.views.viewsets.MpesaClient',
+    )
+    with ExitStack() as stack:
+        for target in targets:
+            stack.enter_context(patch(target, mock))
+        yield mock

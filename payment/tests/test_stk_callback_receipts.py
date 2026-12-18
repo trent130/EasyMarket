@@ -1,5 +1,4 @@
 from decimal import Decimal
-from unittest.mock import patch
 
 import pytest
 
@@ -10,7 +9,7 @@ from tests.factories import (
     TransactionFactory,
 )
 
-from .helpers import _callback_payload
+from .helpers import _callback_payload, _patch_mpesa_client
 
 pytestmark = pytest.mark.django_db
 
@@ -30,7 +29,7 @@ class TestStkCallbackReceipts:
             checkout_request_id='M1-SECOND',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.query_payment_status.return_value = {'status': 'completed', 'receipt': None}
             client.post(
                 '/api/payment/mpesa-callback/',
@@ -64,7 +63,7 @@ class TestStkCallbackReceipts:
             checkout_request_id='M2-RACE',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.check_payment_status.return_value = 'completed'
             verify = jwt_client_factory(user).post(
                 '/api/payment/verify/',
@@ -79,7 +78,7 @@ class TestStkCallbackReceipts:
         assert transaction.status == 'completed'
         assert transaction.mpesa_receipt == ''
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.query_payment_status.return_value = {
                 'status': 'completed', 'receipt': None,
             }
@@ -105,7 +104,7 @@ class TestStkCallbackReceipts:
             mpesa_receipt='REAL-RECEIPT',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.query_payment_status.return_value = {
                 'status': 'completed', 'receipt': None,
             }
@@ -147,7 +146,7 @@ class TestStkCallbackReceipts:
             ]},
         }}}
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.query_payment_status.return_value = {
                 'status': 'completed',
                 'receipt': 'PROVIDER-REAL',
@@ -213,7 +212,7 @@ class TestStkCallbackReceipts:
             status='completed',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             # Daraja's own record disagrees with the callback body.
             mpesa_client.return_value.query_payment_status.return_value = {
                 'status': 'completed', 'receipt': 'PROVIDER-RECEIPT',
@@ -246,7 +245,7 @@ class TestStkCallbackReceipts:
             status='completed',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.query_payment_status.return_value = {
                 'status': 'completed', 'receipt': 'RECEIPT-1',
             }
@@ -277,7 +276,7 @@ class TestStkCallbackReceipts:
             status='completed',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.query_payment_status.side_effect = Exception('down')
             response = client.post(
                 '/api/payment/mpesa-callback/',
@@ -300,7 +299,7 @@ class TestStkCallbackReceipts:
             checkout_request_id='M2-LATE',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.check_payment_status.return_value = 'failed'
             client.post(
                 '/api/payment/mpesa-callback/',
@@ -310,7 +309,7 @@ class TestStkCallbackReceipts:
         transaction.refresh_from_db()
         assert transaction.status == 'failed'
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.check_payment_status.return_value = 'completed'
             client.post(
                 '/api/payment/mpesa-callback/',

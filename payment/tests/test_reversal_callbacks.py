@@ -1,5 +1,4 @@
 from decimal import Decimal
-from unittest.mock import patch
 
 import pytest
 
@@ -11,6 +10,7 @@ from tests.factories import (
 )
 
 from .helpers import (
+    _patch_mpesa_client,
     _post_reversal,
     _reversal_payload,
 )
@@ -33,7 +33,7 @@ class TestReversalSettlement:
             refund_amount=Decimal('100.00'),
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             response = client.post(
                 '/api/payment/webhooks/mpesa/reversal/',
                 # Daraja does not always echo the ConversationID, and the
@@ -262,7 +262,7 @@ class TestReversalCallbackHardening:
     ):
         order, transaction = self._claim()
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             response = client.post(
                 '/api/payment/webhooks/mpesa/reversal/',
                 {'Result': {
@@ -295,7 +295,7 @@ class TestReversalCallbackHardening:
     ):
         order, transaction = self._claim()
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             if provider_answer == 'unreachable':
                 mpesa_client.return_value.query_transaction_status.side_effect = (
                     Exception('Daraja is down')
@@ -345,7 +345,7 @@ class TestReversalCallbackHardening:
             'ResultCode': 0,
         }}
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.query_transaction_status.return_value = {
                 'success': True,
                 'status': 'reversed',
@@ -383,7 +383,7 @@ class TestReversalCallbackHardening:
     def test_genuine_failure_after_a_forged_attempt_is_applied(self, client):
         order, transaction = self._claim()
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             forged = client.post(
                 '/api/payment/webhooks/mpesa/reversal/',
                 {'Result': {
@@ -429,7 +429,7 @@ class TestReversalCallbackHardening:
     def test_callback_aliases_cannot_settle_from_the_body(self, client, url):
         order, transaction = self._claim()
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             response = client.post(
                 url,
                 {'Result': {

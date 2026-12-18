@@ -1,5 +1,4 @@
 from decimal import Decimal
-from unittest.mock import patch
 
 import pytest
 
@@ -12,6 +11,7 @@ from tests.factories import (
 )
 
 from .helpers import (
+    _patch_mpesa_client,
     _post_reversal,
 )
 
@@ -38,7 +38,7 @@ class TestRefundAPI:
             user=user, order=order, status='completed'
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             response = jwt_client_factory(user).post(
                 f'/api/payment/transactions/{transaction.transaction_id}/refund/',
                 {'reason': 'Defective item'},
@@ -64,7 +64,7 @@ class TestRefundAPI:
             mpesa_receipt='R-DOTTED',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.process_refund.return_value = {
                 'success': True,
                 'conversation_id': 'CONV-DOTTED',
@@ -112,7 +112,7 @@ class TestRefundAPI:
             mpesa_receipt='R-ROLE-ADMIN',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.process_refund.return_value = {
                 'success': True,
                 'conversation_id': 'CONV-ROLE-ADMIN',
@@ -140,7 +140,7 @@ class TestRefundAPI:
         )
         url = f'/api/payment/transactions/{transaction.transaction_id}/refund/'
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             denied = jwt_client_factory(admin).post(
                 url, {'reason': 'Defective item'},
                 content_type='application/json',
@@ -156,7 +156,7 @@ class TestRefundAPI:
         token['2fa'] = True
         verified_client = APIClient()
         verified_client.credentials(HTTP_AUTHORIZATION=f'Bearer {token}')
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.process_refund.return_value = {
                 'success': True,
                 'conversation_id': 'CONV-2FA',
@@ -177,7 +177,7 @@ class TestRefundAPI:
             user=admin, order=order, status='completed'
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             response = jwt_client_factory(admin).post(
                 f'/api/payment/transactions/{transaction.transaction_id}/refund/',
                 {'reason': 'Defective item'},
@@ -200,7 +200,7 @@ class TestRefundAPI:
             mpesa_receipt='MPESA-RECEIPT-1',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.process_refund.return_value = {
                 'success': True,
                 'refund_id': 'CONV-1',
@@ -252,7 +252,7 @@ class TestRefundAPI:
             user=admin, order=order, status='completed', mpesa_receipt='R-1'
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.process_refund.return_value = {
                 'success': False,
                 'message': 'Reversal rejected',
@@ -280,7 +280,7 @@ class TestRefundAPI:
             user=admin, order=order, status='completed', mpesa_receipt=''
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             response = jwt_client_factory(admin).post(
                 f'/api/payment/transactions/{transaction.transaction_id}/refund/',
                 {'reason': 'Defective item'},
@@ -301,7 +301,7 @@ class TestRefundAPI:
         )
         url = f'/api/payment/transactions/{transaction.transaction_id}/refund/'
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.process_refund.return_value = {
                 'success': True,
                 'conversation_id': 'CONV-1',
@@ -357,7 +357,7 @@ class TestRefundAPI:
         )
         url = f'/api/payment/transactions/{transaction.transaction_id}/refund/'
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.process_refund.side_effect = Exception('timeout')
             first = jwt_client_factory(admin).post(
                 url, {'reason': 'Defective'},
@@ -386,7 +386,7 @@ class TestRefundAPI:
             mpesa_receipt='R-PART',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.process_refund.return_value = {
                 'success': True,
                 'conversation_id': 'CONV-PART',

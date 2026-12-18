@@ -1,6 +1,5 @@
 from datetime import timedelta
 from decimal import Decimal
-from unittest.mock import patch
 
 import pytest
 from django.utils import timezone
@@ -12,6 +11,8 @@ from tests.factories import (
     OrderFactory,
     TransactionFactory,
 )
+
+from .helpers import _patch_mpesa_client
 
 pytestmark = pytest.mark.django_db
 
@@ -30,7 +31,7 @@ class TestCheckoutAPI:
             status='failed',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.check_payment_status.return_value = 'completed'
             response = jwt_client_factory(user).post(
                 '/api/payment/verify/',
@@ -62,7 +63,7 @@ class TestCheckoutAPI:
         user = CustomUserFactory()
         order = OrderFactory(user=CustomUserFactory(), payment_method='MPESA')
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             response = jwt_client_factory(user).post(
                 '/api/payment/mpesa/',
                 {'phone_number': '254700000000', 'order_id': order.id},
@@ -76,7 +77,7 @@ class TestCheckoutAPI:
         user = CustomUserFactory()
         order = OrderFactory(user=user, payment_method='MPESA')
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.stk_push.return_value = {
                 'ResponseCode': '0',
                 'MerchantRequestID': 'MR-1',
@@ -107,7 +108,7 @@ class TestCheckoutAPI:
             reference=f'Order-{order.id}',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             response = jwt_client_factory(attacker).post(
                 '/api/payment/verify/',
                 {
@@ -129,7 +130,7 @@ class TestCheckoutAPI:
             reference=f'Order-{order.id}',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.check_payment_status.return_value = 'PENDING'
             response = jwt_client_factory(user).post(
                 '/api/payment/verify/',
@@ -157,7 +158,7 @@ class TestCheckoutAPI:
             checkout_request_id='UNKNOWN-CODE',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.check_payment_status.return_value = 'unknown'
             response = jwt_client_factory(user).post(
                 '/api/payment/verify/',
@@ -188,7 +189,7 @@ class TestCheckoutAPI:
             timestamp=timezone.now() - timedelta(seconds=200)
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.check_payment_status.return_value = 'completed'
             response = jwt_client_factory(user).post(
                 '/api/payment/verify/',
@@ -219,7 +220,7 @@ class TestCheckoutAPI:
             timestamp=timezone.now() - timedelta(seconds=200)
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.check_payment_status.side_effect = Exception('down')
             response = jwt_client_factory(user).post(
                 '/api/payment/verify/',
@@ -245,7 +246,7 @@ class TestCheckoutAPI:
             reference=f'Order-{order.id}',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.check_payment_status.return_value = 'COMPLETED'
             response = jwt_client_factory(user).post(
                 '/api/payment/verify/',
@@ -270,7 +271,7 @@ class TestCheckoutAPI:
         user = CustomUserFactory()
         order = OrderFactory(user=user, payment_method='MPESA')
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             def cancel_before_create(*args, **kwargs):
                 # Simulates a cancel that slipped in after the unlocked
                 # lookup but before the attempt row was created.
@@ -291,7 +292,7 @@ class TestCheckoutAPI:
         user = CustomUserFactory()
         order = OrderFactory(user=user, payment_method='MPESA')
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.stk_push.side_effect = [
                 {
                     'ResponseCode': '0',
@@ -341,7 +342,7 @@ class TestCheckoutAPI:
                 'CheckoutRequestID': 'CR-ORDER',
             }
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.stk_push.side_effect = fake_push
             response = jwt_client_factory(user).post(
                 '/api/payment/mpesa/',
@@ -359,7 +360,7 @@ class TestCheckoutAPI:
         user = CustomUserFactory()
         order = OrderFactory(user=user, payment_method='MPESA')
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.stk_push.side_effect = Exception('provider down')
             response = jwt_client_factory(user).post(
                 '/api/payment/mpesa/',

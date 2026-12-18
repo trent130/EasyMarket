@@ -1,5 +1,4 @@
 from decimal import Decimal
-from unittest.mock import patch
 
 import pytest
 from django.test import override_settings
@@ -11,7 +10,7 @@ from tests.factories import (
     TransactionFactory,
 )
 
-from .helpers import _callback_payload
+from .helpers import _callback_payload, _patch_mpesa_client
 
 pytestmark = pytest.mark.django_db
 
@@ -30,7 +29,7 @@ class TestStkCallbacks:
             checkout_request_id='CALLBACK-1',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.query_payment_status.return_value = {'status': 'completed', 'receipt': None}
             response = client.post(
                 '/api/payment/mpesa-callback/',
@@ -54,7 +53,7 @@ class TestStkCallbacks:
             checkout_request_id='CALLBACK-OPEN',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.query_payment_status.return_value = {'status': 'completed', 'receipt': None}
             response = client.post(
                 '/api/payment/mpesa-callback/',
@@ -75,7 +74,7 @@ class TestStkCallbacks:
             checkout_request_id='CALLBACK-IP',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             response = client.post(
                 '/api/payment/mpesa-callback/',
                 _callback_payload('CALLBACK-IP', amount=transaction.amount),
@@ -98,7 +97,7 @@ class TestStkCallbacks:
             checkout_request_id='CALLBACK-IP-OK',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.query_payment_status.return_value = {'status': 'completed', 'receipt': None}
             response = client.post(
                 '/api/payment/mpesa-callback/',
@@ -141,7 +140,7 @@ class TestStkCallbacks:
             status='refunded',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             response = client.post(
                 '/api/payment/mpesa-callback/',
                 _callback_payload('CALLBACK-REFUNDED', amount=transaction.amount),
@@ -191,7 +190,7 @@ class TestStkCallbacks:
             checkout_request_id='CALLBACK-AMOUNT',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             response = client.post(
                 '/api/payment/mpesa-callback/',
                 _callback_payload('CALLBACK-AMOUNT', amount=Decimal('50.00')),
@@ -221,7 +220,7 @@ class TestStkCallbacks:
             checkout_request_id='CALLBACK-NOT-CONFIRMED',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.query_payment_status.return_value = {'status': 'failed', 'receipt': None}
             response = client.post(
                 '/api/payment/mpesa-callback/',
@@ -245,7 +244,7 @@ class TestStkCallbacks:
             checkout_request_id='CALLBACK-ERROR',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.check_payment_status.side_effect = Exception('down')
             response = client.post(
                 '/api/payment/mpesa-callback/',
@@ -267,7 +266,7 @@ class TestStkCallbacks:
             checkout_request_id='CALLBACK-REPLAY',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.query_payment_status.return_value = {'status': 'completed', 'receipt': None}
             payload = _callback_payload(
                 'CALLBACK-REPLAY', amount=transaction.amount
@@ -304,14 +303,14 @@ class TestStkCallbacks:
             checkout_request_id='CALLBACK-FAILED',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.check_payment_status.return_value = 'failed'
             failed = client.post(
                 '/api/payment/mpesa-callback/',
                 _callback_payload('CALLBACK-FAILED', result_code='1032'),
                 content_type='application/json',
             )
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             replay = client.post(
                 '/api/payment/mpesa-callback/',
                 _callback_payload('CALLBACK-FAILED', amount=transaction.amount),
@@ -333,7 +332,7 @@ class TestStkCallbacks:
             checkout_request_id='CALLBACK-FORGED',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.check_payment_status.return_value = 'completed'
             response = client.post(
                 '/api/payment/mpesa-callback/',
@@ -356,7 +355,7 @@ class TestStkCallbacks:
             checkout_request_id='CALLBACK-UNVERIFIED',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.check_payment_status.side_effect = Exception('down')
             response = client.post(
                 '/api/payment/mpesa-callback/',
@@ -378,7 +377,7 @@ class TestStkCallbacks:
             checkout_request_id='CALLBACK-CANCELED',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.query_payment_status.return_value = {'status': 'completed', 'receipt': None}
             response = client.post(
                 '/api/payment/mpesa-callback/',

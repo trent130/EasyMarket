@@ -1,5 +1,4 @@
 from datetime import timedelta
-from unittest.mock import patch
 
 import pytest
 from django.test import override_settings
@@ -13,6 +12,8 @@ from tests.factories import (
     ProductFactory,
     TransactionFactory,
 )
+
+from .helpers import _patch_mpesa_client
 
 pytestmark = pytest.mark.django_db
 
@@ -41,7 +42,7 @@ class TestExpireStalePayments:
         assert created.status_code == 201
         order_id = created.json()['id']
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.stk_push.return_value = {
                 'ResponseCode': '0',
                 'MerchantRequestID': 'MR-STALE',
@@ -58,7 +59,7 @@ class TestExpireStalePayments:
 
         # The provider cannot be reached, but after the TTL the attempt is
         # expired anyway so the order can be canceled and its stock freed.
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.check_payment_status.side_effect = Exception('down')
             call_command('expire_stale_payments')
 
@@ -82,7 +83,7 @@ class TestExpireStalePayments:
         )
         _make_stale(transaction)
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.check_payment_status.return_value = 'completed'
             call_command('expire_stale_payments')
 
@@ -105,7 +106,7 @@ class TestExpireStalePayments:
         )
         _make_stale(transaction)
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.check_payment_status.return_value = 'unknown'
             call_command('expire_stale_payments')
 
@@ -124,7 +125,7 @@ class TestExpireStalePayments:
             checkout_request_id='CR-FRESH',
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             call_command('expire_stale_payments')
 
         mpesa_client.assert_not_called()
@@ -147,7 +148,7 @@ class TestExpireStalePayments:
         )
         _make_stale(transaction, seconds=120)
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.check_payment_status.return_value = 'failed'
             call_command('expire_stale_payments')
 
@@ -166,7 +167,7 @@ class TestExpireStalePayments:
             created_at=timezone.now() - timedelta(days=8)
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             call_command('expire_stale_payments')
 
         mpesa_client.assert_not_called()
@@ -190,7 +191,7 @@ class TestExpireStalePayments:
             transaction=transaction, action='unverified_success', details={}
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             call_command('expire_stale_payments')
 
         mpesa_client.assert_not_called()
@@ -207,7 +208,7 @@ class TestExpireStalePayments:
             transaction=transaction, action='unverified_success', details={}
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.query_payment_status.return_value = {
                 'status': 'unknown', 'receipt': None,
             }
@@ -217,7 +218,7 @@ class TestExpireStalePayments:
             transaction=transaction, action='unverified_success_retry'
         ).exists()
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             call_command('expire_stale_payments')
         mpesa_client.assert_not_called()
 
@@ -237,7 +238,7 @@ class TestExpireStalePayments:
             transaction=transaction, action='unverified_success_retry', details={}
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.query_payment_status.return_value = {
                 'status': 'completed', 'receipt': None,
             }
@@ -265,7 +266,7 @@ class TestExpireStalePayments:
             transaction=transaction, action='unverified_success', details={}
         )
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             mpesa_client.return_value.query_payment_status.return_value = {
                 'status': 'completed', 'receipt': None,
             }
@@ -277,7 +278,7 @@ class TestExpireStalePayments:
             details__reason='not_applied',
         ).exists()
 
-        with patch('payment.views.MpesaClient') as mpesa_client:
+        with _patch_mpesa_client() as mpesa_client:
             call_command('expire_stale_payments')
         mpesa_client.assert_not_called()
 
