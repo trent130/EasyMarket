@@ -1,0 +1,356 @@
+import pytest
+
+from tests.factories import CustomUserFactory
+from users.authentication import EmailOrUsernameModelBackend
+from users.models import CustomUser, Student
+
+pytestmark = pytest.mark.django_db
+
+
+class TestEmailOrUsernameBackend:
+    def test_authenticate_by_username(self):
+        user = CustomUser.objects.create_user(
+            email="auth@example.com", username="authuser", first_name="Auth",
+            password="secret123"
+        )
+        backend = EmailOrUsernameModelBackend()
+        result = backend.authenticate(request=None, username="authuser", password="secret123")
+        assert result == user
+
+    def test_authenticate_by_email(self):
+        user = CustomUser.objects.create_user(
+            email="auth2@example.com", username="authuser2", first_name="Auth2",
+            password="secret123"
+        )
+        backend = EmailOrUsernameModelBackend()
+        result = backend.authenticate(request=None, username="auth2@example.com", password="secret123")
+        assert result == user
+
+    def test_authenticate_wrong_password(self):
+        CustomUser.objects.create_user(
+            email="auth3@example.com", username="authuser3", first_name="Auth3",
+            password="secret123"
+        )
+        backend = EmailOrUsernameModelBackend()
+        result = backend.authenticate(request=None, username="authuser3", password="wrong")
+        assert result is None
+
+    def test_authenticate_nonexistent_user(self):
+        backend = EmailOrUsernameModelBackend()
+        result = backend.authenticate(request=None, username="nobody", password="anything")
+        assert result is None
+
+    def test_inactive_user_cannot_authenticate_or_be_loaded(self):
+        user = CustomUser.objects.create_user(
+            email="inactive@example.com", username="inactive", first_name="Inactive",
+            password="secret123"
+        )
+        user.is_active = False
+        user.save(update_fields=["is_active"])
+
+        backend = EmailOrUsernameModelBackend()
+        assert backend.authenticate(
+            request=None, username="inactive", password="secret123"
+        ) is None
+        assert backend.get_user(user.pk) is None
+
+    def test_get_user(self):
+        user = CustomUser.objects.create_user(
+            email="auth4@example.com", username="auth4", first_name="A",
+            password="p"
+        )
+        backend = EmailOrUsernameModelBackend()
+        result = backend.get_user(user.pk)
+        assert result == user
+
+    def test_get_user_nonexistent(self):
+        backend = EmailOrUsernameModelBackend()
+        result = backend.get_user("00000000-0000-0000-0000-000000000000")
+        assert result is None
+
+
+class TestUserSignupAPI:
+    def test_signup_success(self, client):
+        resp = client.post("/api/users/auth/signup/", {
+            "username": "newuser", "email": "new@example.com",
+            "first_name": "New", "last_name": "User",
+            "password": "StrongPass1!", "password_confirm": "StrongPass1!",
+            "user_type": "student"
+        }, content_type="application/json")
+        assert resp.status_code == 201
+        assert resp.json()["message"] == "User created successfully"
+
+    def test_signup_defaults_to_customer(self, client):
+        resp = client.post("/api/users/auth/signup/", {
+            "username": "defaultrole", "email": "defaultrole@example.com",
+            "first_name": "Default", "last_name": "Role",
+            "password": "StrongPass1!", "password_confirm": "StrongPass1!",
+        }, content_type="application/json")
+        assert resp.status_code == 201
+
+        user = CustomUser.objects.get(email="defaultrole@example.com")
+        assert user.user_type == "customer"
+        assert not Student.objects.filter(user=user).exists()
+
+    def test_signup_explicit_student_gets_profile(self, client):
+        resp = client.post("/api/users/auth/signup/", {
+            "username": "explicitstudent", "email": "explicitstudent@example.com",
+            "first_name": "Explicit", "last_name": "Student",
+            "password": "StrongPass1!", "password_confirm": "StrongPass1!",
+            "user_type": "student",
+        }, content_type="application/json")
+        assert resp.status_code == 201
+
+        user = CustomUser.objects.get(email="explicitstudent@example.com")
+        assert user.user_type == "student"
+        assert Student.objects.filter(user=user).exists()
+
+    def test_signup_password_mismatch(self, client):
+        resp = client.post("/api/users/auth/signup/", {
+            "username": "baduser", "email": "bad@example.com",
+            "first_name": "Bad", "last_name": "User",
+            "password": "StrongPass1!", "password_confirm": "DifferentPass1!",
+        }, content_type="application/json")
+        assert resp.status_code == 400
+
+    def test_signup_duplicate_email(self, client):
+        CustomUser.objects.create_user(
+            email="dup@example.com", username="dup", first_name="Dup",
+            password="StrongPass1!"
+        )
+        resp = client.post("/api/users/auth/signup/", {
+            "username": "dup2", "email": "dup@example.com",
+            "first_name": "Dup2", "last_name": "User",
+            "password": "StrongPass1!", "password_confirm": "StrongPass1!",
+        }, content_type="application/json")
+        assert resp.status_code == 400
+
+    def test_signup_duplicate_username(self, client):
+        resp = client.post("/api/users/auth/signup/", {
+            "username": "dup3", "email": "dup3@example.com",
+            "first_name": "Dup3", "last_name": "User",
+            "password": "StrongPass1!", "password_confirm": "StrongPass1!",
+        }, content_type="application/json")
+        assert resp.status_code == 201
+        resp2 = client.post("/api/users/auth/signup/", {
+            "username": "dup3", "email": "dup4@example.com",
+            "first_name": "Dup4", "last_name": "User",
+            "password": "StrongPass1!", "password_confirm": "StrongPass1!",
+        }, content_type="application/json")
+        assert resp2.status_code == 400
+
+    def test_signup_weak_password(self, client):
+        resp = client.post("/api/users/auth/signup/", {
+            "username": "weakpwd", "email": "weak@example.com",
+            "first_name": "Weak", "last_name": "Pwd",
+            "password": "short", "password_confirm": "short",
+        }, content_type="application/json")
+        assert resp.status_code == 400
+
+    def test_signup_cannot_create_admin_user(self, client):
+        resp = client.post("/api/users/auth/signup/", {
+            "username": "publicadmin", "email": "publicadmin@example.com",
+            "first_name": "Public", "last_name": "Admin",
+            "password": "StrongPass1!", "password_confirm": "StrongPass1!",
+            "user_type": "admin"
+        }, content_type="application/json")
+
+        assert resp.status_code == 400
+        assert not CustomUser.objects.filter(email="publicadmin@example.com").exists()
+
+
+class TestUserSigninAPI:
+    def test_signin_success(self, client):
+        CustomUser.objects.create_user(
+            email="signin@example.com", username="signinuser",
+            first_name="Sign", password="StrongPass1!"
+        )
+        resp = client.post("/api/users/auth/signin/", {
+            "username_or_email": "signinuser",
+            "password": "StrongPass1!"
+        }, content_type="application/json")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert "access" in data
+        assert "refresh" in data
+
+    def test_signin_by_email(self, client):
+        CustomUser.objects.create_user(
+            email="signin2@example.com", username="signinuser2",
+            first_name="Sign2", password="StrongPass1!"
+        )
+        resp = client.post("/api/users/auth/signin/", {
+            "username_or_email": "signin2@example.com",
+            "password": "StrongPass1!"
+        }, content_type="application/json")
+        assert resp.status_code == 200
+
+    def test_signin_invalid_credentials(self, client):
+        CustomUser.objects.create_user(
+            email="signin3@example.com", username="signinuser3",
+            first_name="Sign3", password="StrongPass1!"
+        )
+        resp = client.post("/api/users/auth/signin/", {
+            "username_or_email": "signinuser3",
+            "password": "wrongpassword"
+        }, content_type="application/json")
+        assert resp.status_code == 400
+
+    def test_signin_does_not_log_credentials(self, client, caplog):
+        password = "StrongPass1!"
+        CustomUser.objects.create_user(
+            email="nolog@example.com", username="nologuser",
+            first_name="NoLog", password=password
+        )
+
+        client.post("/api/users/auth/signin/", {
+            "username_or_email": "nologuser",
+            "password": password
+        }, content_type="application/json")
+
+        assert password not in caplog.text
+        assert "Signin attempt with data" not in caplog.text
+
+    def test_token_endpoint_does_not_expose_validation_details(self, client):
+        response = client.post(
+            "/api/users/auth/token/",
+            {"username": "missing", "password": "wrong"},
+            content_type="application/json",
+        )
+
+        assert response.status_code == 401
+        assert "details" not in response.json()
+
+
+class TestGetCurrentUserAPI:
+    def test_get_current_user_authenticated(self, client):
+        user = CustomUser.objects.create_user(
+            email="current@example.com", username="currentuser",
+            first_name="Current", password="StrongPass1!"
+        )
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(user)
+        resp = client.get("/api/users/auth/me/", HTTP_AUTHORIZATION=f"Bearer {token}")
+        assert resp.status_code == 200
+        assert resp.json()["email"] == "current@example.com"
+
+    def test_get_current_user_unauthenticated(self, client):
+        resp = client.get("/api/users/auth/me/")
+        assert resp.status_code == 401
+
+    def test_get_current_user_includes_staff_and_superuser_flags(self, client):
+        admin = CustomUser.objects.create_superuser(
+            email="meadmin@example.com", username="meadmin",
+            first_name="Me", password="StrongPass1!"
+        )
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(admin)
+        resp = client.get("/api/users/auth/me/", HTTP_AUTHORIZATION=f"Bearer {token}")
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["user_type"] == "admin"
+        assert body["is_staff"] is True
+        assert body["is_superuser"] is True
+
+    def test_get_current_user_flags_default_false(self, client):
+        user = CustomUser.objects.create_user(
+            email="mecustomer@example.com", username="mecustomer",
+            first_name="Me", password="StrongPass1!", user_type="customer"
+        )
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(user)
+        resp = client.get("/api/users/auth/me/", HTTP_AUTHORIZATION=f"Bearer {token}")
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["user_type"] == "customer"
+        assert body["is_staff"] is False
+        assert body["is_superuser"] is False
+
+
+class TestChangePasswordAPI:
+    def test_change_password_requires_auth(self, client):
+        resp = client.post("/api/users/auth/change-password/", {})
+        assert resp.status_code == 401
+
+
+class TestSignoutAPI:
+    def test_signout_requires_auth(self, client):
+        resp = client.post("/api/users/auth/logout/")
+        assert resp.status_code == 401
+
+    def test_signout_success(self, client):
+        user = CustomUser.objects.create_user(
+            email="signout@example.com", username="signoutuser",
+            first_name="Signout", password="StrongPass1!"
+        )
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(user)
+        resp = client.post(
+            "/api/users/auth/logout/",
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {token}"
+        )
+        assert resp.status_code == 200
+
+
+class TestValidateBackupCodeAPI:
+    URL = "/api/users/auth/2fa/validate/"
+
+    @staticmethod
+    def _token(user, two_factor):
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = AccessToken.for_user(user)
+        token['2fa'] = two_factor
+        return str(token)
+
+    def _post(self, client, user, code, two_factor=True):
+        return client.post(
+            self.URL,
+            {"code": code},
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {self._token(user, two_factor)}",
+        )
+
+    def test_validate_backup_code_requires_auth(self, client):
+        resp = client.post(self.URL, {"code": "XXXXX"})
+        assert resp.status_code == 401
+
+    def test_unverified_token_cannot_consume_a_backup_code(self, client):
+        user = CustomUserFactory(two_factor_enabled=True)
+        code = user.generate_backup_codes()[0]
+
+        resp = self._post(client, user, code, two_factor=False)
+
+        assert resp.status_code == 403
+        user.refresh_from_db()
+        assert len(user.backup_codes) == 8
+
+    def test_validate_backup_code_2fa_not_enabled(self, client):
+        user = CustomUserFactory(two_factor_enabled=False)
+        resp = self._post(client, user, "XXXXXXXX")
+        assert resp.status_code == 400
+
+    def test_validate_backup_code_invalid(self, client):
+        user = CustomUserFactory(two_factor_enabled=True)
+        user.generate_backup_codes()
+        resp = self._post(client, user, "NOMATCH1")
+        assert resp.status_code == 400
+
+    def test_validate_backup_code_bad_format(self, client):
+        user = CustomUserFactory(two_factor_enabled=True)
+        resp = self._post(client, user, "Abcd1234")
+        assert resp.status_code == 400
+
+    def test_validate_backup_code_consumes_a_valid_code_once(self, client):
+        user = CustomUserFactory(two_factor_enabled=True)
+        code = user.generate_backup_codes()[0]
+
+        resp = self._post(client, user, code)
+
+        assert resp.status_code == 200
+        assert resp.json() == {"success": True}
+        user.refresh_from_db()
+        assert len(user.backup_codes) == 7
+        assert self._post(client, user, code).status_code == 400
