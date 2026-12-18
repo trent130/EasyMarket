@@ -212,6 +212,10 @@ git push origin feature/my-feature
 
 For larger changes, consider opening an issue first to discuss the proposed implementation.
 
+### Code size rules
+
+Keep code files at 500 lines or fewer and break large changes into smaller commits. The pre-commit hook and CI enforce both limits; see `docs/code-size-rules.md` for the scope, the exclusions, and how to bypass the commit-size guard for intentional bulk changes.
+
 ## License
 
 This project is distributed under the MIT License. See the `LICENSE` file for details.

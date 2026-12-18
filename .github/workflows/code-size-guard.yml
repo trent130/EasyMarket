@@ -1,0 +1,21 @@
+name: Code size guard
+
+# Enforces the 500-line file cap and documents the 1,000-line commit guard.
+# The commit guard itself runs in pre-commit (see docs/code-size-rules.md);
+# CI checks the whole tree so an oversized file cannot land unnoticed.
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - name: Test the guard
+      run: python scripts/test_check_code_sizes.py
+    - name: Check the current tree
+      run: python scripts/check_code_sizes.py --all

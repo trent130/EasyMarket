@@ -1,5 +1,6 @@
 # Local secret scan, mirroring CI (.github/workflows/secret-scan.yml) on the
-# staged diff before each commit.
+# staged diff before each commit, plus the code-size guard described in
+# docs/code-size-rules.md (500-line file cap, 1,000-line commit guard).
 #
 # One-time setup per clone:
 #   pip install pre-commit   # or: pipx install pre-commit
@@ -8,8 +9,18 @@
 # Run it by hand with:
 #   pre-commit run gitleaks            # staged changes
 #   gitleaks git --redact --verbose .  # full history (needs the gitleaks binary)
+#   pre-commit run code-size-guard     # staged sizes
+#   python scripts/check_code_sizes.py --all  # whole checkout
 repos:
   - repo: https://github.com/gitleaks/gitleaks
     rev: v8.30.1
     hooks:
       - id: gitleaks
+  - repo: local
+    hooks:
+      - id: code-size-guard
+        name: code size guard (500-line file cap, 1,000-line commit)
+        entry: python scripts/check_code_sizes.py --staged
+        language: system
+        pass_filenames: false
+        always_run: true
