@@ -433,19 +433,20 @@ _ENV_READ_PREFIXES = ('os.getenv(', 'os.environ.get(', 'os.environ[')
 
 
 def test_settings_read_email_credentials_from_the_environment_only():
-    settings_file = BASE_DIR / 'students' / 'settings.py'
+    settings_dir = BASE_DIR / 'students' / 'settings'
     offenders = []
     env_reads = set()
-    for number, line in enumerate(
-        settings_file.read_text(encoding='utf-8').splitlines(), 1
-    ):
-        match = _EMAIL_CREDENTIAL_ASSIGNMENT.match(line)
-        if not match:
-            continue
-        if match.group('value').lstrip().startswith(_ENV_READ_PREFIXES):
-            env_reads.add(match.group('name'))
-        else:
-            offenders.append(f'{settings_file.name}:{number} ({match.group("name")})')
+    for settings_file in sorted(settings_dir.rglob('*.py')):
+        for number, line in enumerate(
+            settings_file.read_text(encoding='utf-8').splitlines(), 1
+        ):
+            match = _EMAIL_CREDENTIAL_ASSIGNMENT.match(line)
+            if not match:
+                continue
+            if match.group('value').lstrip().startswith(_ENV_READ_PREFIXES):
+                env_reads.add(match.group('name'))
+            else:
+                offenders.append(f'{settings_file.name}:{number} ({match.group("name")})')
     assert not offenders, 'email credentials must come from the env: ' + ', '.join(
         offenders
     )
