@@ -1,7 +1,7 @@
 # Locked transitive dependency set for requirements.txt + test-requirements.txt.
 # Generated from `pip freeze` of the verified Python 3.14 environment.
 # Install with: pip install -r requirements.txt -r test-requirements.txt -c constraints.txt
-asgiref==3.13.0
+asgiref==3.14.0
 attrs==26.1.0
 autobahn==26.11.2
 Automat==25.4.16
@@ -29,14 +29,14 @@ djangorestframework==3.18.3
 djangorestframework_simplejwt==5.5.1
 django-widget-tweaks==1.6.0
 factory_boy==3.3.3
-Faker==40.69.0
-filelock==4.5.2
+Faker==40.83.0
+filelock==4.7.0
 hyperlink==21.0.0
 idna==3.22
 Incremental==24.11.0
 iniconfig==2.3.1
 license-expression==30.4.4
-markdown-it-py==4.3.0
+markdown-it-py==4.4.0
 mdurl==0.1.2
 msgpack==1.2.4
 packageurl-python==0.17.6
@@ -45,7 +45,7 @@ pillow==13.0.0
 pip_api==0.0.35
 pip_audit==2.10.1
 pip-requirements-parser==32.0.1
-platformdirs==4.14.10
+platformdirs==4.16.0
 pluggy==1.7.0
 psutil==7.2.2
 psycopg2-binary==2.9.13
@@ -53,16 +53,16 @@ pycparser==3.12
 Pygments==2.21.0
 PyJWT==2.15.1
 pyOpenSSL==26.5.1
-PyOTP==2.12.4
-pyparsing==3.3.3
+PyOTP==2.12.5
+pyparsing==3.3.4
 py-serializable==2.2.0
 pytest==9.2.0
 pytest-cov==7.1.0
 pytest-django==4.14.0
 python-decouple==3.8
 python-dotenv==1.2.4
-qrcode==8.2
-redis==8.2.0
+qrcode==8.3.1
+redis==8.2.1
 requests==2.34.2
 rich==15.0.0
 service-identity==26.1.0
@@ -75,7 +75,7 @@ Twisted==26.10.0
 txaio==26.11.1
 typing_extensions==4.16.0
 ujson==6.1.0
-urllib3==2.8.0
+urllib3==2.8.1
 watchdog==7.1.1
 whitenoise==6.12.0
 zope.interface==8.7
